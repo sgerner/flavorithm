@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import * as svelte from 'svelte';
 import { parse } from 'svelte/compiler';
@@ -516,6 +516,141 @@ test('recipe deletion uses the existing recipe name and is marked destructive', 
 	assert.match(applyingButton[1], /\blucide-loader-circle\b/);
 	assert.match(applyingButton[1], /width="15"/);
 	assert.doesNotMatch(applyingButton[1], /\blucide-trash\b/);
+});
+
+function collectSvelteFiles(dir: string, out: string[] = []): string[] {
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const fullPath = path.join(dir, entry.name);
+		if (entry.isDirectory()) {
+			collectSvelteFiles(fullPath, out);
+		} else if (entry.name.endsWith('.svelte')) {
+			out.push(fullPath);
+		}
+	}
+	return out;
+}
+
+test('all src/**/*.svelte files import zero deprecated @lucide/svelte aliases and trigger zero TS6385 diagnostics', () => {
+	const aliasesSource = readFileSync(
+		path.join(repoRoot, 'node_modules/@lucide/svelte/dist/aliases/aliases.d.ts'),
+		'utf8'
+	);
+	const deprecatedLucideExports = new Set<string>();
+	for (const match of aliasesSource.matchAll(
+		/\/\*\*[\s\S]*?@deprecated[\s\S]*?\*\/\s*default as (\w+)/g
+	)) {
+		deprecatedLucideExports.add(match[1]);
+	}
+	assert.equal(deprecatedLucideExports.has('Trash2'), true);
+	assert.equal(deprecatedLucideExports.has('History'), true);
+	assert.equal(deprecatedLucideExports.has('Trash'), false);
+	assert.equal(deprecatedLucideExports.has('RotateCcwClock'), false);
+
+	const svelteFiles = collectSvelteFiles(path.join(repoRoot, 'src')).sort();
+	assert.ok(svelteFiles.length > 0, 'expected .svelte files under src/');
+
+	const deprecatedByFile: Array<{ file: string; names: string[] }> = [];
+	const virtualFiles = new Map<string, { relativeFile: string; source: string }>();
+	const checkedRelativeFiles = new Set<string>();
+
+	for (const [index, filePath] of svelteFiles.entries()) {
+		const source = readFileSync(filePath, 'utf8');
+		const ast = parse(source, { modern: true });
+		const importedNames: string[] = [];
+		const localValueNames: string[] = [];
+		const importStatements: string[] = [];
+
+		for (const scriptRoot of [ast.instance, ast.module]) {
+			walkSvelteAst(scriptRoot, (node) => {
+				if (node.type === 'ImportDeclaration' && node.source?.value === '@lucide/svelte') {
+					importStatements.push(source.slice(node.start, node.end));
+					const isTypeOnlyDecl = node.importKind === 'type';
+					for (const spec of node.specifiers ?? []) {
+						if (spec.type === 'ImportSpecifier') {
+							const importedName =
+								spec.imported.type === 'Identifier'
+									? spec.imported.name
+									: String(spec.imported.value);
+							importedNames.push(importedName);
+							if (!isTypeOnlyDecl && spec.importKind !== 'type') {
+								localValueNames.push(spec.local.name);
+							}
+						}
+					}
+				}
+			});
+		}
+
+		if (importStatements.length === 0) continue;
+
+		const relativeFile = path.relative(repoRoot, filePath);
+		checkedRelativeFiles.add(relativeFile);
+
+		const deprecated = importedNames.filter((name) => deprecatedLucideExports.has(name));
+		if (deprecated.length > 0) {
+			deprecatedByFile.push({ file: relativeFile, names: deprecated });
+		}
+
+		const virtualCheckPath = path.join(path.dirname(filePath), `__lucide_check_${index}__.ts`);
+		const virtualCheckSource = `${importStatements.join('\n')}\nexport const lucideIcons = [${localValueNames.join(', ')}];\n`;
+		virtualFiles.set(virtualCheckPath, { relativeFile, source: virtualCheckSource });
+	}
+
+	assert.equal(checkedRelativeFiles.has('src/routes/+page.svelte'), true);
+	assert.equal(checkedRelativeFiles.has('src/lib/components/RecipeDetail.svelte'), true);
+	assert.equal(checkedRelativeFiles.has('src/lib/components/ButlerChat.svelte'), true);
+	assert.deepEqual(deprecatedByFile, []);
+
+	const configPath = path.join(repoRoot, 'tsconfig.json');
+	const configFile = ts.readConfigFile(configPath, ts.sys.readFile);
+	const parsedConfig = ts.parseJsonConfigFileContent(configFile.config, ts.sys, repoRoot);
+	const checkOptions: ts.CompilerOptions = { ...parsedConfig.options, types: [] };
+	const virtualFileNames = [...virtualFiles.keys()];
+	const languageService = ts.createLanguageService({
+		getScriptFileNames: () => virtualFileNames,
+		getScriptVersion: () => '1',
+		getScriptSnapshot: (fileName) => {
+			const virtual = virtualFiles.get(path.resolve(fileName));
+			if (virtual) {
+				return ts.ScriptSnapshot.fromString(virtual.source);
+			}
+			const text = ts.sys.readFile(fileName);
+			return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
+		},
+		getCurrentDirectory: () => repoRoot,
+		getCompilationSettings: () => checkOptions,
+		getDefaultLibFileName: (options) => ts.getDefaultLibFilePath(options),
+		fileExists: (fileName) =>
+			virtualFiles.has(path.resolve(fileName)) || ts.sys.fileExists(fileName),
+		readFile: (fileName) => {
+			const virtual = virtualFiles.get(path.resolve(fileName));
+			return virtual ? virtual.source : ts.sys.readFile(fileName);
+		},
+		readDirectory: ts.sys.readDirectory,
+		directoryExists: ts.sys.directoryExists,
+		getDirectories: ts.sys.getDirectories
+	});
+
+	const ts6385ByFile: Array<{ file: string; messages: string[] }> = [];
+	try {
+		for (const [virtualPath, { relativeFile }] of virtualFiles) {
+			const diagnostics = languageService
+				.getSuggestionDiagnostics(virtualPath)
+				.filter((diag) => diag.code === 6385);
+			if (diagnostics.length > 0) {
+				ts6385ByFile.push({
+					file: relativeFile,
+					messages: diagnostics.map((diag) =>
+						ts.flattenDiagnosticMessageText(diag.messageText, ' ')
+					)
+				});
+			}
+		}
+	} finally {
+		languageService.dispose();
+	}
+
+	assert.deepEqual(ts6385ByFile, []);
 });
 
 test('commands targeting the same resource are grouped in their original order', () => {

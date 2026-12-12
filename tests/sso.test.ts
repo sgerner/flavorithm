@@ -1533,3 +1533,65 @@ test('OIDC login with a 300s ID token and 3600s TTL stays valid past 300s, renew
 		sso.setSsoFetchForTests(undefined);
 	}
 });
+
+test('standaloneHtmlResponse, escapeHtml, and session cookie helpers preserve security headers and cookie contracts', async () => {
+	assert.equal(
+		sso.escapeHtml(`<a href="x">& 'y'</a>`),
+		'&lt;a href=&quot;x&quot;&gt;&amp; &#39;y&#39;&lt;/a&gt;'
+	);
+
+	const defaultHtml = sso.standaloneHtmlResponse('<!doctype html><p>ok</p>');
+	assert.equal(defaultHtml.status, 200);
+	assert.equal(defaultHtml.headers.get('content-type'), 'text/html; charset=utf-8');
+	assert.equal(defaultHtml.headers.get('cache-control'), 'no-store');
+	assert.equal(
+		defaultHtml.headers.get('content-security-policy'),
+		"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	);
+	assert.equal(defaultHtml.headers.get('x-content-type-options'), 'nosniff');
+	assert.equal(defaultHtml.headers.get('referrer-policy'), 'no-referrer');
+	assert.equal(await defaultHtml.text(), '<!doctype html><p>ok</p>');
+
+	const customHtml = sso.standaloneHtmlResponse('<p>oauth</p>', {
+		status: 400,
+		cacheControl: 'no-store, max-age=0'
+	});
+	assert.equal(customHtml.status, 400);
+	assert.equal(customHtml.headers.get('cache-control'), 'no-store, max-age=0');
+	assert.equal(customHtml.headers.get('x-content-type-options'), 'nosniff');
+	assert.equal(customHtml.headers.get('referrer-policy'), 'no-referrer');
+
+	const setCalls: Array<{ name: string; value: string; options: Record<string, unknown> }> = [];
+	const deleteCalls: Array<{ name: string; options: Record<string, unknown> }> = [];
+	const mockCookies = {
+		get: () => undefined,
+		set: (name: string, value: string, options: Record<string, unknown>) => {
+			setCalls.push({ name, value, options });
+		},
+		delete: (name: string, options: Record<string, unknown>) => {
+			deleteCalls.push({ name, options });
+		}
+	};
+
+	const expiresAt = Date.now() + 600_000;
+	sso.setSessionCookie(mockCookies as never, 'tok-local', expiresAt, true);
+	sso.setOidcSessionCookie(mockCookies as never, 'tok-oidc', expiresAt, false);
+	sso.clearSessionCookie(mockCookies as never);
+
+	assert.equal(setCalls.length, 2);
+	assert.equal(setCalls[0]?.name, sso.SESSION_COOKIE);
+	assert.equal(setCalls[0]?.value, 'tok-local');
+	assert.equal(setCalls[0]?.options.path, '/');
+	assert.equal(setCalls[0]?.options.httpOnly, true);
+	assert.equal(setCalls[0]?.options.secure, true);
+	assert.equal(setCalls[0]?.options.sameSite, 'lax');
+	assert.deepEqual(setCalls[0]?.options.expires, new Date(expiresAt));
+	assert.ok(typeof setCalls[0]?.options.maxAge === 'number' && setCalls[0].options.maxAge > 0);
+
+	assert.equal(setCalls[1]?.name, sso.SESSION_COOKIE);
+	assert.equal(setCalls[1]?.value, 'tok-oidc');
+	assert.equal(setCalls[1]?.options.secure, false);
+	assert.equal(setCalls[1]?.options.httpOnly, true);
+
+	assert.deepEqual(deleteCalls, [{ name: sso.SESSION_COOKIE, options: { path: '/' } }]);
+});

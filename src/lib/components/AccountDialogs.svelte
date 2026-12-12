@@ -98,9 +98,9 @@
 	<h2>Managed by your organization</h2>
 	<p class="muted">Your account and access are managed by your organization's identity provider.</p>
 	{#if providerLoginUrl}
-		<a class="primary full" href={providerLoginUrl}
-			>Continue with organization sign-in <ArrowRight size={17} /></a
-		>
+		<a class="primary full" href={providerLoginUrl}>
+			Continue with organization sign-in <ArrowRight size={17} />
+		</a>
 	{:else}
 		<p class="muted">Sign in through your organization's access proxy, then reload Flavorithm.</p>
 	{/if}
@@ -116,13 +116,17 @@
 					type="button"
 					class="secondary"
 					use:focusHandoff={{ target: '#reset-password', fallback: '.dialog-close' }}
-					onclick={onReopenReset}>Reopen password reset</button
-				><button
+					onclick={onReopenReset}
+				>
+					Reopen password reset
+				</button><button
 					type="button"
 					class="text-button"
 					use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
-					onclick={onDismissReset}>Dismiss</button
+					onclick={onDismissReset}
 				>
+					Dismiss
+				</button>
 			</div>
 		</div>
 	{/if}
@@ -211,8 +215,9 @@
 					fallback: '.dialog-close'
 				}}
 				onclick={onOpenRecover}
-				>{emailDelivery ? 'Forgot your password?' : 'Forgot your password? CLI recovery'}</button
 			>
+				{emailDelivery ? 'Forgot your password?' : 'Forgot your password? CLI recovery'}
+			</button>
 		{/if}
 		{#if error || authValidationSummary}
 			<p class="error" id="auth-form-error" role="alert" tabindex="-1">
@@ -232,39 +237,45 @@
 						use:busyAction={busy}
 						onclick={() => {
 							if (!busy) onExportKitchen();
-						}}><Download size={16} /> Export backup</button
-					><button
+						}}
+					>
+						<Download size={16} /> Export backup
+					</button><button
 						type="button"
 						class="primary"
 						use:busyAction={busy}
 						onclick={() => {
 							if (!busy) onConfirmInviteSignup();
-						}}>Continue and join household</button
-					><button
+						}}
+					>
+						Continue and join household
+					</button><button
 						type="button"
 						class="text-button"
 						use:busyAction={busy}
 						use:focusHandoff={{ target: '#auth-invite-code', fallback: '.dialog-close' }}
 						onclick={() => {
 							if (!busy) onCancelInviteSignup();
-						}}>Cancel</button
+						}}
 					>
+						Cancel
+					</button>
 				</div>
 			</div>
 		{/if}
-		<button type="submit" class="primary full" use:busyAction={busy}
-			>{busy
+		<button type="submit" class="primary full" use:busyAction={busy}>
+			{busy
 				? 'Opening your kitchen…'
 				: authMode === 'register'
 					? 'Create account'
-					: 'Sign in'}<ArrowRight size={17} /></button
-		>
+					: 'Sign in'}<ArrowRight size={17} />
+		</button>
 	</form>
-	<button type="button" class="text-button full" onclick={onToggleAuthMode}
-		>{authMode === 'register'
+	<button type="button" class="text-button full" onclick={onToggleAuthMode}>
+		{authMode === 'register'
 			? 'Already have a kitchen? Sign in'
-			: 'New around here? Create an account'}</button
-	>
+			: 'New around here? Create an account'}
+	</button>
 {:else if modal === 'delete' && !managedAuth}
 	<h2>Delete your account?</h2>
 	<p class="muted">
@@ -302,10 +313,12 @@
 				use:busyAction={busy}
 				onclick={() => {
 					if (!busy) onCancelDelete();
-				}}>Cancel</button
-			><button type="submit" class="primary danger-button" use:busyAction={busy}
-				>Permanently delete my account</button
+				}}
 			>
+				Cancel
+			</button><button type="submit" class="primary danger-button" use:busyAction={busy}>
+				Permanently delete my account
+			</button>
 		</div>
 	</form>
 {:else if (modal === 'recover' || modal === 'reset') && !managedAuth}
@@ -363,20 +376,20 @@
 			{#if error}
 				<p class="error" id="recover-form-error" role="alert">{error}</p>
 			{/if}
-			<button type="submit" class="primary full" use:busyAction={busy}
-				>{busy
-					? 'One moment…'
-					: modal === 'reset'
-						? 'Reset password'
-						: 'Send reset link'}<ArrowRight size={17} /></button
-			>
+			<button type="submit" class="primary full" use:busyAction={busy}>
+				{busy ? 'One moment…' : modal === 'reset' ? 'Reset password' : 'Send reset link'}<ArrowRight
+					size={17}
+				/>
+			</button>
 		</form>
 		<button
 			type="button"
 			class="text-button full"
 			use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
-			onclick={onBackToLogin}>Back to sign in</button
+			onclick={onBackToLogin}
 		>
+			Back to sign in
+		</button>
 	{:else}
 		<p class="muted">
 			Email delivery is not configured on this server, so reset links cannot be sent by email.
@@ -414,8 +427,9 @@
 					aria-label={cliRecoverCopied ? 'Reset command copied' : 'Copy reset command'}
 					aria-describedby="cli-recover-command-help"
 					onclick={onCopyCliRecoverCommand}
-					>{#if cliRecoverCopied}<Check size={17} />{:else}<Copy size={17} />{/if}</button
 				>
+					{#if cliRecoverCopied}<Check size={17} />{:else}<Copy size={17} />{/if}
+				</button>
 			</div>
 			{#if cliRecoverCopied}
 				<p class="field-help" role="status">Reset command copied to clipboard.</p>
@@ -430,7 +444,9 @@
 			type="button"
 			class="secondary full"
 			use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
-			onclick={onBackToLogin}>Back to sign in</button
+			onclick={onBackToLogin}
 		>
+			Back to sign in
+		</button>
 	{/if}
 {/if}

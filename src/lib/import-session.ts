@@ -206,7 +206,7 @@ export function parseIncomingImportParams(
 	}
 
 	let combinedNotes = noteParts.filter(Boolean).join('\n').trim();
-	if (rawTitle) {
+	if (rawTitle && !url) {
 		const normalizedTitle = rawTitle.toLowerCase();
 		const normalizedNotes = combinedNotes.toLowerCase();
 		if (!combinedNotes) {
@@ -237,7 +237,7 @@ export function buildImportBookmarkletHref(origin: string | null | undefined): s
 		/[<>&\u2028\u2029]/g,
 		(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`
 	);
-	return `javascript:(()=>{const u=new URL(${targetBase});u.searchParams.set("url",location.href);if(document.title)u.searchParams.set("title",document.title);const w=window.open(u.toString(),"_blank");if(w){try{w.opener=null}catch{}}else location.assign(u.toString())})();`;
+	return `javascript:(()=>{const u=new URL(${targetBase});u.searchParams.set("url",location.href);const w=window.open(u.toString(),"_blank");if(w){try{w.opener=null}catch{}}else location.assign(u.toString())})();`;
 }
 
 export function replaceImportSessionWithUrl(

@@ -37,9 +37,9 @@
 			<path d="M26 18h7v7h-7z" stroke="#aa894d" stroke-width="1" />
 			<path d="M33 24v8h2v3" stroke="#aa894d" stroke-width="1" />
 			<rect class="mouth" x="21" y="28" width="7" height="1" fill="#663d35" />
-			<g class="moustache" fill="#fff4dd"
-				><path d="M17 26h5v-1h2v3h-3v1h-4zM24 25h2v1h5v3h-4v-1h-3z" /></g
-			>
+			<g class="moustache" fill="#fff4dd">
+				<path d="M17 26h5v-1h2v3h-3v1h-4zM24 25h2v1h5v3h-4v-1h-3z" />
+			</g>
 			<rect x="17" y="24" width="3" height="1" fill="#d89279" /><rect
 				x="30"
 				y="24"
@@ -48,8 +48,8 @@
 				fill="#d89279"
 			/>
 		</g>
-		<g class="tea"
-			><path d="M34 38h7v5h-7z" fill="#fff8e6" /><path
+		<g class="tea">
+			<path d="M34 38h7v5h-7z" fill="#fff8e6" /><path
 				d="M41 39h3v3h-3"
 				stroke="#fff8e6"
 				stroke-width="1"
@@ -58,8 +58,8 @@
 				d="M36 35v-3h2v-3M40 35v-4"
 				stroke="#fff8e6"
 				stroke-width="1"
-			/></g
-		>
+			/>
+		</g>
 	</svg>
 </span>
 

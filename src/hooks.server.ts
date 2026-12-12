@@ -9,6 +9,7 @@ import {
 	SESSION_COOKIE,
 	authenticateOidcSession,
 	authenticateProxyRequest,
+	clearSessionCookie,
 	ensureProxyRequestBinding,
 	getAuthMode,
 	isAuthModeConfigured,
@@ -242,7 +243,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 				// A binding cookie is never an identity credential. Removing it when
 				// the proxy assertion is absent makes that boundary explicit.
 				revokeProxyRequestBinding(event.cookies.get(SESSION_COOKIE));
-				event.cookies.delete(SESSION_COOKIE, { path: '/' });
+				clearSessionCookie(event.cookies);
 			}
 		}
 

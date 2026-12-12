@@ -57,8 +57,8 @@
 	use:focusTrap={{ enabled: modal, returnFocus: () => trigger }}
 	onkeydown={handleKeydown}
 >
-	<button type="button" class="icon-button sidebar-close" aria-label={closeLabel} onclick={onclose}
-		><X size={20} /></button
-	>
+	<button type="button" class="icon-button sidebar-close" aria-label={closeLabel} onclick={onclose}>
+		<X size={20} />
+	</button>
 	{@render children()}
 </aside>

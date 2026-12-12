@@ -484,6 +484,7 @@
 		pendingOpenSavedRecipeId = null;
 		if (!hasUnappliedInput()) {
 			confirmingAction = null;
+			clearPendingClip();
 			close?.();
 			return;
 		}
@@ -1069,6 +1070,7 @@
 				targetSession.photo = photo;
 				targetSession.photoName = file.name || 'recipe-photo.jpg';
 				delete targetSession.skipPhotoCover;
+				clearPendingClip();
 			}
 		} catch (e) {
 			if (
@@ -1124,6 +1126,7 @@
 		if (dropped.url) {
 			stopVoice?.();
 			session.url = dropped.url;
+			clearPendingClip();
 			dropUrlError = '';
 			error = '';
 			captureSubmitted = false;
@@ -1144,6 +1147,7 @@
 			if (!linkError) {
 				stopVoice?.();
 				session.url = trimmedText;
+				clearPendingClip();
 				dropUrlError = '';
 				error = '';
 				captureSubmitted = false;
@@ -1160,6 +1164,7 @@
 			stopVoice?.();
 			error = '';
 			session.text = [session.text, text].filter(Boolean).join('\n').slice(0, 20_000);
+			clearPendingClip();
 		}
 	}
 	async function prepare(event: SubmitEvent) {
@@ -1574,6 +1579,7 @@
 						spellcheck="false"
 						bind:value={session.url}
 						oninput={() => {
+							clearPendingClip();
 							onedit?.();
 							dropUrlError = '';
 							if (error) error = '';
@@ -1602,8 +1608,9 @@
 							type="button"
 							use:busyAction={busy || reading || voiceBlocking || uploadingCover}
 							onclick={() => void requestOpenSavedRecipe(captureDuplicateMatch.recipe.id)}
-							>Open saved recipe</button
 						>
+							Open saved recipe
+						</button>
 					{/if}
 				</section>
 			{/if}
@@ -1620,6 +1627,7 @@
 					<textarea
 						bind:value={session.text}
 						oninput={() => {
+							clearPendingClip();
 							onedit?.();
 							if (error) error = '';
 						}}
@@ -1641,6 +1649,7 @@
 						value={session.adjustments ?? ''}
 						oninput={(e) => {
 							session.adjustments = e.currentTarget.value;
+							clearPendingClip();
 							onedit?.();
 							if (error) error = '';
 						}}
@@ -1667,8 +1676,9 @@
 					type="button"
 					onclick={openPhotoPicker}
 					use:busyAction={busy || reading || voiceBlocking}
-					><Camera size={18} />{reading ? 'Reading photo…' : 'Add photo'}</button
 				>
+					<Camera size={18} />{reading ? 'Reading photo…' : 'Add photo'}
+				</button>
 				<button
 					class="secondary"
 					type="button"
@@ -1676,15 +1686,18 @@
 						if (!busy && !reading && !voiceBusy && !scanBusy) dictate();
 					}}
 					use:busyAction={busy || reading || voiceBusy || scanBusy}
-					><Mic size={18} />Use voice</button
 				>
+					<Mic size={18} />Use voice
+				</button>
 				{#if session.url || session.text || session.adjustments || session.photo}<button
 						type="button"
 						class="text-button"
 						use:busyAction={busy || reading || voiceBlocking}
 						use:focusHandoff={{ within: '.recipe-dropzone', target: 'textarea' }}
-						onclick={clearSource}>Clear</button
-					>{/if}
+						onclick={clearSource}
+					>
+						Clear
+					</button>{/if}
 			</div>
 			{#if session.photo}<div class="capture-photo" in:revealMotion>
 					<img src={session.photo} alt="Attached recipe" /><span>{session.photoName}</span><button
@@ -1699,16 +1712,21 @@
 							session.photo = '';
 							session.photoName = '';
 							delete session.skipPhotoCover;
-						}}><X size={18} /></button
+							clearPendingClip();
+						}}
 					>
+						<X size={18} />
+					</button>
 				</div>{/if}
 		</div>
 		{#if error}<p class="error" id="import-capture-error" role="alert">{error}</p>
 			{#if (visionBlocked || (session.photo && !visionSupported)) && openSettings}<button
 					class="secondary"
 					type="button"
-					onclick={openSettings}>Open AI settings</button
-				>{/if}
+					onclick={openSettings}
+				>
+					Open AI settings
+				</button>{/if}
 			{#if showLinkFallbackHelp}<p class="field-help" id="import-link-help">
 					If a website can’t be read, keep its HTTPS link in Recipe link and paste the recipe text
 					or attach a screenshot to create a draft with the source link.
@@ -1727,16 +1745,20 @@
 						target: 'button[type="submit"]',
 						fallback: '.capture-tools button, #import-recipe-url'
 					}}
-					onclick={cancelPrepare}>Cancel</button
-				>{/if}
+					onclick={cancelPrepare}
+				>
+					Cancel
+				</button>{/if}
 			{#if showSettingsRecovery}<button
 					class="secondary full"
 					type="button"
-					onclick={() => openSettings?.()}><Settings size={18} />Open Settings</button
-				>{/if}
-			{#if onbacktosearch}<button class="secondary" type="button" onclick={returnToSearch}
-					><ChevronLeft size={18} aria-hidden="true" />Back to search results</button
-				>{/if}
+					onclick={() => openSettings?.()}
+				>
+					<Settings size={18} />Open Settings
+				</button>{/if}
+			{#if onbacktosearch}<button class="secondary" type="button" onclick={returnToSearch}>
+					<ChevronLeft size={18} aria-hidden="true" />Back to search results
+				</button>{/if}
 			<button
 				class="primary full"
 				type="submit"
@@ -1748,14 +1770,15 @@
 				bind:this={captureSubmitButton}
 				use:busyAction={busy || reading || voiceBlocking}
 				aria-busy={busy}
-				>{busy
+			>
+				{busy
 					? 'Making your draft…'
 					: retryAvailable
 						? 'Try again'
 						: captureDuplicateMatch
 							? 'Create duplicate draft'
-							: 'Create recipe draft'}<Check size={18} /></button
-			>
+							: 'Create recipe draft'}<Check size={18} />
+			</button>
 		</div>
 		{#if session.draft}<button
 				class="text-button"
@@ -1773,8 +1796,10 @@
 						moreDetailsOpen = true;
 					if (shouldOpenDraftNutrition(session.draft, session.baseline)) nutritionOpen = true;
 					session.reviewingDraft = true;
-				}}>Return to reviewed draft</button
-			>{/if}
+				}}
+			>
+				Return to reviewed draft
+			</button>{/if}
 		<p class="field-help" id="import-source-help">
 			Structured recipe text and recipe links work without AI; unstructured pages, rough notes, and
 			photos require a connected model. You’ll review quantities and steps before saving.
@@ -1794,13 +1819,14 @@
 						href={bookmarkletHref}
 						draggable="true"
 						onclick={handleBookmarkletClick}
-						><Bookmark size={16} aria-hidden="true" />Save to Flavorithm</a
 					>
-					<button class="secondary" type="button" onclick={() => void copyBookmarklet(false)}
-						><Copy size={16} aria-hidden="true" />{bookmarkletCopied
+						<Bookmark size={16} aria-hidden="true" />Save to Flavorithm
+					</a>
+					<button class="secondary" type="button" onclick={() => void copyBookmarklet(false)}>
+						<Copy size={16} aria-hidden="true" />{bookmarkletCopied
 							? 'Copied bookmarklet'
-							: 'Copy bookmarklet'}</button
-					>
+							: 'Copy bookmarklet'}
+					</button>
 				</div>
 				{#if bookmarkletStatus}
 					<p class="bookmarklet-status" role="status">{bookmarkletStatus}</p>
@@ -1815,11 +1841,13 @@
 						class="secondary"
 						type="button"
 						bind:this={keepEditingButton}
-						onclick={() => void keepEditing()}>Keep editing</button
+						onclick={() => void keepEditing()}
 					>
-					<button class="primary danger-button" type="button" onclick={confirmClose}
-						>Discard changes</button
-					>
+						Keep editing
+					</button>
+					<button class="primary danger-button" type="button" onclick={confirmClose}>
+						Discard changes
+					</button>
 				</div>
 			</div>
 		{:else if confirmingAction === 'open-saved'}
@@ -1832,14 +1860,18 @@
 						class="secondary"
 						type="button"
 						bind:this={keepEditingButton}
-						onclick={() => void keepEditing()}>Keep editing</button
+						onclick={() => void keepEditing()}
 					>
+						Keep editing
+					</button>
 					<button
 						class="primary danger-button"
 						type="button"
 						use:busyAction={busy || reading || voiceBlocking || uploadingCover}
-						onclick={confirmOpenSavedRecipe}>Open saved recipe</button
+						onclick={confirmOpenSavedRecipe}
 					>
+						Open saved recipe
+					</button>
 				</div>
 			</div>
 		{/if}
@@ -1890,8 +1922,9 @@
 						type="button"
 						use:busyAction={busy || reading || voiceBlocking || uploadingCover}
 						onclick={() => void requestOpenSavedRecipe(draftDuplicateMatch.recipe.id)}
-						>Open saved recipe</button
 					>
+						Open saved recipe
+					</button>
 				{/if}
 			</section>
 		{/if}
@@ -1972,8 +2005,9 @@
 								}}
 								onclick={() =>
 									(session.assumptions = session.assumptions.filter((_, index) => index !== i))}
-								><X size={16} /></button
 							>
+								<X size={16} />
+							</button>
 						</li>{/each}
 				</ul>
 			</div>{/if}
@@ -1984,8 +2018,10 @@
 				type="button"
 				aria-label={DRAFT_ADD_INGREDIENT_LABEL}
 				disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
-				onclick={() => void addIngredient()}><Plus size={17} />Add</button
+				onclick={() => void addIngredient()}
 			>
+				<Plus size={17} />Add
+			</button>
 		</div>
 		<details class="import-notes" bind:open={pasteIngredientsOpen}>
 			<summary>Paste ingredient lines</summary>
@@ -2011,8 +2047,10 @@
 					class="secondary"
 					type="button"
 					disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
-					onclick={() => void addPastedIngredients()}>Add ingredients</button
+					onclick={() => void addPastedIngredients()}
 				>
+					Add ingredients
+				</button>
 			</div>
 		</details>
 		{#if draftValidation.ingredientsList}<p class="error" id="import-ingredients-error">
@@ -2086,28 +2124,36 @@
 							type="button"
 							aria-label={`Move ingredient ${i + 1} up`}
 							disabled={i === 0}
-							onclick={() => void moveIngredient(i, -1)}><ArrowUp size={17} /></button
+							onclick={() => void moveIngredient(i, -1)}
 						>
+							<ArrowUp size={17} />
+						</button>
 						<button
 							class="icon-button"
 							type="button"
 							aria-label={`Move ingredient ${i + 1} down`}
 							disabled={i === draft.ingredients.length - 1}
-							onclick={() => void moveIngredient(i, 1)}><ArrowDown size={17} /></button
+							onclick={() => void moveIngredient(i, 1)}
 						>
+							<ArrowDown size={17} />
+						</button>
 						<button
 							class="icon-button"
 							type="button"
 							aria-label={`Insert below ingredient ${i + 1}`}
 							disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
-							onclick={() => void addIngredient(i)}><Plus size={17} /></button
+							onclick={() => void addIngredient(i)}
 						>
+							<Plus size={17} />
+						</button>
 						<button
 							class="icon-button"
 							type="button"
 							aria-label={`Remove ingredient ${i + 1}`}
-							onclick={() => void removeIngredient(i)}><X size={18} /></button
+							onclick={() => void removeIngredient(i)}
 						>
+							<X size={18} />
+						</button>
 					</div>
 				</div>
 				{#if rowError?.name}<p class="error draft-row-error" id={nameAria.errorId}>
@@ -2127,8 +2173,10 @@
 			type="button"
 			aria-label={DRAFT_ADD_INGREDIENT_ROW_LABEL}
 			disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
-			onclick={() => void addIngredient()}><Plus size={17} />Add ingredient</button
+			onclick={() => void addIngredient()}
 		>
+			<Plus size={17} />Add ingredient
+		</button>
 		<div class="draft-section-heading">
 			<h3>Steps</h3>
 			<button
@@ -2136,8 +2184,10 @@
 				type="button"
 				aria-label={DRAFT_ADD_STEP_LABEL}
 				disabled={draft.steps.length >= MAX_DRAFT_STEPS}
-				onclick={() => void addStep()}><Plus size={17} />Add</button
+				onclick={() => void addStep()}
 			>
+				<Plus size={17} />Add
+			</button>
 		</div>
 		<details class="import-notes" bind:open={pasteStepsOpen}>
 			<summary>Paste steps</summary>
@@ -2163,8 +2213,10 @@
 					class="secondary"
 					type="button"
 					disabled={draft.steps.length >= MAX_DRAFT_STEPS}
-					onclick={() => void commitPastedSteps()}>Add steps</button
+					onclick={() => void commitPastedSteps()}
 				>
+					Add steps
+				</button>
 			</div>
 		</details>
 		{#if draftValidation.stepsList}<p class="error" id="import-steps-error">
@@ -2201,28 +2253,36 @@
 							type="button"
 							aria-label={`Move step ${i + 1} up`}
 							disabled={i === 0}
-							onclick={() => void moveStep(i, -1)}><ArrowUp size={17} /></button
+							onclick={() => void moveStep(i, -1)}
 						>
+							<ArrowUp size={17} />
+						</button>
 						<button
 							class="icon-button"
 							type="button"
 							aria-label={`Move step ${i + 1} down`}
 							disabled={i === draft.steps.length - 1}
-							onclick={() => void moveStep(i, 1)}><ArrowDown size={17} /></button
+							onclick={() => void moveStep(i, 1)}
 						>
+							<ArrowDown size={17} />
+						</button>
 						<button
 							class="icon-button"
 							type="button"
 							aria-label={`Insert below step ${i + 1}`}
 							disabled={draft.steps.length >= MAX_DRAFT_STEPS}
-							onclick={() => void addStep(i)}><Plus size={17} /></button
+							onclick={() => void addStep(i)}
 						>
+							<Plus size={17} />
+						</button>
 						<button
 							class="icon-button"
 							type="button"
 							aria-label={`Remove step ${i + 1}`}
-							onclick={() => void removeStep(i)}><X size={18} /></button
+							onclick={() => void removeStep(i)}
 						>
+							<X size={18} />
+						</button>
 					</div>
 				</div>
 				{#if stepSectionError}<p class="error draft-row-error" id={stepSectionAria.errorId}>
@@ -2236,8 +2296,10 @@
 			type="button"
 			aria-label={DRAFT_ADD_STEP_ROW_LABEL}
 			disabled={draft.steps.length >= MAX_DRAFT_STEPS}
-			onclick={() => void addStep()}><Plus size={17} />Add step</button
+			onclick={() => void addStep()}
 		>
+			<Plus size={17} />Add step
+		</button>
 		<FormField
 			id="import-tags"
 			label="Tags"
@@ -2285,8 +2347,9 @@
 									fallback: '#import-tags'
 								}}
 								onclick={() => toggleImportTag(tag)}
-								><span>{tag}</span><X size={13} aria-hidden="true" /></button
-							>{/each}
+							>
+								<span>{tag}</span><X size={13} aria-hidden="true" />
+							</button>{/each}
 					</div>{/if}
 				{#if suggestedImportTags.length > 0}<div
 						class="draft-tag-chips"
@@ -2305,8 +2368,9 @@
 									fallback: '#import-tags'
 								}}
 								onclick={() => toggleImportTag(tag)}
-								><Plus size={13} aria-hidden="true" /><span>{tag}</span></button
-							>{/each}
+							>
+								<Plus size={13} aria-hidden="true" /><span>{tag}</span>
+							</button>{/each}
 					</div>{/if}
 			</div>{/if}
 		<details class="import-notes" bind:open={moreDetailsOpen}>
@@ -2355,8 +2419,10 @@
 						use:busyAction={uploadingCover}
 						onclick={() => {
 							if (!uploadingCover) coverInput?.click();
-						}}>{uploadingCover ? 'Uploading…' : 'Upload cover photo'}</button
-					>{/if}
+						}}
+					>
+						{uploadingCover ? 'Uploading…' : 'Upload cover photo'}
+					</button>{/if}
 				{#if draft.image || showingSessionPhotoCover}<button
 						type="button"
 						class="text-button"
@@ -2366,8 +2432,10 @@
 							target: 'button',
 							fallback: '#import-image, #recipe-import-title'
 						}}
-						onclick={removeCover}>Remove cover</button
-					>{/if}
+						onclick={removeCover}
+					>
+						Remove cover
+					</button>{/if}
 				<p class="muted" id="import-cover-help">
 					{canUploadCover
 						? promotingPhotoCover
@@ -2456,14 +2524,16 @@
 				type="button"
 				bind:this={discardTriggerButton}
 				use:busyAction={voiceBlocking}
-				onclick={() => void requestDiscard()}>Discard draft</button
-			>{/if}
+				onclick={() => void requestDiscard()}
+			>
+				Discard draft
+			</button>{/if}
 		{#if draftSourceUrl || draftSourceName}<p class="field-help">
 				{#if draftSourceName}Source: {draftSourceName}{#if draftSourceUrl}
 						·
-					{/if}{/if}{#if draftSourceUrl}<a href={draftSourceUrl} target="_blank" rel="noreferrer"
-						>Original source</a
-					>{/if}
+					{/if}{/if}{#if draftSourceUrl}<a href={draftSourceUrl} target="_blank" rel="noreferrer">
+						Original source
+					</a>{/if}
 			</p>{:else}<p class="field-help">
 				{draft.provenance === 'web-import'
 					? 'Imported from a recipe webpage.'
@@ -2487,11 +2557,13 @@
 						class="secondary"
 						type="button"
 						bind:this={keepDraftButton}
-						onclick={() => void keepOfflineDraft()}>Keep draft</button
+						onclick={() => void keepOfflineDraft()}
 					>
-					<button class="primary" type="button" onclick={() => void saveWithoutOfflineCover()}
-						>Save without cover</button
-					>
+						Keep draft
+					</button>
+					<button class="primary" type="button" onclick={() => void saveWithoutOfflineCover()}>
+						Save without cover
+					</button>
 				</div>
 			{:else if confirmingAction === 'discard'}
 				<p class="discard-prompt" role="status">Discard this recipe draft?</p>
@@ -2500,14 +2572,18 @@
 						class="secondary"
 						type="button"
 						bind:this={keepEditingButton}
-						onclick={() => void keepEditing()}>Keep editing</button
+						onclick={() => void keepEditing()}
 					>
+						Keep editing
+					</button>
 					<button
 						class="primary danger-button"
 						type="button"
 						use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
-						onclick={discardDraft}>Discard draft</button
+						onclick={discardDraft}
 					>
+						Discard draft
+					</button>
 				</div>
 			{:else if confirmingAction === 'close'}
 				<p class="discard-prompt" role="status">
@@ -2520,11 +2596,13 @@
 						class="secondary"
 						type="button"
 						bind:this={keepEditingButton}
-						onclick={() => void keepEditing()}>Keep editing</button
+						onclick={() => void keepEditing()}
 					>
-					<button class="primary danger-button" type="button" onclick={confirmClose}
-						>Discard changes</button
-					>
+						Keep editing
+					</button>
+					<button class="primary danger-button" type="button" onclick={confirmClose}>
+						Discard changes
+					</button>
 				</div>
 			{:else if confirmingAction === 'open-saved'}
 				<p class="discard-prompt" role="status">
@@ -2535,14 +2613,18 @@
 						class="secondary"
 						type="button"
 						bind:this={keepEditingButton}
-						onclick={() => void keepEditing()}>Keep editing</button
+						onclick={() => void keepEditing()}
 					>
+						Keep editing
+					</button>
 					<button
 						class="primary danger-button"
 						type="button"
 						use:busyAction={busy || reading || voiceBlocking || uploadingCover}
-						onclick={confirmOpenSavedRecipe}>Open saved recipe</button
+						onclick={confirmOpenSavedRecipe}
 					>
+						Open saved recipe
+					</button>
 				</div>
 			{:else}
 				{#if uploadingCover}
@@ -2554,8 +2636,10 @@
 							target: 'button[type="submit"]',
 							fallback: '#recipe-import-title'
 						}}
-						onclick={cancelCoverUpload}>Cancel upload</button
+						onclick={cancelCoverUpload}
 					>
+						Cancel upload
+					</button>
 				{:else}
 					<button
 						class="secondary"
@@ -2568,8 +2652,10 @@
 							draftSubmitted = false;
 							error = '';
 							needsAISettings = false;
-						}}><ChevronLeft size={18} />Back</button
+						}}
 					>
+						<ChevronLeft size={18} />Back
+					</button>
 				{/if}
 				<button
 					class="primary"
@@ -2577,12 +2663,13 @@
 					bind:this={saveSubmitButton}
 					aria-busy={uploadingCover}
 					use:busyAction={voiceBlocking || uploadingCover}
-					><Check size={18} />{uploadingCover
+				>
+					<Check size={18} />{uploadingCover
 						? 'Uploading cover…'
 						: draftDuplicateMatch
 							? 'Save duplicate copy'
-							: 'Save recipe'}</button
-				>
+							: 'Save recipe'}
+				</button>
 			{/if}
 		</div>
 	</form>

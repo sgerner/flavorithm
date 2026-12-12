@@ -69,7 +69,6 @@ export type PutCachedCoverOptions = {
 };
 
 const memoryCache = new Map<string, string>();
-const inFlightFetches = new Map<string, Promise<boolean>>();
 let dbPromise: Promise<IdbDatabaseLike | null> | null = null;
 
 export function isValidCoverId(id: string): boolean {
@@ -91,19 +90,6 @@ export function collectReferencedCoverIds(
 		if (id) seen.add(id);
 	}
 	return Array.from(seen);
-}
-
-export function bytesToBase64(bytes: Uint8Array): string {
-	if (typeof Buffer !== 'undefined') {
-		return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
-	}
-	let binary = '';
-	const chunkSize = 0x8000;
-	for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-		const slice = bytes.subarray(offset, offset + chunkSize);
-		binary += String.fromCharCode(...slice);
-	}
-	return btoa(binary);
 }
 
 export function base64ToBytes(base64: string): Uint8Array | null {
@@ -319,49 +305,6 @@ export async function getCachedCovers(ids: readonly string[]): Promise<Record<st
 	return result;
 }
 
-export async function putCachedCover(
-	id: string,
-	base64: string,
-	options?: PutCachedCoverOptions
-): Promise<boolean> {
-	if (!isValidCoverId(id)) return false;
-	const bytes = base64ToBytes(base64);
-	if (!bytes || !isValidCoverBytes(bytes)) return false;
-	memoryCache.set(id, base64);
-	if (!options?.persist) return true;
-	const db = await openCoverCacheDb();
-	if (!db) return true;
-	const pinnedUntil = normalizePinnedUntil(options?.pinnedUntil);
-	try {
-		const tx = db.transaction(COVER_CACHE_STORE_NAME, 'readwrite');
-		const store = tx.objectStore(COVER_CACHE_STORE_NAME);
-		const record: CachedCoverRecord = {
-			id,
-			base64,
-			byteLength: bytes.byteLength,
-			updatedAt: Date.now(),
-			...(pinnedUntil !== undefined ? { pinnedUntil } : {})
-		};
-		store.put(record);
-		const ok = await waitForTransaction(tx);
-		if (ok) {
-			void pruneOverflow(db);
-		}
-		return ok;
-	} catch {
-		return true;
-	}
-}
-
-export async function putCachedCoverBytes(
-	id: string,
-	bytes: Uint8Array,
-	options?: PutCachedCoverOptions
-): Promise<boolean> {
-	if (!isValidCoverId(id) || !isValidCoverBytes(bytes)) return false;
-	return putCachedCover(id, bytesToBase64(bytes), options);
-}
-
 export async function putCachedCovers(
 	covers: Record<string, string>,
 	options?: PutCachedCoverOptions
@@ -482,7 +425,6 @@ export async function clearPersistedCachedCovers(): Promise<void> {
 
 export async function clearCachedCovers(): Promise<void> {
 	clearMemoryCachedCovers();
-	inFlightFetches.clear();
 	await clearPersistedCachedCovers();
 }
 
@@ -491,7 +433,6 @@ export async function clearCachedCoversExcept(ids: readonly string[]): Promise<v
 	for (const id of memoryCache.keys()) {
 		if (!retainedIds.has(id)) memoryCache.delete(id);
 	}
-	inFlightFetches.clear();
 	const db = await openCoverCacheDb();
 	if (!db) return;
 	try {
@@ -511,44 +452,5 @@ export async function clearCachedCoversExcept(ids: readonly string[]): Promise<v
 
 export function clearMemoryCoverCacheForTests(): void {
 	memoryCache.clear();
-	inFlightFetches.clear();
 	dbPromise = null;
-}
-
-/** Fetch an authenticated cover into the session memory cache without persisting server bytes. */
-export async function cacheCoverFromUrl(
-	id: string,
-	options?: { fetchImpl?: typeof fetch; signal?: AbortSignal }
-): Promise<boolean> {
-	if (!isValidCoverId(id)) return false;
-	if (memoryCache.has(id)) return true;
-	const existing = await getCachedCover(id);
-	if (existing) return true;
-	const fetchFn = options?.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
-	if (!fetchFn) return false;
-
-	const pending = inFlightFetches.get(id);
-	if (pending) return pending;
-
-	const task = (async () => {
-		try {
-			const response = await fetchFn(`${COVER_PATH_PREFIX}${id}`, {
-				credentials: 'same-origin',
-				signal: options?.signal
-			});
-			if (!response.ok) return false;
-			const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
-			if (contentType && !contentType.startsWith('image/jpeg')) return false;
-			const bytes = new Uint8Array(await response.arrayBuffer());
-			if (!isValidCoverBytes(bytes)) return false;
-			return await putCachedCoverBytes(id, bytes);
-		} catch {
-			return false;
-		} finally {
-			inFlightFetches.delete(id);
-		}
-	})();
-
-	inFlightFetches.set(id, task);
-	return task;
 }

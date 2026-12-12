@@ -11,6 +11,7 @@ export const BASIL_CHAT_LABEL = 'Basil kitchen chat';
 export const MY_HOUSEHOLD_LABEL = 'My household';
 export const SHARE_MEAL_PLAN_LABEL = 'Share meal plan';
 export const EXPORT_CALENDAR_LABEL = 'Export calendar';
+export const CLEAR_WEEK_LABEL = 'Clear week';
 
 export const ACTION_LABELS = {
 	scanIngredients: SCAN_INGREDIENTS_LABEL,
@@ -25,7 +26,8 @@ export const ACTION_LABELS = {
 	basilChat: BASIL_CHAT_LABEL,
 	myHousehold: MY_HOUSEHOLD_LABEL,
 	shareMealPlan: SHARE_MEAL_PLAN_LABEL,
-	exportCalendar: EXPORT_CALENDAR_LABEL
+	exportCalendar: EXPORT_CALENDAR_LABEL,
+	clearWeek: CLEAR_WEEK_LABEL
 } as const;
 
 export function scanIngredientsLabel(busy: boolean): string {

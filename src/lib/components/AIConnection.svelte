@@ -382,8 +382,10 @@
 							}}
 							onclick={() => {
 								if (!busy && !hostBusy) confirmingHostDisable = false;
-							}}>Keep host connection</button
-						><button
+							}}
+						>
+							Keep host connection
+						</button><button
 							type="button"
 							class="primary danger-button"
 							aria-busy={hostBusy}
@@ -402,8 +404,10 @@
 							}}
 							onclick={() => {
 								if (!busy && !hostBusy) void setHost(false);
-							}}>Disable host connection</button
+							}}
 						>
+							Disable host connection
+						</button>
 					</div>
 				</div>
 			{:else}
@@ -421,8 +425,10 @@
 							hostError = '';
 							confirmingHostDisable = true;
 						}
-					}}>Disable host connection</button
+					}}
 				>
+					Disable host connection
+				</button>
 			{/if}
 		{:else}<p class="muted">
 				Connect ChatGPT with a device code below and choose its model, then enable sharing.
@@ -432,8 +438,10 @@
 				disabled={!subscription || !selectedHostAccount || !preferences.model.trim()}
 				use:busyAction={busy || hostBusy}
 				use:focusHandoff={{ within: '.device-login', target: 'button' }}
-				onclick={() => setHost(true)}>Use selected connection for this host</button
-			>{/if}
+				onclick={() => setHost(true)}
+			>
+				Use selected connection for this host
+			</button>{/if}
 		{#if hostError}<p class="error" role="alert">{hostError}</p>{/if}
 	</div>
 {/if}
@@ -476,8 +484,10 @@
 			use:busyAction={loading}
 			onclick={() => {
 				if (!loading) onrefresh();
-			}}><RefreshCw size={15} /> Retry model catalog</button
-		>{/if}
+			}}
+		>
+			<RefreshCw size={15} /> Retry model catalog
+		</button>{/if}
 {/if}
 <p
 	id="ai-catalog-loading-help"
@@ -512,13 +522,13 @@
 		{#if !usingHost}
 			{#if subscription}
 				{#if device}Waiting for approval<span class="visually-hidden">
-						· Enter code {device.userCode} in ChatGPT</span
-					>
+						· Enter code {device.userCode} in ChatGPT
+					</span>
 				{:else if busy}Connecting…
 				{:else if !chatGPT.configured && signedIn}Not connected<span class="visually-hidden">
 						· {chatGPT.safeReason ||
-							'Unable to load authorization options. Retry the connection settings.'}</span
-					>
+							'Unable to load authorization options. Retry the connection settings.'}
+					</span>
 				{:else if activeAccount?.connected && activeAccount.planEnabled}
 					{#if models.length > 0}<Check size={16} aria-hidden="true" /> Connected
 					{:else if loading}Checking connection…
@@ -546,13 +556,13 @@
 								disabled={busy}
 								{...field}
 							>
-								{#each personalAccounts as account}<option value={account.id}
-										>{account.label}{!account.connected
+								{#each personalAccounts as account}<option value={account.id}>
+										{account.label}{!account.connected
 											? ' · reconnect'
 											: !account.planEnabled
 												? ' · plan disabled'
-												: ''}</option
-									>{/each}
+												: ''}
+									</option>{/each}
 							</select>
 						{/snippet}
 					</FormField>
@@ -582,8 +592,10 @@
 									within: '.connection-setup',
 									target: '.connection-actions button'
 								}}
-								onclick={oncancel}>Cancel</button
-							>{/if}
+								onclick={oncancel}
+							>
+								Cancel
+							</button>{/if}
 						{#if activeAccount}<button
 								type="button"
 								class="secondary"
@@ -591,8 +603,10 @@
 								use:busyAction={busy}
 								onclick={() => {
 									if (!busy) onconnect();
-								}}>Add account</button
-							>{/if}
+								}}
+							>
+								Add account
+							</button>{/if}
 						{#if activeAccount?.connected && !activeAccount.planEnabled}<button
 								type="button"
 								class="secondary"
@@ -600,8 +614,10 @@
 								use:busyAction={busy}
 								onclick={() => {
 									if (!busy) onconnect(activeAccount?.id, true);
-								}}>Enable plan usage</button
-							>{/if}
+								}}
+							>
+								Enable plan usage
+							</button>{/if}
 					</div>
 				{/if}
 				{#if device}
@@ -611,24 +627,30 @@
 							<code>{device.userCode}</code><button
 								class="text-button"
 								onclick={oncopycode}
-								aria-label="Copy ChatGPT authorization code"><Copy size={18} /></button
+								aria-label="Copy ChatGPT authorization code"
 							>
+								<Copy size={18} />
+							</button>
 						</div>
 						<div class="connection-actions">
 							<a
 								class="primary"
 								href={device.verificationUrl}
 								target="_blank"
-								rel="noopener noreferrer">Open ChatGPT <ArrowUpRight size={17} /></a
-							><button
+								rel="noopener noreferrer"
+							>
+								Open ChatGPT <ArrowUpRight size={17} />
+							</a><button
 								type="button"
 								class="secondary cancel-action"
 								use:focusHandoff={{
 									within: '.connection-setup',
 									target: '.connection-actions button'
 								}}
-								onclick={oncancel}>Cancel</button
+								onclick={oncancel}
 							>
+								Cancel
+							</button>
 						</div>
 						<p class="muted">Waiting for approval. This code expires in 15 minutes.</p>
 					</div>
@@ -648,16 +670,20 @@
 						class="text-button auth-fallback"
 						href={authorizationUrl}
 						target="_blank"
-						rel="noreferrer noopener">Open ChatGPT authorization <ArrowUpRight size={16} /></a
-					>{/if}
+						rel="noreferrer noopener"
+					>
+						Open ChatGPT authorization <ArrowUpRight size={16} />
+					</a>{/if}
 				{#if activeAccount?.connected && activeAccount.id !== HOST_CONNECTION_ID}
 					<div class="connection-actions">
 						<a
 							class="text-button"
 							href="https://chatgpt.com/settings/usage"
 							target="_blank"
-							rel="noreferrer">Manage plan usage <ArrowUpRight size={15} /></a
+							rel="noreferrer"
 						>
+							Manage plan usage <ArrowUpRight size={15} />
+						</a>
 						{#if !confirmingDisconnect}
 							<button
 								type="button"
@@ -670,8 +696,10 @@
 								}}
 								onclick={() => {
 									if (!busy) confirmingDisconnect = true;
-								}}>Disconnect</button
+								}}
 							>
+								Disconnect
+							</button>
 						{/if}
 					</div>
 					{#if confirmingDisconnect}
@@ -699,8 +727,10 @@
 									}}
 									onclick={() => {
 										if (!busy) confirmingDisconnect = false;
-									}}>Keep connection</button
-								><button
+									}}
+								>
+									Keep connection
+								</button><button
 									type="button"
 									class="primary danger-button"
 									aria-busy={busy}
@@ -719,8 +749,10 @@
 									}}
 									onclick={() => {
 										if (!busy) ondisconnect();
-									}}>Disconnect account</button
+									}}
 								>
+									Disconnect account
+								</button>
 							</div>
 						</div>
 					{/if}
@@ -747,9 +779,9 @@
 					{#snippet helpSnippet(helpId)}
 						<p class="field-help" id={helpId}>
 							Kept in memory for this tab. Uses {provider?.name || preferences.provider} API billing.{#if provider?.documentation}
-								<a href={provider.documentation} target="_blank" rel="noreferrer"
-									>Provider setup <ArrowUpRight size={13} /></a
-								>{/if}
+								<a href={provider.documentation} target="_blank" rel="noreferrer">
+									Provider setup <ArrowUpRight size={13} />
+								</a>{/if}
 						</p>
 					{/snippet}
 				</FormField>
@@ -813,8 +845,10 @@
 			use:busyAction={loading || busy}
 			onclick={() => {
 				if (!loading && !busy) onrefresh();
-			}}><RefreshCw size={15} /> Refresh account models</button
-		>{/if}
+			}}
+		>
+			<RefreshCw size={15} /> Refresh account models
+		</button>{/if}
 	{#if !loading && resolved.modelOmitted}<p class="error" id="ai-model-omitted-error" role="status">
 			Model “{preferences.model}” is not in the loaded catalog and may be retired or lack image
 			support. Choose an available model above, or test a live request.
@@ -834,10 +868,13 @@
 									: 'off'}
 							onchange={(event) => setThinking(event.currentTarget.value)}
 							{...field}
-							><option value="">Model default</option><option value="on">On</option><option
-								value="off">Off</option
-							></select
 						>
+							<option value="">Model default</option><option value="on">On</option><option
+								value="off"
+							>
+								Off
+							</option>
+						</select>
 					{/snippet}
 				</FormField>{/if}
 			{#if reasoning.efforts.length}<FormField id="ai-reasoning-level" label="Reasoning level">
@@ -847,13 +884,15 @@
 							disabled={preferences.reasoning?.enabled === false}
 							onchange={(event) => setEffort(event.currentTarget.value)}
 							{...field}
-							><option value="">Model default</option>{#each reasoning.efforts as effort}<option
-									value={effort}
-									>{effort === 'xhigh'
-										? 'Extra high'
-										: effort.charAt(0).toUpperCase() + effort.slice(1)}</option
-								>{/each}</select
 						>
+							<option value="">Model default</option>{#each reasoning.efforts as effort}<option
+									value={effort}
+								>
+									{effort === 'xhigh'
+										? 'Extra high'
+										: effort.charAt(0).toUpperCase() + effort.slice(1)}
+								</option>{/each}
+						</select>
 					{/snippet}
 				</FormField>{/if}
 			{#if reasoning.budgetMin !== undefined}<FormField
@@ -886,13 +925,15 @@
 		use:focusHandoff={{ fallback: '#ai-connection-heading' }}
 		onclick={() => {
 			if (!loading && !busy) onrefresh();
-		}}><RefreshCw size={15} /> Refresh account models</button
+		}}
 	>
+		<RefreshCw size={15} /> Refresh account models
+	</button>
 {/if}
 <p class="catalog-credit">
-	Provider and model options from <a href="https://models.dev" target="_blank" rel="noreferrer"
-		>models.dev <ArrowUpRight size={13} /></a
-	>. ChatGPT models come from your connected account.
+	Provider and model options from <a href="https://models.dev" target="_blank" rel="noreferrer">
+		models.dev <ArrowUpRight size={13} />
+	</a>. ChatGPT models come from your connected account.
 </p>
 
 <style>

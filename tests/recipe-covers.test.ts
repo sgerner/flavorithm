@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import sharp from 'sharp';
@@ -9,8 +11,7 @@ import { COVER_PATH, MAX_COVER_BYTES } from '../src/lib/cover-upload.ts';
 import {
 	STAGED_COVER_PIN_MS,
 	clearMemoryCoverCacheForTests,
-	putCachedCover,
-	putCachedCoverBytes,
+	putCachedCovers,
 	unpinCachedCovers
 } from '../src/lib/cover-cache.ts';
 import {
@@ -914,6 +915,133 @@ test('readCoversForState and restoreVerifiedCover preserve verbatim SHA-256 JPEG
 	);
 });
 
+test('readCoversForState batches multi-cover SQLite reads, preserves household scoping and deduplication, and handles edge cases', async () => {
+	const { user: primary } = await backend.registerUser(
+		'Batch Cover Owner',
+		'batch-cover-owner@example.com',
+		'secure batch cover password'
+	);
+	const { user: other } = await backend.registerUser(
+		'Other Batch Cover Owner',
+		'other-batch-cover-owner@example.com',
+		'secure other batch cover password'
+	);
+
+	const jpegA = await sharp({
+		create: { width: 40, height: 30, channels: 3, background: '#a14d2e' }
+	})
+		.jpeg()
+		.toBuffer();
+	const jpegB = await sharp({
+		create: { width: 30, height: 40, channels: 3, background: '#2e6f5e' }
+	})
+		.jpeg()
+		.toBuffer();
+	const jpegUnreferenced = await sharp({
+		create: { width: 20, height: 20, channels: 3, background: '#4a4a8a' }
+	})
+		.jpeg()
+		.toBuffer();
+	const jpegOther = await sharp({
+		create: { width: 24, height: 24, channels: 3, background: '#8a6f2e' }
+	})
+		.jpeg()
+		.toBuffer();
+
+	const pathA = await storeCover(primary.householdId, jpegA, primary.id);
+	const pathB = await storeCover(primary.householdId, jpegB, primary.id);
+	const pathUnreferenced = await storeCover(primary.householdId, jpegUnreferenced, primary.id);
+	const pathOther = await storeCover(other.householdId, jpegOther, other.id);
+
+	const idA = pathA.split('/').at(-1)!;
+	const idB = pathB.split('/').at(-1)!;
+	const idUnreferenced = pathUnreferenced.split('/').at(-1)!;
+	const idOther = pathOther.split('/').at(-1)!;
+	const idMissing = 'a'.repeat(64);
+	const idEmpty = '0'.repeat(64);
+	const idOversized = '1'.repeat(64);
+
+	const expectedBase64A = Buffer.from(readCover(primary.householdId, idA)!).toString('base64');
+	const expectedBase64B = Buffer.from(readCover(primary.householdId, idB)!).toString('base64');
+
+	// Insert synthetic empty and oversized blobs to verify size guards.
+	const db = backend.getDatabase();
+	const now = Date.now();
+	db.prepare(
+		'INSERT INTO recipe_covers (household_id, id, bytes, created_at) VALUES (?, ?, ?, ?)'
+	).run(primary.householdId, idEmpty, new Uint8Array(0), now);
+	db.prepare(
+		'INSERT INTO recipe_covers (household_id, id, bytes, created_at) VALUES (?, ?, ?, ?)'
+	).run(primary.householdId, idOversized, new Uint8Array(MAX_COVER_BYTES + 1), now);
+
+	let coverQueries = 0;
+	const origPrepare = db.prepare.bind(db);
+	db.prepare = ((sql: string) => {
+		if (sql.includes('recipe_covers')) coverQueries += 1;
+		return origPrepare(sql);
+	}) as typeof db.prepare;
+
+	try {
+		// Null, undefined, empty, and non-cover states should return {} without querying SQLite.
+		assert.deepEqual(readCoversForState(primary.householdId, null), {});
+		assert.deepEqual(readCoversForState(primary.householdId, undefined), {});
+		assert.deepEqual(readCoversForState(primary.householdId, { recipes: [] }), {});
+		assert.deepEqual(
+			readCoversForState(primary.householdId, {
+				recipes: [
+					{ image: '' },
+					{ image: '/other.svg' },
+					{ image: '/api/recipe-covers/not-a-valid-hash' }
+				] as never
+			}),
+			{}
+		);
+		assert.equal(coverQueries, 0);
+
+		// Multi-cover state with duplicates, missing, other-household, empty, and oversized covers
+		// executes a single batched query and returns identical base64 strings.
+		const multiState = {
+			recipes: [
+				{ image: pathA },
+				{ image: pathB },
+				{ image: pathA }, // duplicate
+				{ image: `/api/recipe-covers/${idMissing}` },
+				{ image: pathOther }, // other household
+				{ image: `/api/recipe-covers/${idEmpty}` },
+				{ image: `/api/recipe-covers/${idOversized}` },
+				{ image: '/other.svg' }
+			]
+		} as never;
+
+		const exported = readCoversForState(primary.householdId, multiState);
+		assert.equal(coverQueries, 1);
+		assert.deepEqual(Object.keys(exported).sort(), [idA, idB].sort());
+		assert.equal(exported[idA], expectedBase64A);
+		assert.equal(exported[idB], expectedBase64B);
+		assert.equal(exported[idUnreferenced], undefined);
+		assert.equal(exported[idOther], undefined);
+		assert.equal(exported[idMissing], undefined);
+		assert.equal(exported[idEmpty], undefined);
+		assert.equal(exported[idOversized], undefined);
+
+		// Synthetic state with >500 unique cover IDs chunks into multiple batched queries.
+		coverQueries = 0;
+		const syntheticRecipes = Array.from({ length: 501 }, (_, idx) => ({
+			image: `/api/recipe-covers/${(idx + 1).toString(16).padStart(64, '0')}`
+		}));
+		syntheticRecipes[0] = { image: pathA };
+		syntheticRecipes[500] = { image: pathB };
+		const chunked = readCoversForState(primary.householdId, {
+			recipes: syntheticRecipes
+		} as never);
+		assert.equal(coverQueries, 2);
+		assert.equal(chunked[idA], expectedBase64A);
+		assert.equal(chunked[idB], expectedBase64B);
+	} finally {
+		db.prepare = origPrepare;
+	}
+});
+
 test('recipeCover resolves cached cover bytes as a base64 JPEG data URL before SVG fallback', async () => {
 	clearMemoryCoverCacheForTests();
 	try {
@@ -924,7 +1052,7 @@ test('recipeCover resolves cached cover bytes as a base64 JPEG data URL before S
 			.toBuffer();
 		const coverId = 'b'.repeat(64);
 		const coverPath = `/api/recipe-covers/${coverId}`;
-		await putCachedCoverBytes(coverId, new Uint8Array(jpeg));
+		await putCachedCovers({ [coverId]: jpeg.toString('base64') });
 
 		let currentSrc: string | null = coverPath;
 		const listeners = new Set<(event?: Event) => void>();
@@ -1150,10 +1278,13 @@ test('cover-cache pruneOverflow preserves active pinnedUntil staged covers while
 			updatedAt: 300
 		});
 
-		await putCachedCover(triggerId, tinyJpeg, {
-			persist: true,
-			pinnedUntil: Date.now() + STAGED_COVER_PIN_MS
-		});
+		await putCachedCovers(
+			{ [triggerId]: tinyJpeg },
+			{
+				persist: true,
+				pinnedUntil: Date.now() + STAGED_COVER_PIN_MS
+			}
+		);
 		await new Promise((resolve) => setTimeout(resolve, 20));
 
 		// Pinned covers survive even though pinnedId has the oldest updatedAt; expired & unpinned are evicted.
@@ -1189,12 +1320,16 @@ test('cover-sync tracker caches checked, verified, and unavailable IDs per house
 	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB]), []);
 	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC]), [idC]);
 	tracker.markMissing('hh-1', [idC]);
-	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC]), []);
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC], { force: false }), [idC]);
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC]), [idC]);
 	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC], { force: true }), [
 		idA,
 		idB,
 		idC
 	]);
+	// Re-marking a previously verified cover as missing makes it eligible for non-forced retries again.
+	tracker.markMissing('hh-1', [idA]);
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC], { force: false }), [idA, idC]);
 	// Switching households resets the cache.
 	assert.deepEqual(tracker.getUncheckedIds('hh-2', [idA, idB]), [idA, idB]);
 
@@ -1249,4 +1384,191 @@ test('cover-sync tracker caches checked, verified, and unavailable IDs per house
 		kind: 'missing-local',
 		retryable: false
 	});
+});
+
+test('restoreVerifiedCover short-circuits existing household covers before Sharp and write locks while enforcing checksum and membership', async () => {
+	const { user: host } = await backend.registerUser(
+		'FastPath Host',
+		'fastpath-host@example.com',
+		'secure fastpath host password'
+	);
+	const { user: member } = await backend.registerUser(
+		'FastPath Member',
+		'fastpath-member@example.com',
+		'secure fastpath member password'
+	);
+	const { user: outsider } = await backend.registerUser(
+		'FastPath Outsider',
+		'fastpath-outsider@example.com',
+		'secure fastpath outsider password'
+	);
+	const invite = backend.createHouseholdInvite(host);
+	const joinedMember = backend.joinHousehold(member, invite.inviteCode, { confirmReplace: true });
+
+	const rawJpeg = await sharp({
+		create: { width: 120, height: 90, channels: 3, background: '#4a7c59' }
+	})
+		.jpeg({ quality: 82 })
+		.toBuffer();
+	const coverPath = await storeCover(host.householdId, rawJpeg, host.id);
+	const coverId = coverPath.split('/').at(-1)!;
+	const storedBytes = readCover(host.householdId, coverId)!;
+
+	// 1. Existing cover with matching SHA-256 returns canonical path with zero BEGIN IMMEDIATE write locks.
+	const db = backend.getDatabase();
+	const originalExec = db.exec.bind(db);
+	let beginImmediateCount = 0;
+	db.exec = ((sql: string) => {
+		if (/BEGIN\s+IMMEDIATE/i.test(sql)) beginImmediateCount += 1;
+		return originalExec(sql);
+	}) as typeof db.exec;
+
+	try {
+		const restoredPath = await restoreVerifiedCover(
+			host.householdId,
+			coverId.toUpperCase(),
+			storedBytes,
+			host.id
+		);
+		assert.equal(restoredPath, coverPath);
+		assert.equal(beginImmediateCount, 0);
+
+		// 2. Existing row with non-JPEG sentinel bytes and matching SHA-256 returns immediately, proving Sharp is skipped.
+		const sentinelBytes = new Uint8Array(Buffer.from('not-a-jpeg-fast-path-sentinel'));
+		const sentinelId = createHash('sha256').update(sentinelBytes).digest('hex');
+		db.prepare(
+			'INSERT INTO recipe_covers (household_id, id, bytes, created_at) VALUES (?, ?, ?, ?)'
+		).run(host.householdId, sentinelId, sentinelBytes, Date.now());
+
+		const sentinelPath = await restoreVerifiedCover(
+			host.householdId,
+			sentinelId,
+			sentinelBytes,
+			host.id
+		);
+		assert.equal(sentinelPath, `/api/recipe-covers/${sentinelId}`);
+		assert.equal(beginImmediateCount, 0);
+
+		// 3. Same sentinel bytes for another household do NOT short-circuit and fail Sharp validation with 400.
+		await assert.rejects(
+			restoreVerifiedCover(outsider.householdId, sentinelId, sentinelBytes, outsider.id),
+			{ status: 400 }
+		);
+		assert.equal(beginImmediateCount, 0);
+
+		// 4. Existing cover ID with mismatched payload bytes still fails SHA-256 verification with 400.
+		const tamperedBytes = new Uint8Array(storedBytes);
+		tamperedBytes[0] ^= 0xff;
+		await assert.rejects(restoreVerifiedCover(host.householdId, coverId, tamperedBytes, host.id), {
+			status: 400
+		});
+		assert.equal(beginImmediateCount, 0);
+
+		// 5. Missing valid JPEG cover still runs Sharp verification and inserts via BEGIN IMMEDIATE.
+		const outsiderPath = await restoreVerifiedCover(
+			outsider.householdId,
+			coverId,
+			storedBytes,
+			outsider.id
+		);
+		assert.equal(outsiderPath, coverPath);
+		assert.equal(beginImmediateCount, 1);
+		assert.deepEqual(
+			Buffer.from(readCover(outsider.householdId, coverId)!),
+			Buffer.from(storedBytes)
+		);
+	} finally {
+		db.exec = originalExec;
+	}
+
+	// 6. Removed member cannot hit the fast path for an already-stored cover (returns 409 identity_mismatch).
+	backend.removeHouseholdMember(host, joinedMember.id);
+	await assert.rejects(
+		restoreVerifiedCover(host.householdId, coverId, storedBytes, joinedMember.id),
+		{ status: 409, code: 'identity_mismatch' }
+	);
+	const removedHttpResponse = await upload.POST({
+		locals: { user: { ...joinedMember } },
+		url: new URL('http://localhost/api/recipe-covers'),
+		request: new Request('http://localhost/api/recipe-covers', {
+			method: 'POST',
+			headers: {
+				Origin: 'http://localhost',
+				'Content-Type': 'image/jpeg',
+				'X-Flavorithm-Cover-Id': coverId,
+				'X-Flavorithm-User-Id': joinedMember.id,
+				'X-Flavorithm-Household-Id': host.householdId
+			},
+			body: new Uint8Array(storedBytes)
+		})
+	} as never);
+	assert.equal(removedHttpResponse.status, 409);
+	assert.equal((await removedHttpResponse.json()).code, 'identity_mismatch');
+
+	// 7. Non-existent household rejects with 409 identity_mismatch even when userId is omitted.
+	await assert.rejects(restoreVerifiedCover('non-existent-household-id', coverId, storedBytes), {
+		status: 409,
+		code: 'identity_mismatch'
+	});
+});
+
+test('restoreVerifiedCover handles 250 already-stored covers at concurrency 3 without write locks or Sharp overhead', async () => {
+	const { user } = await backend.registerUser(
+		'Bench Cover User',
+		'bench-cover-user@example.com',
+		'secure bench cover password'
+	);
+	const baseJpeg = await sharp({
+		create: { width: 320, height: 240, channels: 3, background: '#8a5a44' }
+	})
+		.jpeg({ quality: 80 })
+		.toBuffer();
+
+	const db = backend.getDatabase();
+	const now = Date.now();
+	const insertStmt = db.prepare(
+		'INSERT INTO recipe_covers (household_id, id, bytes, created_at) VALUES (?, ?, ?, ?)'
+	);
+	const covers: Array<{ id: string; bytes: Uint8Array }> = [];
+	for (let i = 0; i < 250; i++) {
+		const payload = Buffer.concat([baseJpeg, Buffer.from([i & 0xff, (i >> 8) & 0xff])]);
+		const id = createHash('sha256').update(payload).digest('hex');
+		insertStmt.run(user.householdId, id, payload, now);
+		covers.push({ id, bytes: payload });
+	}
+
+	const originalExec = db.exec.bind(db);
+	let beginImmediateCount = 0;
+	db.exec = ((sql: string) => {
+		if (/BEGIN\s+IMMEDIATE/i.test(sql)) beginImmediateCount += 1;
+		return originalExec(sql);
+	}) as typeof db.exec;
+
+	let nextIndex = 0;
+	const startMs = performance.now();
+	try {
+		await Promise.all(
+			Array.from({ length: 3 }, async () => {
+				while (nextIndex < covers.length) {
+					const cover = covers[nextIndex++];
+					const restored = await restoreVerifiedCover(
+						user.householdId,
+						cover.id,
+						cover.bytes,
+						user.id
+					);
+					assert.equal(restored, `/api/recipe-covers/${cover.id}`);
+				}
+			})
+		);
+	} finally {
+		db.exec = originalExec;
+	}
+	const elapsedMs = performance.now() - startMs;
+
+	assert.equal(beginImmediateCount, 0);
+	assert.ok(
+		elapsedMs < 2000,
+		`Expected 250 existing cover restores to short-circuit quickly, took ${elapsedMs.toFixed(2)} ms`
+	);
 });

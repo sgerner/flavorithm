@@ -381,8 +381,10 @@
 				pressed={paused}
 				label="Pause animations"
 				title="Pause animations"
-				onclick={togglePause}><Pause size={17} aria-hidden="true" /></ToggleButton
+				onclick={togglePause}
 			>
+				<Pause size={17} aria-hidden="true" />
+			</ToggleButton>
 			<button
 				type="button"
 				class="icon-button"
@@ -390,8 +392,10 @@
 				disabled={messages.length === 0}
 				use:busyAction={working}
 				aria-label="Clear conversation"
-				title="Clear conversation"><RotateCcw size={17} aria-hidden="true" /></button
+				title="Clear conversation"
 			>
+				<RotateCcw size={17} aria-hidden="true" />
+			</button>
 			<DialogCloseButton size={20} onclick={() => void close()} />
 		</header>
 		{#if busy || syncing}<div class="request-progress" aria-hidden="true"></div>{/if}
@@ -400,8 +404,9 @@
 				<div class="butler-context-copy">
 					<span class="butler-context-label">Recipe:</span>
 					<strong>{activeRecipe.title}</strong>
-					{#if activeContextSummary}<span class="butler-context-meta">{activeContextSummary}</span
-						>{/if}
+					{#if activeContextSummary}<span class="butler-context-meta">
+							{activeContextSummary}
+						</span>{/if}
 				</div>
 				<div class="butler-context-actions">
 					<button
@@ -410,14 +415,18 @@
 						onclick={() => {
 							if (onreturn) onreturn();
 							else void close();
-						}}>Return to recipe</button
+						}}
 					>
+						Return to recipe
+					</button>
 					<button
 						type="button"
 						class="butler-context-clear"
 						use:focusHandoff={{ target: '#butler-message' }}
-						onclick={() => onclearcontext?.()}>Clear context</button
+						onclick={() => onclearcontext?.()}
 					>
+						Clear context
+					</button>
 				</div>
 			</div>
 		{/if}
@@ -442,8 +451,9 @@
 							disabled={!owner}
 							use:busyAction={working}
 							use:focusHandoff={{ target: '#butler-message' }}
-							>{starter.label}<ArrowRight size={14} /></button
-						>{/each}
+						>
+							{starter.label}<ArrowRight size={14} />
+						</button>{/each}
 				</div>
 			{/if}
 			{#each messages as message (message.id)}
@@ -518,17 +528,19 @@
 												}}
 												use:busyAction={working}
 												use:focusHandoff={{ target: '#butler-message' }}
-												aria-label={`Dismiss ${action.title}`}>Dismiss</button
+												aria-label={`Dismiss ${action.title}`}
 											>
+												Dismiss
+											</button>
 										</div>
 									{:else}{@const upsertedRecipeId =
 											action.status === 'applied' ? appliedUpsertRecipeId(action) : undefined}
 										<div class="action-applied-footer">
-											<span class="action-result"
-												>{#if action.status === 'applied'}<Check
+											<span class="action-result">
+												{#if action.status === 'applied'}<Check
 														size={13}
-													/>Applied{:else}Dismissed{/if}</span
-											>{#if upsertedRecipeId}<button
+													/>Applied{:else}Dismissed{/if}
+											</span>{#if upsertedRecipeId}<button
 													type="button"
 													class="open-applied-recipe"
 													aria-label={labels?.openRecipe ?? 'Open recipe'}
@@ -536,8 +548,10 @@
 														void close({ restoreRecipe: false });
 														if (onopenrecipe) onopenrecipe(upsertedRecipeId);
 														else onclearcontext?.();
-													}}>Open recipe</button
-												>{/if}
+													}}
+												>
+													Open recipe
+												</button>{/if}
 										</div>{/if}
 								</section>
 							{/each}
@@ -553,17 +567,19 @@
 			{/each}
 		</div>
 		<div class="butler-working" class:sr-only={!busy} role="status" aria-live="polite">
-			{#if busy}<span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span><span
-					>Basil is considering…</span
-				>{/if}
+			{#if busy}<span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>
+					Basil is considering…
+				</span>{/if}
 		</div>
 		{#if error}<div class="butler-error" role="alert">
 				<p>{error}</p>
 				{#if failedPrompt}<button
 						onclick={() => chat.retry()}
 						use:busyAction={working}
-						use:focusHandoff={{ target: '#butler-message' }}>Try again</button
-					>{/if}
+						use:focusHandoff={{ target: '#butler-message' }}
+					>
+						Try again
+					</button>{/if}
 			</div>{/if}
 		<form
 			onsubmit={(event) => {
@@ -592,16 +608,20 @@
 					onclick={stop}
 					use:focusHandoff={{ target: '#butler-message' }}
 					aria-label="Stop reply"
-					title="Stop reply"><Square size={16} /></button
+					title="Stop reply"
 				>
+					<Square size={16} />
+				</button>
 			{:else}<button
 					class="butler-primary butler-send"
 					type="submit"
 					disabled={!draft.trim() || !owner}
 					use:busyAction={working}
 					use:focusHandoff={{ target: '#butler-message' }}
-					aria-label="Send message"><Send size={18} /></button
-				>{/if}
+					aria-label="Send message"
+				>
+					<Send size={18} />
+				</button>{/if}
 		</form>
 		<div class="sync-line" role="status">
 			{#if syncing}<LoaderCircle size={12} class="spin" />Saving changes…{:else if pendingSync}Changes

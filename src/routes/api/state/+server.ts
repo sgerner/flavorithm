@@ -4,8 +4,7 @@ import {
 	assertIdentityPreconditions,
 	assertSameOrigin,
 	errorResponse,
-	getState,
-	getStateEtag,
+	getStateWithEtag,
 	readJson,
 	saveStateWithEtag,
 	validateAppStateForSave
@@ -15,10 +14,10 @@ export const GET: RequestHandler = async ({ locals, request, url }) => {
 	try {
 		if (!locals.user) return Response.json({ error: 'Authentication required' }, { status: 401 });
 		assertIdentityPreconditions(locals.user, { request, url });
-		const state = getState(locals.user);
+		const { state, etag } = getStateWithEtag(locals.user);
 		return Response.json(
 			{ state, userId: locals.user.id, householdId: locals.user.householdId },
-			{ headers: state ? { ETag: getStateEtag(locals.user) } : {} }
+			{ headers: etag ? { ETag: etag } : {} }
 		);
 	} catch (error) {
 		return errorResponse(error);

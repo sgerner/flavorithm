@@ -1,5 +1,5 @@
 import type { NutritionMode, RecipeTab } from './recipe-detail.ts';
-import type { Recipe } from './types.ts';
+import type { Meal, Recipe } from './types.ts';
 
 export type ResumeFocusTarget = 'ask-basil' | null;
 
@@ -19,6 +19,7 @@ export type ActiveCookingBarMatch = {
 	key: string;
 	session: ActiveCookingSession;
 	recipe: Recipe;
+	meal?: Meal | null;
 };
 
 export function normalizeStepText(step: string): string {
@@ -129,6 +130,15 @@ export function isCookingSessionActive(session: ActiveCookingSession | undefined
 	return session.completedSteps.length > 0 || session.customServings !== undefined;
 }
 
+export function findCookingSessionMeal(
+	meals: readonly Meal[],
+	mealId: string | null | undefined,
+	recipeId: string
+): Meal | null {
+	if (!mealId) return null;
+	return meals.find((meal) => meal.id === mealId && meal.recipeId === recipeId) ?? null;
+}
+
 export function resolveCookingSessionServings(
 	session: ActiveCookingSession | undefined,
 	requestedServings: number | undefined,
@@ -152,7 +162,8 @@ export function cloneCookingSession(
 export function pickLatestActiveCookingSession(
 	sessions: Record<string, ActiveCookingSession>,
 	ownerPrefix: string,
-	recipesById: Map<string, Recipe>
+	recipesById: Map<string, Recipe>,
+	meals?: readonly Meal[]
 ): ActiveCookingBarMatch | null {
 	let best: ActiveCookingBarMatch | null = null;
 	for (const [key, session] of Object.entries(sessions)) {
@@ -163,6 +174,9 @@ export function pickLatestActiveCookingSession(
 		if (!best || session.updatedAt > best.session.updatedAt) {
 			best = { key, session, recipe };
 		}
+	}
+	if (best && meals) {
+		best.meal = findCookingSessionMeal(meals, best.session.mealId, best.recipe.id);
 	}
 	return best;
 }

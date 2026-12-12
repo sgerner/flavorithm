@@ -195,6 +195,23 @@ test('editing an open saved recipe preserves selectedId on cancel and updates sa
 			?.nutritionStale,
 		false
 	);
+
+	// Combined quantity and non-zero macro edits clear nutritionStale and nutritionNeedsRefresh.
+	const combinedRescaleAndMacros = applyEditedRecipe(rescaled.recipes, rescaled.selectedId, {
+		...rescaled.saved!,
+		servings: 8,
+		ingredients: [
+			...rescaled.saved!.ingredients,
+			{ name: 'chicken breast', quantity: 400, unit: 'g' }
+		],
+		nutrition: { ...rescaled.saved!.nutrition, calories: 580, protein: 35 }
+	});
+	assert.equal(combinedRescaleAndMacros.nutritionNeedsRefresh, false);
+	assert.equal(
+		resolveSelectedRecipe(combinedRescaleAndMacros.recipes, combinedRescaleAndMacros.selectedId)
+			?.nutritionStale,
+		false
+	);
 });
 
 test('Basil edit subflow with selectedId === null keeps selectedId null on cancel and promotes saved or unsaved recipes on save', () => {
@@ -424,7 +441,7 @@ test('meal scheduling separates plannedRecipeId from selectedId across RecipeDet
 			reason: 'missing'
 		}
 	);
-	for (const badServings of [0, 2.5, MAX_SERVINGS + 1]) {
+	for (const badServings of [0, 0.24, -1, MAX_SERVINGS + 1]) {
 		assert.deepEqual(
 			completePlanMeal(recipes, openRecipe.id, '2026-11-21', 'Dinner', badServings, () => 'meal-1'),
 			{
@@ -433,6 +450,16 @@ test('meal scheduling separates plannedRecipeId from selectedId across RecipeDet
 			}
 		);
 	}
+	const fractionalYield = completePlanMeal(
+		recipes,
+		openRecipe.id,
+		'2026-11-21',
+		'Dinner',
+		1.5,
+		() => 'meal-frac'
+	);
+	assert.equal(fractionalYield.ok, true);
+	if (fractionalYield.ok) assert.equal(fractionalYield.meal.servings, 1.5);
 	const highYield = completePlanMeal(
 		recipes,
 		openRecipe.id,
@@ -646,7 +673,9 @@ test('layered Escape ignores defaultPrevented and dismisses modal, editingRecipe
 		shoppingVoiceActive: true,
 		shoppingEditActive: true,
 		shoppingNoteEditActive: true,
-		pantryDraft: pantryEdit
+		pantryDraft: pantryEdit,
+		renamingMenuId: 'menu-1',
+		menusPanelOpen: true
 	});
 
 	// Non-Escape keys and defaultPrevented Escape (e.g. ButlerChat or pantry input) are ignored.
@@ -744,8 +773,23 @@ test('layered Escape ignores defaultPrevented and dismisses modal, editingRecipe
 	assert.equal(step.dismissed, 'pantryDraft');
 	state = step.state;
 	assert.equal(state.pantryDraft, null);
+	assert.equal(state.renamingMenuId, 'menu-1');
+	assert.equal(state.menusPanelOpen, true);
 
-	// 10th Escape with nothing open is a no-op.
+	// 10th Escape cancels inline menu rename without closing menusPanel.
+	step = dismissEscapeLayer({ key: 'Escape' }, state);
+	assert.equal(step.dismissed, 'menuRename');
+	state = step.state;
+	assert.equal(state.renamingMenuId, '');
+	assert.equal(state.menusPanelOpen, true);
+
+	// 11th Escape closes menusPanel.
+	step = dismissEscapeLayer({ key: 'Escape' }, state);
+	assert.equal(step.dismissed, 'menusPanel');
+	state = step.state;
+	assert.equal(state.menusPanelOpen, false);
+
+	// 12th Escape with nothing open is a no-op.
 	step = dismissEscapeLayer({ key: 'Escape' }, state);
 	assert.equal(step.dismissed, 'none');
 });

@@ -17,6 +17,7 @@ import {
 	consumeRateLimit,
 	getSessionBinding
 } from '#lib/server/db.ts';
+import { SESSION_COOKIE } from '#lib/server/sso.ts';
 import {
 	ChatGPTOAuthError,
 	disconnectChatGPTAccount,
@@ -160,7 +161,7 @@ export const POST: RequestHandler = async (event) => {
 			);
 		}
 
-		const sessionToken = event.cookies.get('flavorithm_session');
+		const sessionToken = event.cookies.get(SESSION_COOKIE);
 		const sessionBinding = getSessionBinding(sessionToken);
 		if (!sessionBinding) return sessionExpiredResponse();
 		if (parsed.data.action === 'poll' || parsed.data.action === 'cancel') {

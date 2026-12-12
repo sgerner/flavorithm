@@ -9,8 +9,7 @@ import {
 	deleteUserAccount,
 	deleteSession,
 	errorResponse,
-	getState,
-	getStateEtag,
+	getStateWithEtag,
 	issueEmailVerification,
 	issuePasswordReset,
 	loginUser,
@@ -23,7 +22,14 @@ import {
 	updateAccountProfile,
 	verifyEmailToken
 } from '#lib/server/db.ts';
-import { getAuthMetadata, getAuthMode } from '#lib/server/sso.ts';
+import {
+	SESSION_COOKIE,
+	clearSessionCookie,
+	getAuthMetadata,
+	getAuthMode,
+	requestOriginIsSecure,
+	setSessionCookie
+} from '#lib/server/sso.ts';
 
 const authActionSchema = z.discriminatedUnion('action', [
 	z.object({
@@ -84,29 +90,12 @@ function passwordResetOrigin(request: Request): string {
 	}
 }
 
-function setSessionCookie(
-	cookies: Parameters<RequestHandler>[0]['cookies'],
-	request: Request,
-	token: string,
-	expiresAt: number
-) {
-	const forwardedProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim();
-	cookies.set('flavorithm_session', token, {
-		path: '/',
-		httpOnly: true,
-		secure: new URL(request.url).protocol === 'https:' || forwardedProto === 'https',
-		sameSite: 'lax',
-		expires: new Date(expiresAt),
-		maxAge: Math.max(0, Math.floor((expiresAt - Date.now()) / 1000))
-	});
-}
-
 export const GET: RequestHandler = async ({ locals, url }) => {
 	const authMode = locals.authMode ?? getAuthMode() ?? 'invalid';
 	const authMetadata = getAuthMetadata(authMode);
 	const hydrate = url?.searchParams.get('hydrate') === '1';
-	const state = hydrate && locals.user ? getState(locals.user) : null;
-	const etag = state && locals.user ? getStateEtag(locals.user) : null;
+	const { state, etag } =
+		hydrate && locals.user ? getStateWithEtag(locals.user) : { state: null, etag: null };
 	return Response.json(
 		{
 			user: locals.user,
@@ -149,8 +138,8 @@ export const POST: RequestHandler = async (event) => {
 			});
 		}
 		if (payload.action === 'logout') {
-			deleteSession(event.cookies.get('flavorithm_session'));
-			event.cookies.delete('flavorithm_session', { path: '/' });
+			deleteSession(event.cookies.get(SESSION_COOKIE));
+			clearSessionCookie(event.cookies);
 			return Response.json({ user: null });
 		}
 		const ip = clientAddress(event);
@@ -160,7 +149,7 @@ export const POST: RequestHandler = async (event) => {
 			if (!event.locals.user) throw new ApiError(401, 'Authentication required', 'session_expired');
 			consumeRateLimit(`delete-account:${event.locals.user.id}`, 5, 15 * 60 * 1000);
 			await deleteUserAccount(event.locals.user.id, payload.password);
-			event.cookies.delete('flavorithm_session', { path: '/' });
+			clearSessionCookie(event.cookies);
 			return Response.json({ user: null });
 		}
 		if (payload.action === 'changePassword') {
@@ -171,7 +160,12 @@ export const POST: RequestHandler = async (event) => {
 				payload.currentPassword,
 				payload.newPassword
 			);
-			setSessionCookie(event.cookies, event.request, result.token, result.expiresAt);
+			setSessionCookie(
+				event.cookies,
+				result.token,
+				result.expiresAt,
+				requestOriginIsSecure(event.url ?? new URL(event.request.url), event.request)
+			);
 			return Response.json({ user: result.user });
 		}
 		if (payload.action === 'updateAccountProfile') {
@@ -183,7 +177,12 @@ export const POST: RequestHandler = async (event) => {
 				currentPassword: payload.currentPassword
 			});
 			if (result.token && result.expiresAt !== undefined) {
-				setSessionCookie(event.cookies, event.request, result.token, result.expiresAt);
+				setSessionCookie(
+					event.cookies,
+					result.token,
+					result.expiresAt,
+					requestOriginIsSecure(event.url ?? new URL(event.request.url), event.request)
+				);
 			}
 			return Response.json({ user: result.user });
 		}
@@ -245,7 +244,7 @@ export const POST: RequestHandler = async (event) => {
 		if (payload.action === 'resetPassword') {
 			consumeRateLimit(`password-reset-complete-ip:${ip}`, 10, 15 * 60 * 1000);
 			await resetUserPassword(payload.token, payload.password);
-			event.cookies.delete('flavorithm_session', { path: '/' });
+			clearSessionCookie(event.cookies);
 			return Response.json({ user: null });
 		}
 
@@ -254,9 +253,13 @@ export const POST: RequestHandler = async (event) => {
 		if (payload.action === 'register') {
 			consumeRateLimit(`register-ip:${ip}`, 5, 60 * 60 * 1000);
 			const result = await registerUser(payload.name, email, payload.password, payload.inviteCode);
-			setSessionCookie(event.cookies, event.request, result.token, result.expiresAt);
-			const state = getState(result.user);
-			const etag = state ? getStateEtag(result.user) : null;
+			setSessionCookie(
+				event.cookies,
+				result.token,
+				result.expiresAt,
+				requestOriginIsSecure(event.url ?? new URL(event.request.url), event.request)
+			);
+			const { state, etag } = getStateWithEtag(result.user);
 			return Response.json(
 				{ user: result.user, state, etag },
 				{ status: 201, ...(etag ? { headers: { ETag: etag } } : {}) }
@@ -264,9 +267,13 @@ export const POST: RequestHandler = async (event) => {
 		}
 
 		const result = await loginUser(email, payload.password);
-		setSessionCookie(event.cookies, event.request, result.token, result.expiresAt);
-		const state = getState(result.user);
-		const etag = state ? getStateEtag(result.user) : null;
+		setSessionCookie(
+			event.cookies,
+			result.token,
+			result.expiresAt,
+			requestOriginIsSecure(event.url ?? new URL(event.request.url), event.request)
+		);
+		const { state, etag } = getStateWithEtag(result.user);
 		return Response.json(
 			{ user: result.user, state, etag },
 			etag ? { headers: { ETag: etag } } : undefined

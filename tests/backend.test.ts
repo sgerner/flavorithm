@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHook } from 'node:async_hooks';
 import { createHash, randomBytes, scrypt as scryptCallback } from 'node:crypto';
 import { test } from 'node:test';
+import { IDENTITY_MISMATCH_CODE } from '../src/lib/identity-headers.ts';
 
 process.env.FLAVORITHM_DB_PATH = ':memory:';
 const backendModulePath: string = '../src/lib/server/db.ts';
@@ -726,7 +727,7 @@ test('normalized pantry drafts always satisfy validateAppState while raw null qu
 	assert.equal(validatedClamped.pantry[0].name.length, 199);
 });
 
-test('validateAppState rejects fractional servings and PUT/GET /api/state preserve Basil personalPreferences ratings', async () => {
+test('validateAppState accepts fractional servings, rejects out-of-range servings, and PUT/GET /api/state preserve Basil personalPreferences ratings', async () => {
 	const { applyButlerCommands } = await import('../src/lib/butler.ts');
 	const { sanitizeKitchenState } = await import('../src/lib/guest-storage.ts');
 	const { GET: getStateRoute, PUT: putStateRoute } =
@@ -734,11 +735,19 @@ test('validateAppState rejects fractional servings and PUT/GET /api/state preser
 
 	const fractionalRecipe = data.createInitialState();
 	fractionalRecipe.recipes[0].servings = 2.5;
-	assert.equal(backend.validateAppState(fractionalRecipe), null);
+	assert.ok(backend.validateAppState(fractionalRecipe));
+
+	const lowRecipe = data.createInitialState();
+	lowRecipe.recipes[0].servings = 0.2;
+	assert.equal(backend.validateAppState(lowRecipe), null);
 
 	const fractionalMeal = data.createInitialState();
 	fractionalMeal.meals[0].servings = 1.5;
-	assert.equal(backend.validateAppState(fractionalMeal), null);
+	assert.ok(backend.validateAppState(fractionalMeal));
+
+	const lowMeal = data.createInitialState();
+	lowMeal.meals[0].servings = 0.2;
+	assert.equal(backend.validateAppState(lowMeal), null);
 
 	const registered = await backend.registerUser(
 		'ratings-route-user',
@@ -1400,4 +1409,144 @@ test('saved menus persist in shared household state across two household members
 	const memberLoaded = backend.getState(joinedMember);
 	assert.ok(memberLoaded);
 	assert.deepEqual(memberLoaded.menus, nextState.menus);
+});
+
+test('getStateWithEtag reads state and ETag in one SQLite query and handles ratings, legacy rows, missing/invalid state, and identity errors', async () => {
+	const account = await backend.registerUser(
+		'Single Read User',
+		'single-read@example.com',
+		'correct horse battery'
+	);
+	const initial = backend.getState(account.user);
+	assert.ok(initial);
+	const targetRecipe = initial.recipes[0]!;
+	const ratedState = {
+		...initial,
+		recipes: initial.recipes.map((recipe: Record<string, unknown>, index: number) =>
+			index === 0 ? { ...recipe, rating: 4 } : recipe
+		)
+	};
+	const saved = backend.saveStateWithEtag(account.user, ratedState, {
+		ifMatch: backend.getStateEtag(account.user),
+		ifNoneMatch: null
+	});
+
+	const db = backend.getDatabase();
+	const originalPrepare = db.prepare.bind(db);
+	const countQueries = <T>(fn: () => T): { result: T; queries: number } => {
+		let queries = 0;
+		db.prepare = ((...args: Parameters<typeof originalPrepare>) => {
+			queries += 1;
+			return originalPrepare(...args);
+		}) as typeof db.prepare;
+		try {
+			return { result: fn(), queries };
+		} finally {
+			db.prepare = originalPrepare;
+		}
+	};
+
+	const { result: loaded, queries: withEtagQueries } = countQueries(() =>
+		backend.getStateWithEtag(account.user)
+	);
+	assert.equal(withEtagQueries, 1);
+	assert.ok(loaded.state);
+	assert.equal(loaded.etag, saved.etag);
+	assert.equal(loaded.etag, backend.getStateEtag(account.user));
+	assert.equal(
+		loaded.state.recipes.find((recipe: { id: string }) => recipe.id === targetRecipe.id)?.rating,
+		4
+	);
+
+	const { result: stateOnly, queries: getStateQueries } = countQueries(() =>
+		backend.getState(account.user)
+	);
+	assert.equal(getStateQueries, 1);
+	assert.deepEqual(stateOnly, loaded.state);
+
+	// Missing user_preferences falls back to sanitized DEFAULT_PREFERENCES and version 0
+	db.prepare('DELETE FROM user_preferences WHERE user_id = ?').run(account.user.id);
+	const { result: withoutPrefs, queries: withoutPrefsQueries } = countQueries(() =>
+		backend.getStateWithEtag(account.user)
+	);
+	assert.equal(withoutPrefsQueries, 1);
+	assert.ok(withoutPrefs.state);
+	assert.equal(withoutPrefs.etag, backend.getStateEtag(account.user));
+	assert.equal(withoutPrefs.state.preferences.diet, 'none');
+	assert.equal(
+		withoutPrefs.state.recipes.find((recipe: { id: string }) => recipe.id === targetRecipe.id)
+			?.rating,
+		undefined
+	);
+
+	// Legacy unnormalized state_json row falls back to Zod normalization via validateKitchenStateInPlace
+	const legacyRow = {
+		pantry: [],
+		recipes: [
+			{
+				...targetRecipe,
+				name: `  ${targetRecipe.name}  `,
+				legacyExtraField: 'ignored'
+			}
+		],
+		meals: [],
+		shopping: [],
+		legacyRootField: true
+	};
+	db.prepare(
+		'UPDATE household_state SET state_json = ?, version = version + 1 WHERE household_id = ?'
+	).run(JSON.stringify(legacyRow), account.user.householdId);
+	const { result: legacyLoaded, queries: legacyQueries } = countQueries(() =>
+		backend.getStateWithEtag(account.user)
+	);
+	assert.equal(legacyQueries, 1);
+	assert.ok(legacyLoaded.state);
+	assert.equal(legacyLoaded.etag, backend.getStateEtag(account.user));
+	assert.equal(legacyLoaded.state.recipes[0]?.name, targetRecipe.name);
+	assert.equal('legacyRootField' in legacyLoaded.state, false);
+
+	// Malformed JSON and schema-invalid JSON return { state: null, etag: null }
+	db.prepare('UPDATE household_state SET state_json = ? WHERE household_id = ?').run(
+		'{not valid json',
+		account.user.householdId
+	);
+	assert.deepEqual(backend.getStateWithEtag(account.user), { state: null, etag: null });
+
+	db.prepare('UPDATE household_state SET state_json = ? WHERE household_id = ?').run(
+		JSON.stringify({ pantry: 'invalid', recipes: [] }),
+		account.user.householdId
+	);
+	assert.deepEqual(backend.getStateWithEtag(account.user), { state: null, etag: null });
+
+	// Missing household_state row returns { state: null, etag: null }
+	db.prepare('DELETE FROM household_state WHERE household_id = ?').run(account.user.householdId);
+	assert.deepEqual(backend.getStateWithEtag(account.user), { state: null, etag: null });
+
+	// Missing user throws 401 Authentication required before inspecting state_json
+	assert.throws(
+		() => backend.getStateWithEtag({ ...account.user, id: 'nonexistent-user-id' }),
+		(error: unknown) => {
+			assert.ok(error instanceof backend.ApiError);
+			const apiError = error as { status: number; message: string; code?: string };
+			assert.equal(apiError.status, 401);
+			assert.equal(apiError.message, 'Authentication required');
+			return true;
+		}
+	);
+
+	// Mismatched household throws 409 IDENTITY_MISMATCH_CODE before inspecting state_json
+	assert.throws(
+		() => backend.getStateWithEtag({ ...account.user, householdId: 'stale-household-id' }),
+		(error: unknown) => {
+			assert.ok(error instanceof backend.ApiError);
+			const apiError = error as { status: number; message: string; code?: string };
+			assert.equal(apiError.status, 409);
+			assert.equal(
+				apiError.message,
+				'Your household changed. Reload the latest kitchen and try again.'
+			);
+			assert.equal(apiError.code, IDENTITY_MISMATCH_CODE);
+			return true;
+		}
+	);
 });

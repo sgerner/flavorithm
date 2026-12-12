@@ -1,5 +1,5 @@
 import { reconcileCompletedSteps } from '#lib/cooking-session.ts';
-import { hasZeroNutrition } from '#lib/recipe-collection.ts';
+import { mergeEditedRecipe } from '#lib/recipe-collection.ts';
 import { isValidServings } from '#lib/recipe-draft.ts';
 import type { AppState, Meal, Recipe } from '#lib/types.ts';
 import { resolveClosedDialog, type ResumeDialog } from '#lib/voice-config.ts';
@@ -49,6 +49,8 @@ export type EscapeLayerState<
 	shoppingEditActive?: boolean;
 	shoppingNoteEditActive?: boolean;
 	pantryDraft?: TPantryDraft | null;
+	renamingMenuId?: string;
+	menusPanelOpen?: boolean;
 };
 
 export function isRecipeDetailInert(modal: string, editingRecipe: Recipe | null): boolean {
@@ -152,30 +154,15 @@ export function applyEditedRecipe(
 			completedSteps: completedSteps ? [...completedSteps] : []
 		};
 	}
-	const nutritionNeedsRefresh =
-		previous.servings !== updated.servings ||
-		JSON.stringify(previous.ingredients) !== JSON.stringify(updated.ingredients);
-	const nutritionChanged = JSON.stringify(previous.nutrition) !== JSON.stringify(updated.nutrition);
-	const zeroNutrition = hasZeroNutrition(updated.nutrition);
-	const { sampleSaved: _sampleSaved, ...cleanUpdated } = updated;
-	const saved: Recipe = {
-		...cleanUpdated,
-		saved: true,
-		nutritionStale: nutritionNeedsRefresh
-			? true
-			: updated.provenance === 'manual' && zeroNutrition
-				? true
-				: nutritionChanged && !zeroNutrition
-					? false
-					: previous.nutritionStale
-	};
+	const merged = mergeEditedRecipe(previous, updated, previous);
+	const saved = merged.recipe;
 	return {
 		recipes: recipes.map((item) => (item.id === saved.id ? saved : item)),
 		selectedId: saved.id,
 		editingRecipe: null,
 		editingRecipeMode: 'edit',
 		saved,
-		nutritionNeedsRefresh,
+		nutritionNeedsRefresh: merged.nutritionNeedsRefresh,
 		completedSteps: reconcileCompletedSteps(previous.steps, saved.steps, completedSteps ?? [])
 	};
 }
@@ -388,7 +375,9 @@ export function dismissEscapeLayer<TMember = unknown, TPantryDraft = unknown>(
 		| 'shoppingVoice'
 		| 'shoppingEdit'
 		| 'shoppingNoteEdit'
-		| 'pantryDraft';
+		| 'pantryDraft'
+		| 'menuRename'
+		| 'menusPanel';
 	state: EscapeLayerState<TMember, TPantryDraft>;
 } {
 	if (event.key !== 'Escape' || event.defaultPrevented) {
@@ -475,6 +464,24 @@ export function dismissEscapeLayer<TMember = unknown, TPantryDraft = unknown>(
 			state: {
 				...state,
 				pantryDraft: null
+			}
+		};
+	}
+	if (state.renamingMenuId) {
+		return {
+			dismissed: 'menuRename',
+			state: {
+				...state,
+				renamingMenuId: ''
+			}
+		};
+	}
+	if (state.menusPanelOpen) {
+		return {
+			dismissed: 'menusPanel',
+			state: {
+				...state,
+				menusPanelOpen: false
 			}
 		};
 	}

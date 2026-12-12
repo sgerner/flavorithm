@@ -16,6 +16,7 @@ type Rgb = [number, number, number];
 const ROOT = process.cwd();
 const APP_CSS_PATH = path.join(ROOT, 'src/app.css');
 const PAGE_SVELTE_PATH = path.join(ROOT, 'src/routes/+page.svelte');
+const PANTRY_VIEW_SVELTE_PATH = path.join(ROOT, 'src/lib/components/PantryView.svelte');
 const SKELETON_THEMES_DIR = path.join(ROOT, 'node_modules/@skeletonlabs/skeleton/src/themes');
 
 function oklchToLinearRgb(L: number, C: number, h: number): Rgb {
@@ -553,6 +554,37 @@ test('all 24 selectable themes are imported once and calibrated across all 48 li
 		assert.ok(chipRule.body.includes('var(--chip-active-border)'));
 		assert.ok(!chipRule.body.includes('var(--green)'));
 	}
+
+	const pantryViewSvelte = fs.readFileSync(PANTRY_VIEW_SVELTE_PATH, 'utf8');
+	const pantryRules = extractSvelteStyleBlocks(pantryViewSvelte).flatMap((css) =>
+		extractCssRuleBlocks(css)
+	);
+	const pantryInStockRule = pantryRules.find(
+		(rule) =>
+			!rule.media && splitTopLevelSelectors(rule.selector).includes('.pantry-stock-toggle.in-stock')
+	);
+	assert.ok(
+		pantryInStockRule,
+		'Expected .pantry-stock-toggle.in-stock rule in src/lib/components/PantryView.svelte'
+	);
+	assert.ok(pantryInStockRule.body.includes('var(--chip-active-bg)'));
+	assert.ok(pantryInStockRule.body.includes('var(--chip-active-border)'));
+	assert.ok(pantryInStockRule.body.includes('var(--ink)'));
+	assert.ok(!pantryInStockRule.body.includes('var(--green)'));
+	assert.ok(!pantryInStockRule.body.includes('color-mix('));
+
+	const pantryInStockHoverRule = pantryRules.find(
+		(rule) =>
+			!rule.media &&
+			splitTopLevelSelectors(rule.selector).includes('.pantry-stock-toggle.in-stock:hover')
+	);
+	assert.ok(
+		pantryInStockHoverRule,
+		'Expected .pantry-stock-toggle.in-stock:hover rule in src/lib/components/PantryView.svelte'
+	);
+	assert.ok(pantryInStockHoverRule.body.includes('var(--wash)'));
+	assert.ok(!pantryInStockHoverRule.body.includes('var(--green)'));
+	assert.ok(!pantryInStockHoverRule.body.includes('color-mix('));
 
 	const primaryGroupRule = appRules.find(
 		(rule) => !rule.media && rule.selector.includes('nav button.current')

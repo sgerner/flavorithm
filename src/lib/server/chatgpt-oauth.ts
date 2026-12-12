@@ -11,6 +11,7 @@ import { hash, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRemoteJWKSet, customFetch, jwtVerify, type JWTPayload } from 'jose';
 import { ApiError, consumeRateLimit } from '#lib/server/db.ts';
+import { escapeHtml, standaloneHtmlResponse } from '#lib/server/sso.ts';
 import {
 	canDecryptChatGPTCredentials,
 	claimChatGPTRefreshLease,
@@ -580,33 +581,10 @@ function htmlResponse(
 	const safeMessage = escapeHtml(message);
 	const link = target ? `<p><a href="${escapeHtml(target)}">Return to Flavorithm</a></p>` : '';
 	const title = success ? 'ChatGPT connected' : 'ChatGPT connection';
-	return new Response(
+	return standaloneHtmlResponse(
 		`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><body><main><h1>${title}</h1><p>${safeMessage}</p>${link}</main></body></html>`,
-		{
-			status,
-			headers: {
-				'Content-Type': 'text/html; charset=utf-8',
-				'Cache-Control': 'no-store, max-age=0',
-				'Content-Security-Policy':
-					"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-				'X-Content-Type-Options': 'nosniff',
-				'Referrer-Policy': 'no-referrer'
-			}
-		}
+		{ status, cacheControl: 'no-store, max-age=0' }
 	);
-}
-
-function escapeHtml(value: string): string {
-	return value.replace(/[&<>"']/g, (char) => {
-		const escapes: Record<string, string> = {
-			'&': '&amp;',
-			'<': '&lt;',
-			'>': '&gt;',
-			'"': '&quot;',
-			"'": '&#39;'
-		};
-		return escapes[char]!;
-	});
 }
 
 function loopbackAddress(request: IncomingMessage): boolean {

@@ -31,15 +31,11 @@
 	import {
 		countRemainingShoppingItems,
 		createShoppingAttributionIndex,
-		deleteShoppingItem,
 		deriveMealPlanScopeBarState,
 		deriveShoppingItemAttribution,
 		filterShoppingItems,
 		MAX_SHOPPING_RANGE_DAYS,
 		normalizeShoppingItem,
-		revertShoppingItem,
-		resolveShoppingFilter,
-		restoreShoppingItem,
 		setShoppingItemChecked,
 		sortShoppingItems,
 		validateShoppingDateRange,
@@ -52,20 +48,20 @@
 		type ShoppingSourceScopeOption
 	} from '#lib/kitchen-workflows.ts';
 	import {
-		addQuickShoppingItems,
-		clearShoppingItemNote,
-		commitShoppingDraft,
+		activeOptionId,
+		buildShoppingQuickAddIndex,
 		commitShoppingNoteDraft,
-		formatPinnedQuickAddNotice,
+		rankShoppingQuickAddSuggestions,
 		resolveNextSurvivingRowId,
 		SHOPPING_SORT_OPTIONS,
 		shoppingFocusSelectors,
 		shoppingProgressPercent,
 		shoppingSourceLabel,
-		switchShoppingDraft,
-		switchShoppingNoteDraft,
+		stepPickerActive,
 		type ShoppingDraftWithId,
-		type ShoppingNoteDraft
+		type ShoppingNoteDraft,
+		type ShoppingQuickAddSelection,
+		type ShoppingQuickAddSuggestion
 	} from '#lib/list-editors.ts';
 	import { fadeMotion, motionDuration, revealMotion } from '#lib/motion.ts';
 	import { maxPlannerShoppingEndDate, plannerShoppingRangeInvalidFields } from '#lib/planner.ts';
@@ -102,7 +98,6 @@
 		showVoiceBanner = false,
 		voiceSession,
 		commitInlineEdits,
-		notify,
 		onAnnounceFilter,
 		onExportList,
 		onDictateShopping,
@@ -171,25 +166,24 @@
 		showVoiceBanner?: boolean;
 		voiceSession?: Snippet;
 		commitInlineEdits: () => void;
-		notify: (message: string, undo?: () => void) => void;
 		onAnnounceFilter?: (debounced?: boolean) => void;
 		onExportList: () => void;
 		onDictateShopping: () => void;
 		onMovePurchasedToPantry: (selectedIds?: string[]) => void;
 		onBrowseRecipes: () => void;
-		onAddQuickItem?: () => void;
+		onAddQuickItem: (selection?: ShoppingQuickAddSelection) => void;
 		onShoppingInput?: (value: string) => void;
-		onRemoveItem?: (item: AppState['shopping'][number]) => void | Promise<void>;
-		onStartEdit?: (
+		onRemoveItem: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onStartEdit: (
 			item: AppState['shopping'][number],
 			field?: 'name' | 'quantity' | 'unit'
 		) => void | Promise<void>;
-		onFinishEdit?: (item: AppState['shopping'][number]) => void | Promise<void>;
-		onCancelEdit?: (item: AppState['shopping'][number]) => void | Promise<void>;
-		onStartEditNote?: (item: AppState['shopping'][number]) => void | Promise<void>;
-		onFinishEditNote?: (item: AppState['shopping'][number]) => void | Promise<void>;
-		onClearNote?: (item: AppState['shopping'][number]) => void | Promise<void>;
-		onCancelEditNote?: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onFinishEdit: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onCancelEdit: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onStartEditNote: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onFinishEditNote: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onClearNote: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onCancelEditNote: (item: AppState['shopping'][number]) => void | Promise<void>;
 		onSelectSource?: (sourceKey: string) => void;
 		onClearScope?: () => void;
 		onOpenAttributionRecipe?: (dish: ShoppingDishLink) => void;
@@ -446,12 +440,6 @@
 		if (!editingShoppingId) pinnedShoppingRow = null;
 	}
 
-	function capturePinnedShoppingRow(itemId: string) {
-		if (pinnedShoppingRow?.id === itemId) return;
-		const index = visibleShopping.findIndex((entry) => entry.id === itemId);
-		pinnedShoppingRow = index >= 0 ? { id: itemId, index } : null;
-	}
-
 	function computeSurvivingShoppingIds(): string[] {
 		const pinnedIds = [editingShoppingId, editingShoppingNoteId].filter(Boolean);
 		const filtered = filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter, {
@@ -475,139 +463,31 @@
 		item: AppState['shopping'][number],
 		field: 'name' | 'quantity' | 'unit' = 'quantity'
 	) {
-		if (onStartEdit) {
-			await onStartEdit(item, field);
-			return;
-		}
-		capturePinnedShoppingRow(item.id);
-		if (editingShoppingNoteId) {
-			commitShoppingNoteDraft(kitchen.shopping, editingShoppingNoteId, editingShoppingNoteDraft);
-			editingShoppingNoteId = '';
-			editingShoppingNoteDraft = null;
-			editingShoppingNoteSnapshot = null;
-		}
-		const switched = switchShoppingDraft(
-			kitchen.shopping,
-			editingShoppingId,
-			editingShoppingDraft,
-			item
-		);
-		editingShoppingSnapshot = switched.snapshot;
-		editingShoppingId = switched.id;
-		editingShoppingDraft = switched.draft;
-		await tick();
-		focusFirstMatching(
-			[`[data-shopping-${field}="${escapeSelectorValue(item.id)}"]`],
-			activeFocusDoc()
-		);
+		await onStartEdit(item, field);
 	}
 
 	async function startEditingShoppingNote(item: AppState['shopping'][number]) {
-		if (onStartEditNote) {
-			await onStartEditNote(item);
-			return;
-		}
-		capturePinnedShoppingRow(item.id);
-		if (editingShoppingId) {
-			commitShoppingDraft(kitchen.shopping, editingShoppingId, editingShoppingDraft);
-			editingShoppingId = '';
-			editingShoppingDraft = null;
-			editingShoppingSnapshot = null;
-		}
-		const switched = switchShoppingNoteDraft(
-			kitchen.shopping,
-			editingShoppingNoteId,
-			editingShoppingNoteDraft,
-			item
-		);
-		editingShoppingNoteSnapshot = switched.snapshot;
-		editingShoppingNoteId = switched.id;
-		editingShoppingNoteDraft = switched.draft;
-		await tick();
-		focusFirstMatching(
-			[`[data-shopping-note="${escapeSelectorValue(item.id)}"]`],
-			activeFocusDoc()
-		);
+		await onStartEditNote(item);
 	}
 
 	async function finishEditingShoppingNote(item: AppState['shopping'][number]) {
-		if (onFinishEditNote) {
-			await onFinishEditNote(item);
-			return;
-		}
-		const id = item.id;
-		applyShoppingNoteEdit(item);
-		clearEditingShoppingNoteState();
-		await tick();
-		focusFirstMatching(shoppingFocusSelectors(id, 'note'), activeFocusDoc());
+		await onFinishEditNote(item);
 	}
 
 	async function clearShoppingNote(item: AppState['shopping'][number]) {
-		if (onClearNote) {
-			await onClearNote(item);
-			return;
-		}
-		const id = item.id;
-		const previousNote = (
-			(editingShoppingNoteId === id ? editingShoppingNoteSnapshot?.note : undefined) ??
-			item.note ??
-			''
-		).trim();
-		const cleared = clearShoppingItemNote(kitchen.shopping, id);
-		clearEditingShoppingNoteState();
-		if (cleared && previousNote) {
-			notify(`Note cleared for ${item.name}.`, () => {
-				const current = kitchen.shopping.find((entry) => entry.id === id);
-				if (!current) return;
-				if (editingShoppingNoteId === id) clearEditingShoppingNoteState();
-				normalizeShoppingItem(current, {
-					name: current.name,
-					quantity: current.quantity,
-					unit: current.unit,
-					note: previousNote
-				});
-			});
-		}
-		await tick();
-		focusFirstMatching(shoppingFocusSelectors(id, 'note'), activeFocusDoc());
+		await onClearNote(item);
 	}
 
 	async function cancelEditingShoppingNote(item: AppState['shopping'][number]) {
-		if (onCancelEditNote) {
-			await onCancelEditNote(item);
-			return;
-		}
-		const id = editingShoppingNoteId;
-		if (id !== item.id) return;
-		if (editingShoppingNoteSnapshot) revertShoppingItem(item, editingShoppingNoteSnapshot);
-		clearEditingShoppingNoteState();
-		await tick();
-		focusFirstMatching(shoppingFocusSelectors(id, 'note'), activeFocusDoc());
+		await onCancelEditNote(item);
 	}
 
 	async function finishEditingShoppingItem(item: AppState['shopping'][number]) {
-		if (onFinishEdit) {
-			await onFinishEdit(item);
-			return;
-		}
-		const id = item.id;
-		applyShoppingEdit(item);
-		clearEditingShoppingState();
-		await tick();
-		focusFirstMatching(shoppingFocusSelectors(id, 'edit'), activeFocusDoc());
+		await onFinishEdit(item);
 	}
 
 	async function cancelEditingShoppingItem(item: AppState['shopping'][number]) {
-		if (onCancelEdit) {
-			await onCancelEdit(item);
-			return;
-		}
-		const id = editingShoppingId;
-		if (id !== item.id) return;
-		if (editingShoppingSnapshot) revertShoppingItem(item, editingShoppingSnapshot);
-		clearEditingShoppingState();
-		await tick();
-		focusFirstMatching(shoppingFocusSelectors(id, 'edit'), activeFocusDoc());
+		await onCancelEdit(item);
 	}
 
 	async function toggleShoppingItemChecked(item: AppState['shopping'][number]) {
@@ -634,87 +514,99 @@
 	}
 
 	async function removeShoppingItem(item: AppState['shopping'][number]) {
-		if (onRemoveItem) {
-			await onRemoveItem(item);
-			return;
-		}
-		const previousIds = visibleShopping.map((entry) => entry.id);
-		if (editingShoppingId === item.id) clearEditingShoppingState();
-		if (editingShoppingNoteId === item.id) clearEditingShoppingNoteState();
-		if (recentlyAddedShoppingIds.includes(item.id)) {
-			recentlyAddedShoppingIds = recentlyAddedShoppingIds.filter((id) => id !== item.id);
-		}
-		const removed = structuredClone($state.snapshot(item));
-		kitchen.shopping = deleteShoppingItem(kitchen, removed.id);
-		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-			clearEditingShoppingState();
-		if (
-			editingShoppingNoteId &&
-			!kitchen.shopping.some((entry) => entry.id === editingShoppingNoteId)
-		)
-			clearEditingShoppingNoteState();
-		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
-		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
-		notify(`${item.name} removed.`, () => {
-			if (editingShoppingId === removed.id) clearEditingShoppingState();
-			if (editingShoppingNoteId === removed.id) clearEditingShoppingNoteState();
-			kitchen.shopping = restoreShoppingItem(kitchen, removed);
-			if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-				clearEditingShoppingState();
-			if (
-				editingShoppingNoteId &&
-				!kitchen.shopping.some((entry) => entry.id === editingShoppingNoteId)
-			)
-				clearEditingShoppingNoteState();
-			shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
-		});
-		const survivingIds = computeSurvivingShoppingIds();
-		const nextRowId = resolveNextSurvivingRowId(previousIds, removed.id, survivingIds);
-		await tick();
-		focusFirstMatching(shoppingFocusSelectors(nextRowId, 'remove'), activeFocusDoc());
+		await onRemoveItem(item);
 	}
 
-	function addShoppingQuickItem() {
-		if (onAddQuickItem) {
-			onAddQuickItem();
+	const quickAddComboboxId = $props.id();
+	let quickAddListEl = $state<HTMLDivElement>();
+	let quickAddOpen = $state(false);
+	let activeSuggestionIndex = $state(-1);
+	let quickAddIndex = $derived(buildShoppingQuickAddIndex(kitchen));
+	let quickAddSuggestions = $derived(
+		rankShoppingQuickAddSuggestions(quickAddIndex, shoppingText, 5)
+	);
+	let trimmedQuickAddText = $derived(shoppingText.trim());
+	let showAddNewFallback = $derived(
+		trimmedQuickAddText.length > 0 &&
+			quickAddSuggestions.length > 0 &&
+			!quickAddSuggestions.some(
+				(item) =>
+					item.nameLower === trimmedQuickAddText.toLowerCase() ||
+					item.quickAddText.toLowerCase() === trimmedQuickAddText.toLowerCase()
+			)
+	);
+	let showQuickAddSuggestions = $derived(
+		quickAddOpen && !voiceBusy && quickAddSuggestions.length > 0
+	);
+	let quickAddComboboxOptions = $derived([
+		...quickAddSuggestions.map((item) => ({ id: item.id, label: item.name })),
+		...(showAddNewFallback ? [{ id: '__quick-add-new__', label: trimmedQuickAddText }] : [])
+	]);
+
+	$effect(() => {
+		if (voiceBusy) {
+			quickAddOpen = false;
+			activeSuggestionIndex = -1;
+		}
+	});
+
+	function closeQuickAddSuggestions() {
+		quickAddOpen = false;
+		activeSuggestionIndex = -1;
+	}
+
+	function selectQuickAddSuggestion(suggestion: ShoppingQuickAddSuggestion) {
+		closeQuickAddSuggestions();
+		shoppingText = suggestion.quickAddText;
+		addShoppingQuickItem({
+			name: suggestion.name,
+			quantity: suggestion.quantity,
+			unit: suggestion.unit,
+			category: suggestion.category
+		});
+	}
+
+	async function handleQuickAddKeydown(event: KeyboardEvent) {
+		if (voiceBusy) return;
+		if (event.key === 'Escape') {
+			if (!showQuickAddSuggestions) return;
+			event.preventDefault();
+			event.stopPropagation();
+			closeQuickAddSuggestions();
 			return;
 		}
-		const result = addQuickShoppingItems(kitchen.shopping, shoppingText, shoppingVoiceInput);
-		if (result.cleared) {
-			shoppingText = '';
-			shoppingVoiceInput = false;
-		}
-		if (result.addedIds.length > 0) {
-			const addedIdSet = new Set(result.addedIds);
-			const addedItems = kitchen.shopping.filter((entry) => addedIdSet.has(entry.id));
-			const visibleAddedIds = new Set(
-				filterShoppingItems(addedItems, shoppingFilter, shoppingSourceFilter, {
-					query: shoppingQuery,
-					recipesById,
-					meals: kitchen.meals,
-					attributionIndex
-				}).map((entry) => entry.id)
+		if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+			if (!quickAddSuggestions.length) return;
+			event.preventDefault();
+			quickAddOpen = true;
+			activeSuggestionIndex = stepPickerActive(
+				quickAddComboboxOptions,
+				activeSuggestionIndex,
+				event.key
 			);
-			const hiddenAdded = addedItems.filter((entry) => !visibleAddedIds.has(entry.id));
-			if (hiddenAdded.length > 0) {
-				const mergedPinned = new Set(recentlyAddedShoppingIds);
-				for (const entry of hiddenAdded) mergedPinned.add(entry.id);
-				recentlyAddedShoppingIds = [...mergedPinned];
-				const sourceLabel =
-					shoppingSourceFilter !== 'all'
-						? activeSourceOption?.shortLabel || shoppingSourceLabel(shoppingSourceFilter)
-						: undefined;
-				notify(
-					formatPinnedQuickAddNotice(hiddenAdded, {
-						query: shoppingQuery,
-						sourceLabel,
-						capped: Boolean(result.notice)
-					})
-				);
-				return;
+			if (activeSuggestionIndex < 0) return;
+			await tick();
+			quickAddListEl
+				?.querySelector(
+					`#${escapeSelectorValue(`${quickAddComboboxId}-option-${activeSuggestionIndex}`)}`
+				)
+				?.scrollIntoView({ block: 'nearest' });
+			return;
+		}
+		if (event.key === 'Enter' && showQuickAddSuggestions && activeSuggestionIndex >= 0) {
+			event.preventDefault();
+			if (activeSuggestionIndex < quickAddSuggestions.length) {
+				selectQuickAddSuggestion(quickAddSuggestions[activeSuggestionIndex]);
+			} else {
+				closeQuickAddSuggestions();
+				addShoppingQuickItem();
 			}
 		}
-		if (result.notice) notify(result.notice);
+	}
+
+	function addShoppingQuickItem(selection?: ShoppingQuickAddSelection) {
+		closeQuickAddSuggestions();
+		onAddQuickItem(selection);
 	}
 
 	async function handleMovePurchased() {
@@ -738,8 +630,11 @@
 			target: '.empty-state button',
 			fallback: '.inline-add input'
 		}}
-		onclick={() => void handleMovePurchased()}>{transferPlan.label} <ArrowRight size={16} /></button
+		onclick={() => void handleMovePurchased()}
 	>
+		{transferPlan.label}
+		<ArrowRight size={16} />
+	</button>
 {/snippet}
 
 <section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
@@ -750,9 +645,9 @@
 			remains, and deleted rows stay dismissed until that list is rebuilt.
 		</p>
 	</div>
-	<button class="secondary" disabled={!visibleShopping.length} onclick={onExportList}
-		><Share2 size={17} /> Share list</button
-	>
+	<button class="secondary" disabled={!visibleShopping.length} onclick={onExportList}>
+		<Share2 size={17} /> Share list
+	</button>
 </section>
 <div class="shopping-layout">
 	<div>
@@ -791,8 +686,10 @@
 								shoppingQuery = '';
 								if (recentlyAddedShoppingIds.length > 0) recentlyAddedShoppingIds = [];
 								onAnnounceFilter?.();
-							}}><X size={16} aria-hidden="true" /></button
-						>{/if}
+							}}
+						>
+							<X size={16} aria-hidden="true" />
+						</button>{/if}
 				</div>
 				<div class="shopping-sort">
 					<label class="shopping-sort-label" for="shopping-sort-select">Sort by</label><select
@@ -801,9 +698,9 @@
 						bind:value={shoppingSort}
 						onchange={() => onAnnounceFilter?.()}
 					>
-						{#each SHOPPING_SORT_OPTIONS as option (option.id)}<option value={option.id}
-								>{option.label}</option
-							>{/each}
+						{#each SHOPPING_SORT_OPTIONS as option (option.id)}<option value={option.id}>
+								{option.label}
+							</option>{/each}
 					</select>
 				</div>
 			</div>
@@ -832,8 +729,10 @@
 								}
 								shoppingFilter = option.id;
 								onAnnounceFilter?.();
-							}}>{option.label}<span class="filter-count">{option.count}</span></button
-						>{/each}
+							}}
+						>
+							{option.label}<span class="filter-count">{option.count}</span>
+						</button>{/each}
 				</div>
 				{#if sourceOptions.length > 1}<div class="shopping-scope-controls">
 						<select
@@ -843,17 +742,19 @@
 							value={shoppingSourceFilter}
 							onchange={(event) => selectSource(event.currentTarget.value)}
 						>
-							{#each sourceOptions as option (option.key)}<option value={option.key}
-									>{option.optionLabel}</option
-								>{/each}
+							{#each sourceOptions as option (option.key)}<option value={option.key}>
+									{option.optionLabel}
+								</option>{/each}
 						</select>
 						{#if activeSourceOption?.clearable}<button
 								type="button"
 								class="text-button shopping-clear-scope"
 								disabled={!activeSourceOption.uncheckedCount}
 								aria-label={`Clear scope ${activeSourceOption.shortLabel}`}
-								onclick={clearSourceScope}>Clear scope</button
-							>{/if}
+								onclick={clearSourceScope}
+							>
+								Clear scope
+							</button>{/if}
 					</div>{/if}
 			</div>
 		{/if}
@@ -882,10 +783,11 @@
 								fallback: '#kitchen-content'
 							}}
 							onclick={() => onExpandScopeRange()}
-							>Include {scopeBar.expansion.outsideMealCount}
-							{scopeBar.expansion.outsideMealCount === 1 ? 'meal' : 'meals'} ({scopeBar.expansion
-								.dateLabel})</button
 						>
+							Include {scopeBar.expansion.outsideMealCount}
+							{scopeBar.expansion.outsideMealCount === 1 ? 'meal' : 'meals'} ({scopeBar.expansion
+								.dateLabel})
+						</button>
 					{/if}
 					{#if onToggleScopePicker}
 						<button
@@ -895,8 +797,10 @@
 							aria-expanded={scopeRangeOpen}
 							aria-controls={scopeRangeOpen ? 'shopping-scope-range' : undefined}
 							bind:this={scopeRangeToggleEl}
-							onclick={() => onToggleScopePicker()}><CalendarDays size={15} /> Date range</button
+							onclick={() => onToggleScopePicker()}
 						>
+							<CalendarDays size={15} /> Date range
+						</button>
 					{/if}
 				</div>
 			</div>
@@ -916,20 +820,26 @@
 								type="button"
 								class:active={activeScopePreset === 'upcoming'}
 								aria-pressed={activeScopePreset === 'upcoming'}
-								onclick={() => onApplyScopePreset('upcoming')}>Upcoming this week</button
+								onclick={() => onApplyScopePreset('upcoming')}
 							>
+								Upcoming this week
+							</button>
 							<button
 								type="button"
 								class:active={activeScopePreset === 'next7'}
 								aria-pressed={activeScopePreset === 'next7'}
-								onclick={() => onApplyScopePreset('next7')}>Next 7 days</button
+								onclick={() => onApplyScopePreset('next7')}
 							>
+								Next 7 days
+							</button>
 							<button
 								type="button"
 								class:active={activeScopePreset === 'visibleWeek'}
 								aria-pressed={activeScopePreset === 'visibleWeek'}
-								onclick={() => onApplyScopePreset('visibleWeek')}>Visible week</button
+								onclick={() => onApplyScopePreset('visibleWeek')}
 							>
+								Visible week
+							</button>
 						</div>
 					{/if}
 					<div class="shopping-range-fields">
@@ -958,11 +868,12 @@
 							/>
 						</label>
 						<div class="shopping-range-actions">
-							<button type="submit" class="primary"><ShoppingBasket size={16} /> Update list</button
-							>
-							<button type="button" class="text-button" onclick={() => onCloseScopePicker?.(true)}
-								>Close</button
-							>
+							<button type="submit" class="primary">
+								<ShoppingBasket size={16} /> Update list
+							</button>
+							<button type="button" class="text-button" onclick={() => onCloseScopePicker?.(true)}>
+								Close
+							</button>
 						</div>
 					</div>
 					<p
@@ -996,17 +907,108 @@
 				addShoppingQuickItem();
 			}}
 		>
-			<Plus size={18} /><input
-				data-shopping-quick-add
-				aria-label="Add shopping item"
-				placeholder="Add shopping item…"
-				maxlength="2000"
-				bind:value={shoppingText}
-				oninput={() => {
-					if (!shoppingText.trim()) shoppingVoiceInput = false;
-					onShoppingInput?.(shoppingText);
-				}}
-			/><button
+			<Plus size={18} />
+			<div class="shopping-quick-add-combobox">
+				<input
+					data-shopping-quick-add
+					role="combobox"
+					aria-autocomplete="list"
+					aria-expanded={showQuickAddSuggestions}
+					aria-controls={showQuickAddSuggestions ? `${quickAddComboboxId}-list` : undefined}
+					aria-activedescendant={activeOptionId(
+						quickAddComboboxId,
+						showQuickAddSuggestions,
+						voiceBusy,
+						quickAddComboboxOptions,
+						activeSuggestionIndex
+					)}
+					aria-label="Add shopping item"
+					placeholder="Add shopping item…"
+					maxlength="2000"
+					autocomplete="off"
+					bind:value={shoppingText}
+					onfocus={() => {
+						if (!voiceBusy) {
+							quickAddOpen = true;
+							activeSuggestionIndex = -1;
+						}
+					}}
+					onclick={() => {
+						if (!voiceBusy && !quickAddOpen) {
+							quickAddOpen = true;
+							activeSuggestionIndex = -1;
+						}
+					}}
+					onblur={() => {
+						closeQuickAddSuggestions();
+					}}
+					oninput={() => {
+						if (!shoppingText.trim()) shoppingVoiceInput = false;
+						onShoppingInput?.(shoppingText);
+						if (!voiceBusy) {
+							quickAddOpen = true;
+							activeSuggestionIndex = -1;
+						}
+					}}
+					onkeydown={handleQuickAddKeydown}
+				/>
+				{#if showQuickAddSuggestions}
+					<div
+						bind:this={quickAddListEl}
+						id={`${quickAddComboboxId}-list`}
+						class="shopping-suggestions"
+						role="listbox"
+						aria-label="Shopping item suggestions"
+					>
+						{#each quickAddSuggestions as suggestion, index (suggestion.id)}
+							<button
+								type="button"
+								id={`${quickAddComboboxId}-option-${index}`}
+								role="option"
+								aria-selected={activeSuggestionIndex === index}
+								tabindex="-1"
+								class="shopping-suggestion-option"
+								class:active={activeSuggestionIndex === index}
+								onpointerdown={(event) => event.preventDefault()}
+								onclick={() => selectQuickAddSuggestion(suggestion)}
+							>
+								<span class="shopping-suggestion-main">
+									<span class="shopping-suggestion-name">{suggestion.name}</span>
+									<span class="shopping-suggestion-meta">{suggestion.quantityLabel}</span>
+								</span>
+								<span
+									class="shopping-suggestion-source"
+									class:on-list={suggestion.source === 'on-list'}
+								>
+									{suggestion.sourceLabel}
+								</span>
+							</button>
+						{/each}
+						{#if showAddNewFallback}
+							<button
+								type="button"
+								id={`${quickAddComboboxId}-option-${quickAddSuggestions.length}`}
+								role="option"
+								aria-selected={activeSuggestionIndex === quickAddSuggestions.length}
+								tabindex="-1"
+								class="shopping-suggestion-option shopping-suggestion-fallback"
+								class:active={activeSuggestionIndex === quickAddSuggestions.length}
+								onpointerdown={(event) => event.preventDefault()}
+								onclick={() => {
+									closeQuickAddSuggestions();
+									addShoppingQuickItem();
+								}}
+							>
+								<Plus size={15} aria-hidden="true" />
+								<span class="shopping-suggestion-name">
+									Add “{trimmedQuickAddText}” as new item
+								</span>
+							</button>
+						{/if}
+					</div>
+				{/if}
+			</div>
+			<button
 				bind:this={shoppingMicButton}
 				type="button"
 				class="icon-button"
@@ -1014,9 +1016,14 @@
 				aria-disabled={scanBusy || voiceBusy || undefined}
 				use:busyAction={scanBusy || voiceBusy}
 				onclick={() => {
-					if (!scanBusy && !voiceBusy) onDictateShopping();
-				}}><Mic size={18} /></button
-			><button type="submit" class="text-button">Add</button>
+					if (!scanBusy && !voiceBusy) {
+						closeQuickAddSuggestions();
+						onDictateShopping();
+					}
+				}}
+			>
+				<Mic size={18} />
+			</button><button type="submit" class="text-button">Add</button>
 		</form>
 		{#each visibleRows as row (row.item.id)}{@const item = row.item}{@const labels =
 				shoppingLabels.get(item.id)}{@const noteLabels = shoppingNoteLabelMap.get(
@@ -1047,8 +1054,9 @@
 							'[data-shopping-reset-search], [data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
 					}}
 					onclick={() => void toggleShoppingItemChecked(item)}
-					>{#if item.checked}<Check size={16} />{/if}</button
 				>
+					{#if item.checked}<Check size={16} />{/if}
+				</button>
 				{#if editingShoppingId === item.id && editingShoppingDraft?.id === item.id}<form
 						class="shopping-edit-form"
 						novalidate
@@ -1059,10 +1067,9 @@
 					>
 						<div class="shopping-edit-fields" role="group" aria-label={item.name}>
 							<div class="shopping-edit-field shopping-edit-name">
-								<label for={`shopping-name-${item.id}`}
-									><span>Item</span><span class="visually-hidden">{` name for ${item.name}`}</span
-									></label
-								>
+								<label for={`shopping-name-${item.id}`}>
+									<span>Item</span><span class="visually-hidden">{` name for ${item.name}`}</span>
+								</label>
 								<input
 									id={`shopping-name-${item.id}`}
 									aria-label={labels?.editName}
@@ -1079,10 +1086,9 @@
 								/>
 							</div>
 							<div class="shopping-edit-field">
-								<label for={`shopping-quantity-${item.id}`}
-									><span>Quantity</span><span class="visually-hidden">{` of ${item.name}`}</span
-									></label
-								>
+								<label for={`shopping-quantity-${item.id}`}>
+									<span>Quantity</span><span class="visually-hidden">{` of ${item.name}`}</span>
+								</label>
 								<input
 									id={`shopping-quantity-${item.id}`}
 									aria-label={labels?.editQuantity}
@@ -1102,10 +1108,9 @@
 								/>
 							</div>
 							<div class="shopping-edit-field">
-								<label for={`shopping-unit-${item.id}`}
-									><span>Unit</span><span class="visually-hidden">{` for ${item.name}`}</span
-									></label
-								>
+								<label for={`shopping-unit-${item.id}`}>
+									<span>Unit</span><span class="visually-hidden">{` for ${item.name}`}</span>
+								</label>
 								<input
 									id={`shopping-unit-${item.id}`}
 									aria-label={labels?.editUnit}
@@ -1121,24 +1126,28 @@
 								/>
 							</div>
 						</div>
-						<small class="shopping-source"
-							>{#if row.attribution.qualifier}<i class="shopping-qualifier"
-									>{row.attribution.qualifier}</i
-								>{' · '}{/if}{row.attribution.label}</small
-						>
+						<small class="shopping-source">
+							{#if row.attribution.qualifier}<i class="shopping-qualifier">
+									{row.attribution.qualifier}
+								</i>{' · '}{/if}{row.attribution.label}
+						</small>
 						<div class="shopping-edit-actions">
 							<button type="submit" class="text-button shopping-done-button">Done</button>
 							<button
 								type="button"
 								class="text-button shopping-cancel-button"
-								onclick={() => void cancelEditingShoppingItem(item)}>Cancel</button
+								onclick={() => void cancelEditingShoppingItem(item)}
 							>
+								Cancel
+							</button>
 							<button
 								type="button"
 								class="icon-button shopping-remove-button"
 								aria-label={labels?.remove}
-								onclick={() => void removeShoppingItem(item)}><X size={15} /></button
+								onclick={() => void removeShoppingItem(item)}
 							>
+								<X size={15} />
+							</button>
 						</div>
 					</form>
 				{:else}
@@ -1148,8 +1157,10 @@
 							tabindex="-1"
 							class="shopping-name"
 							aria-label={labels?.toggle}
-							onclick={() => void toggleShoppingItemChecked(item)}>{item.name}</button
-						>{#if isEditingNote}<form
+							onclick={() => void toggleShoppingItemChecked(item)}
+						>
+							{item.name}
+						</button>{#if isEditingNote}<form
 								class="shopping-note-form"
 								novalidate
 								onsubmit={(e) => {
@@ -1157,9 +1168,9 @@
 									void finishEditingShoppingNote(item);
 								}}
 							>
-								<label class="visually-hidden" for={`shopping-note-${item.id}`}
-									>{noteLabels?.noteInput ?? `Shopper note for ${item.name}`}</label
-								><input
+								<label class="visually-hidden" for={`shopping-note-${item.id}`}>
+									{noteLabels?.noteInput ?? `Shopper note for ${item.name}`}
+								</label><input
 									id={`shopping-note-${item.id}`}
 									aria-label={noteLabels?.noteInput}
 									class="shopping-note-input"
@@ -1183,41 +1194,53 @@
 								/><button
 									type="submit"
 									class="text-button shopping-note-save"
-									aria-label={noteLabels?.noteSave}>Save</button
-								><button
+									aria-label={noteLabels?.noteSave}
+								>
+									Save
+								</button><button
 									type="button"
 									class="text-button shopping-note-cancel"
 									aria-label={noteLabels?.noteCancel}
-									onclick={() => void cancelEditingShoppingNote(item)}>Cancel</button
-								><button
+									onclick={() => void cancelEditingShoppingNote(item)}
+								>
+									Cancel
+								</button><button
 									type="button"
 									class="text-button shopping-note-clear"
 									aria-label={noteLabels?.noteClear}
-									onclick={() => void clearShoppingNote(item)}>Clear</button
+									onclick={() => void clearShoppingNote(item)}
 								>
+									Clear
+								</button>
 							</form>{:else if item.note}<span
 								class="shopping-note"
-								data-shopping-saved-note={item.id}>{item.note}</span
-							>{/if}<small class="shopping-source"
-							>{#if row.attribution.qualifier}<i class="shopping-qualifier"
-									>{row.attribution.qualifier}</i
-								>{' · '}{/if}{#if row.attribution.kind === 'recipe' && row.dishes.length > 0}Recipe
+								data-shopping-saved-note={item.id}
+							>
+								{item.note}
+							</span>{/if}<small class="shopping-source">
+							{#if row.attribution.qualifier}<i class="shopping-qualifier">
+									{row.attribution.qualifier}
+								</i>{' · '}{/if}{#if row.attribution.kind === 'recipe' && row.dishes.length > 0}Recipe
 								· <button
 									type="button"
 									class="shopping-dish-link"
 									aria-label={row.dishes[0].ariaLabel}
-									onclick={() => openAttributionRecipe(row.dishes[0])}>{row.dishes[0].title}</button
-								>{:else if row.attribution.kind === 'meal-plan' && row.dishes.length > 0}Meal plan · {row
-									.attribution.dateLabel} · From {#each row.dishes as dish, index (dish.id)}{#if index > 0}{', '}{/if}<button
+									onclick={() => openAttributionRecipe(row.dishes[0])}
+								>
+									{row.dishes[0].title}
+								</button>{:else if row.attribution.kind === 'meal-plan' && row.dishes.length > 0}Meal
+								plan · {row.attribution.dateLabel} · From {#each row.dishes as dish, index (dish.id)}{#if index > 0}{', '}{/if}<button
 										type="button"
 										class="shopping-dish-link"
 										aria-label={dish.ariaLabel}
-										onclick={() => openAttributionRecipe(dish)}>{dish.title}</button
-									>{/each}{:else}{row.attribution.label}{/if}</small
-						>
+										onclick={() => openAttributionRecipe(dish)}
+									>
+										{dish.title}
+									</button>{/each}{:else}{row.attribution.label}{/if}
+						</small>
 					</div>
-					{#if isEditingNote}<span class="shopping-quantity"
-							>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
+					{#if isEditingNote}<span class="shopping-quantity">
+							{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
 								type="button"
 								class="text-button"
 								data-shopping-edit={item.id}
@@ -1226,10 +1249,12 @@
 									within: '.shopping-row',
 									target: 'input.shopping-name'
 								}}
-								onclick={() => void startEditingShoppingItem(item)}>Edit</button
-							></span
-						>{:else}<span class="shopping-quantity"
-							>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
+								onclick={() => void startEditingShoppingItem(item)}
+							>
+								Edit
+							</button>
+						</span>{:else}<span class="shopping-quantity">
+							{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
 								type="button"
 								class="text-button shopping-note-toggle"
 								data-shopping-note-toggle={item.id}
@@ -1239,8 +1264,9 @@
 									target: 'input.shopping-note-input'
 								}}
 								onclick={() => void startEditingShoppingNote(item)}
-								>{item.note ? 'Edit note' : 'Add note'}</button
-							><button
+							>
+								{item.note ? 'Edit note' : 'Add note'}
+							</button><button
 								type="button"
 								class="text-button"
 								data-shopping-edit={item.id}
@@ -1249,9 +1275,11 @@
 									within: '.shopping-row',
 									target: 'input.shopping-name'
 								}}
-								onclick={() => void startEditingShoppingItem(item)}>Edit</button
-							></span
-						>{/if}
+								onclick={() => void startEditingShoppingItem(item)}
+							>
+								Edit
+							</button>
+						</span>{/if}
 					<button
 						type="button"
 						class="icon-button"
@@ -1263,16 +1291,18 @@
 							fallback:
 								'[data-shopping-reset-search], [data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
 						}}
-						onclick={() => void removeShoppingItem(item)}><X size={15} /></button
+						onclick={() => void removeShoppingItem(item)}
 					>
+						<X size={15} />
+					</button>
 				{/if}
 			</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
 				<ShoppingBasket size={40} />
 				<h2>Your shopping list is empty</h2>
 				<p>Add a recipe or shop your meal plan to make a list.</p>
-				<button class="secondary" data-shopping-browse onclick={onBrowseRecipes}
-					>Browse recipes <ArrowRight size={16} /></button
-				>
+				<button class="secondary" data-shopping-browse onclick={onBrowseRecipes}>
+					Browse recipes <ArrowRight size={16} />
+				</button>
 			</div>{:else if !visibleShopping.length}{#if showShoppingComplete}<div
 					class="shopping-complete"
 				>
@@ -1307,8 +1337,10 @@
 							onclick={() => {
 								resetShoppingFilters();
 								onAnnounceFilter?.();
-							}}>Reset all filters</button
-						>{#if hasShoppingQuery && hasAdditionalShoppingFilters}<button
+							}}
+						>
+							Reset all filters
+						</button>{#if hasShoppingQuery && hasAdditionalShoppingFilters}<button
 								type="button"
 								class="text-button"
 								data-shopping-clear-search
@@ -1320,8 +1352,10 @@
 									shoppingQuery = '';
 									if (recentlyAddedShoppingIds.length > 0) recentlyAddedShoppingIds = [];
 									onAnnounceFilter?.();
-								}}>Clear search</button
-							>{/if}
+								}}
+							>
+								Clear search
+							</button>{/if}
 					</div>
 				</div>{/if}{/if}
 		{#if (visibleShopping.length || checkedCount > 0) && !showShoppingComplete}{@render shoppingTransferButton(
@@ -1659,6 +1693,90 @@
 	}
 	.shopping-edit-field:last-child input {
 		text-align: left;
+	}
+	.shopping-quick-add-combobox {
+		position: relative;
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+	.shopping-suggestions {
+		position: absolute;
+		top: 100%;
+		left: 0;
+		right: 0;
+		z-index: 30;
+		background: var(--surface);
+		border: 1px solid var(--control-border);
+		border-top: 0;
+		box-shadow: 0 6px 16px color-mix(in srgb, var(--ink) 12%, transparent);
+		max-height: min(320px, 50dvh);
+		overflow-y: auto;
+		overscroll-behavior: contain;
+	}
+	.shopping-suggestion-option {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		width: 100%;
+		min-height: 44px;
+		padding: 6px 12px;
+		text-align: left;
+		color: var(--ink);
+		background: transparent;
+		border: 0;
+		border-bottom: 1px solid var(--line);
+		cursor: pointer;
+	}
+	.shopping-suggestion-option:last-child {
+		border-bottom: 0;
+	}
+	.shopping-suggestion-option:hover,
+	.shopping-suggestion-option.active {
+		background: var(--wash);
+	}
+	.shopping-suggestion-main {
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
+		line-height: 1.25;
+	}
+	.shopping-suggestion-name {
+		font-size: 14px;
+		font-weight: 500;
+		color: var(--ink);
+		overflow-wrap: anywhere;
+	}
+	.shopping-suggestion-meta {
+		font-size: 12px;
+		color: var(--muted);
+		overflow-wrap: anywhere;
+	}
+	.shopping-suggestion-source {
+		flex-shrink: 0;
+		font-size: 12px;
+		color: var(--muted);
+		white-space: nowrap;
+	}
+	.shopping-suggestion-source.on-list {
+		color: var(--ink);
+		font-weight: 600;
+	}
+	.shopping-suggestion-fallback {
+		justify-content: flex-start;
+		gap: 8px;
+		border-top: 1px solid var(--control-border);
+		color: var(--ink);
+	}
+	.shopping-suggestion-fallback :global(svg) {
+		flex-shrink: 0;
+		color: var(--muted);
+	}
+	@media (forced-colors: active) {
+		.shopping-suggestion-option.active {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
+		}
 	}
 	@media (max-width: 650px) {
 		.shopping-scope-bar {

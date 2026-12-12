@@ -252,15 +252,19 @@
 					type="button"
 					class="toast-undo"
 					use:focusHandoff={{ fallback: modal ? '.dialog-close' : '#kitchen-content' }}
-					onclick={() => runToastUndo(effectiveOwner)}>{visibleToast.actionLabel || 'Undo'}</button
+					onclick={() => runToastUndo(effectiveOwner)}
 				>
+					{visibleToast.actionLabel || 'Undo'}
+				</button>
 			{/if}
 			<button
 				type="button"
 				use:focusHandoff={{ fallback: modal ? '.dialog-close' : '#kitchen-content' }}
 				onclick={() => dismissToast()}
-				aria-label="Dismiss notification"><X size={16} aria-hidden="true" /></button
+				aria-label="Dismiss notification"
 			>
+				<X size={16} aria-hidden="true" />
+			</button>
 		</div>
 	{/key}
 {/if}

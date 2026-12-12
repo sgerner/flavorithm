@@ -1,5 +1,6 @@
 import type { RequestHandler } from './$types';
 import {
+	clearSessionCookie,
 	getAuthMode,
 	getConfiguredPublicOrigin,
 	getOidcLogoutRedirectUrl,
@@ -14,7 +15,7 @@ export const GET: RequestHandler = async ({ cookies, locals }) => {
 	if (locals.authMode === 'local') revokeSession(cookies.get(SESSION_COOKIE));
 	if (locals.authMode === 'oidc') revokeOidcSession(cookies.get(SESSION_COOKIE));
 	if (locals.authMode === 'proxy') revokeProxyRequestBinding(cookies.get(SESSION_COOKIE));
-	cookies.delete(SESSION_COOKIE, { path: '/' });
+	clearSessionCookie(cookies);
 	if (locals.authMode === 'oidc' && getAuthMode() === 'oidc') {
 		const providerLogout = await getOidcLogoutRedirectUrl();
 		if (providerLogout) {

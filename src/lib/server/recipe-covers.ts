@@ -8,12 +8,27 @@ import type { AppState } from '../types.ts';
 const COVER_ID_PATTERN = /^[a-f0-9]{64}$/;
 const COVER_PATH_PREFIX = '/api/recipe-covers/';
 const MAX_HOUSEHOLD_COVER_BYTES = 50_000_000;
+const COVER_BATCH_CHUNK_SIZE = 500;
 
 const db = getDatabase();
 db.exec(`CREATE TABLE IF NOT EXISTS recipe_covers (
  household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
  id TEXT NOT NULL, bytes BLOB NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (household_id, id)
 )`);
+
+function assertLiveHouseholdMembership(householdId: string, userId?: string): void {
+	if (userId !== undefined) {
+		const member = db.prepare('SELECT household_id FROM users WHERE id = ?').get(userId) as
+			{ household_id: string } | undefined;
+		if (!member || member.household_id !== householdId) {
+			throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
+		}
+	}
+	const household = db.prepare('SELECT 1 FROM households WHERE id = ?').get(householdId);
+	if (!household) {
+		throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
+	}
+}
 
 function insertCoverBytes(
 	householdId: string,
@@ -24,17 +39,7 @@ function insertCoverBytes(
 	const now = Date.now();
 	db.exec('BEGIN IMMEDIATE');
 	try {
-		if (userId !== undefined) {
-			const member = db.prepare('SELECT household_id FROM users WHERE id = ?').get(userId) as
-				{ household_id: string } | undefined;
-			if (!member || member.household_id !== householdId) {
-				throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
-			}
-		}
-		const household = db.prepare('SELECT 1 FROM households WHERE id = ?').get(householdId);
-		if (!household) {
-			throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
-		}
+		assertLiveHouseholdMembership(householdId, userId);
 		// Keep recent drafts; reclaim older photos only when no saved recipe references them.
 		db.prepare(
 			`DELETE FROM recipe_covers WHERE household_id = ? AND created_at < ? AND NOT EXISTS (
@@ -114,6 +119,13 @@ export async function restoreVerifiedCover(
 	if (actualId !== normalizedId) {
 		throw new ApiError(400, 'Cover photo checksum does not match its identifier.');
 	}
+	assertLiveHouseholdMembership(householdId, userId);
+	const existing = db
+		.prepare('SELECT 1 FROM recipe_covers WHERE household_id = ? AND id = ?')
+		.get(householdId, normalizedId);
+	if (existing) {
+		return `${COVER_PATH_PREFIX}${normalizedId}`;
+	}
 	try {
 		const image = sharp(bytes, { limitInputPixels: 40_000_000, failOn: 'warning' });
 		const metadata = await image.metadata();
@@ -166,17 +178,7 @@ export function findMissingCoverIds(
 			uniqueIds.push(raw);
 		}
 	}
-	if (userId !== undefined) {
-		const member = db.prepare('SELECT household_id FROM users WHERE id = ?').get(userId) as
-			{ household_id: string } | undefined;
-		if (!member || member.household_id !== householdId) {
-			throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
-		}
-	}
-	const household = db.prepare('SELECT 1 FROM households WHERE id = ?').get(householdId);
-	if (!household) {
-		throw new ApiError(409, IDENTITY_MISMATCH_MESSAGE, IDENTITY_MISMATCH_CODE);
-	}
+	assertLiveHouseholdMembership(householdId, userId);
 	if (uniqueIds.length === 0) return [];
 	const placeholders = uniqueIds.map(() => '?').join(', ');
 	const rows = db
@@ -196,6 +198,7 @@ export function readCoversForState(
 ): Record<string, string> {
 	const covers: Record<string, string> = {};
 	if (!state || !Array.isArray(state.recipes)) return covers;
+	const uniqueIds: string[] = [];
 	const seen = new Set<string>();
 	for (const recipe of state.recipes) {
 		const image = recipe?.image;
@@ -203,9 +206,24 @@ export function readCoversForState(
 		const id = image.slice(COVER_PATH_PREFIX.length);
 		if (seen.has(id)) continue;
 		seen.add(id);
-		const bytes = readCover(householdId, id);
-		if (bytes && bytes.length > 0 && bytes.length <= MAX_COVER_BYTES) {
-			covers[id] = Buffer.from(bytes).toString('base64');
+		uniqueIds.push(id);
+	}
+	if (uniqueIds.length === 0) return covers;
+	for (let offset = 0; offset < uniqueIds.length; offset += COVER_BATCH_CHUNK_SIZE) {
+		const chunk = uniqueIds.slice(offset, offset + COVER_BATCH_CHUNK_SIZE);
+		const placeholders = chunk.map(() => '?').join(', ');
+		const rows = db
+			.prepare(
+				`SELECT id, bytes FROM recipe_covers WHERE household_id = ? AND id IN (${placeholders})`
+			)
+			.all(householdId, ...chunk) as Array<{ id: string; bytes: Uint8Array }>;
+		for (const row of rows) {
+			const bytes = row.bytes;
+			if (bytes && bytes.length > 0 && bytes.length <= MAX_COVER_BYTES) {
+				covers[row.id] = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(
+					'base64'
+				);
+			}
 		}
 	}
 	return covers;

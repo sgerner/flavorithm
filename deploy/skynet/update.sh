@@ -481,10 +481,14 @@ is_permanent_build_error() {
 	'
 }
 
+is_timeout_build_error() {
+	[ "$1" -eq 124 ] || [ "$1" -eq 143 ]
+}
+
 is_transient_build_error() {
 	transient_status="$1"
 	transient_output="$2"
-	if [ "$transient_status" -eq 124 ] || [ "$transient_status" -eq 143 ]; then
+	if is_timeout_build_error "$transient_status"; then
 		return 0
 	fi
 	[ -n "$transient_output" ] || return 1
@@ -498,8 +502,9 @@ is_transient_build_error() {
 		line ~ /(^|[^0-9a-z._:,-])(429[ \t]+too[ \t]+many[ \t]+requests|500[ \t]+internal[ \t]+server[ \t]+error|502[ \t]+bad[ \t]+gateway|503[ \t]+service[ \t]+unavailable|504[ \t]+gateway[ \t]+time-?out)([^a-z0-9_]|$)/ ||
 		line ~ /(^|[^0-9a-z._:-])e(429|5[0-9][0-9])([^0-9a-z._:-]|$)/ ||
 		/(toomanyrequests|too many requests|rate limit|ratelimit)/ ||
-		/(^|[^a-z0-9_])(econnreset|econnrefused|etimedout|eai_again|enotfound|ehostunreach|enetunreach|epipe|esockettimedout)([^a-z0-9_]|$)/ ||
-		/(connection reset|connection refused|connection timed out|operation timed out|i\/o timeout|tls handshake timeout|context deadline exceeded|request timeout|client\.timeout|timed out|temporary failure in name resolution|no such host|network is unreachable|reset by peer|broken pipe|socket hang up|fetch failed|service unavailable|bad gateway|gateway time-?out|internal server error|temporarily unavailable|server misbehaving|proxyconnect|http2:|tls:)/ {
+		/(^|[^a-z0-9_])(econnreset|econnrefused|etimedout|eai_again|enotfound|ehostunreach|enetunreach|epipe|esockettimedout|fetch_error)([^a-z0-9_]|$)/ ||
+		/:[ \t]+eof([^a-z0-9_]|$)/ ||
+		/(connection reset|connection refused|connection timed out|operation timed out|i\/o timeout|tls handshake timeout|context deadline exceeded|context canceled|request timeout|client\.timeout|timed out|temporary failure in name resolution|no such host|network is unreachable|reset by peer|broken pipe|socket hang up|unexpected eof|unexpected end of json input|fetch failed|service unavailable|bad gateway|gateway time-?out|internal server error|temporarily unavailable|server misbehaving|proxyconnect|http2:|tls:)/ {
 			found = 1
 			exit 0
 		}
@@ -520,14 +525,16 @@ build_with_retries() {
 
 		redact_and_print_stderr "$build_output"
 
-		if is_permanent_build_error "$build_output"; then
-			log "Image build failed with a permanent error (exit $build_status); aborting without retry."
-			return 1
-		fi
+		if ! is_timeout_build_error "$build_status"; then
+			if is_permanent_build_error "$build_output"; then
+				log "Image build failed with a permanent error (exit $build_status); aborting without retry."
+				return 1
+			fi
 
-		if ! is_transient_build_error "$build_status" "$build_output"; then
-			log "Image build failed with a non-transient error (exit $build_status); aborting without retry."
-			return 1
+			if ! is_transient_build_error "$build_status" "$build_output"; then
+				log "Image build failed with a non-transient error (exit $build_status); aborting without retry."
+				return 1
+			fi
 		fi
 
 		if [ "$build_attempt" -ge "$build_max_retries" ]; then

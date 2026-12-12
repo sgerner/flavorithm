@@ -232,9 +232,12 @@ test('CLI password reset --password-stdin succeeds without printing secrets and 
 test('scripts/reset-password.mjs runs standalone without src/ in a read-only script directory and is copied into Dockerfile runtime stage', () => {
 	const dockerfile = readFileSync(dockerfilePath, 'utf8');
 	const dockerignore = readFileSync(resolve('.dockerignore'), 'utf8');
-	const runtimeStage = dockerfile.slice(
-		dockerfile.indexOf('FROM node:26-bookworm-slim AS runtime')
+	const runtimeStageMatch = dockerfile.match(/^FROM\s+\S+\s+AS\s+runtime\b/im);
+	assert.ok(
+		runtimeStageMatch && runtimeStageMatch.index !== undefined,
+		'Expected Dockerfile to define a runtime stage'
 	);
+	const runtimeStage = dockerfile.slice(runtimeStageMatch.index);
 	assert.match(dockerignore, /^!scripts\/reset-password\.mjs$/m);
 	assert.match(
 		runtimeStage,

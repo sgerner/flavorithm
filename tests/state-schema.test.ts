@@ -367,3 +367,323 @@ test('menus schema validates optional menus, fast-path parity, duplicate ids, an
 	};
 	assert.equal(appStateSchema.safeParse(missingServings).success, false);
 });
+
+test('savedFilters schema validates, normalizes, enforces fast-path parity, and rejects invalid values or > 20 entries', () => {
+	const base = buildFullNormalizedState();
+	const withSavedFilters: AppState = {
+		...base,
+		preferences: {
+			...base.preferences,
+			savedFilters: [
+				{
+					id: 'sf-1',
+					name: 'Weeknight 30m',
+					tags: ['Weeknight'],
+					ratingFilter: '4+',
+					maxTime: 30
+				},
+				{
+					id: 'sf-2',
+					name: 'High protein vegetarian',
+					presets: ['Plant-powered', 'High protein'],
+					pantryOnly: true,
+					cookStatus: 'never-cooked',
+					hideConflictingRecipes: true,
+					cuisine: 'Mediterranean',
+					query: 'chickpea'
+				}
+			]
+		}
+	};
+
+	assert.equal(isStrictlyNormalizedKitchenState(withSavedFilters), true);
+	const fastParsed = appStateSchema.safeParse(withSavedFilters);
+	const zodParsed = appStateSchema.safeParse(withSavedFilters, {});
+	assert.equal(fastParsed.success, true);
+	assert.equal(zodParsed.success, true);
+	if (fastParsed.success && zodParsed.success) {
+		assert.deepEqual(fastParsed.data, zodParsed.data);
+		assert.deepEqual(
+			fastParsed.data.preferences.savedFilters,
+			withSavedFilters.preferences.savedFilters
+		);
+		// Fresh clone isolation
+		assert.notEqual(
+			fastParsed.data.preferences.savedFilters?.[0],
+			withSavedFilters.preferences.savedFilters?.[0]
+		);
+	}
+
+	// Normalization strips defaults and empty arrays via Zod path, and fast-path rejects non-normalized form
+	const nonNormalized = {
+		...base,
+		preferences: {
+			...base.preferences,
+			savedFilters: [
+				{
+					id: 'sf-norm',
+					name: '  Quick   dinners  ',
+					query: '   ',
+					tags: ['Weeknight', 'weeknight'],
+					cuisine: '  ',
+					ratingFilter: 'any' as const,
+					maxTime: null,
+					pantryOnly: false,
+					presets: ['High protein', 'Plant-powered'] as Array<
+						'Plant-powered' | 'Comfort food' | 'High protein'
+					>,
+					cookStatus: 'all' as const,
+					hideConflictingRecipes: false
+				}
+			]
+		}
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(nonNormalized), false);
+	const normalizedParsed = appStateSchema.safeParse(nonNormalized);
+	assert.equal(normalizedParsed.success, true);
+	if (normalizedParsed.success) {
+		assert.deepEqual(normalizedParsed.data.preferences.savedFilters, [
+			{
+				id: 'sf-norm',
+				name: 'Quick dinners',
+				tags: ['Weeknight'],
+				presets: ['Plant-powered', 'High protein']
+			}
+		]);
+		assert.equal(isStrictlyNormalizedKitchenState(normalizedParsed.data), true);
+	}
+
+	// Empty savedFilters array normalizes to undefined
+	const emptyArr = { ...base, preferences: { ...base.preferences, savedFilters: [] } };
+	assert.equal(isStrictlyNormalizedKitchenState(emptyArr), false);
+	const emptyParsed = appStateSchema.safeParse(emptyArr);
+	assert.equal(emptyParsed.success, true);
+	if (emptyParsed.success) {
+		assert.equal('savedFilters' in emptyParsed.data.preferences, false);
+	}
+
+	// Reject > 20 entries
+	const tooMany = {
+		...base,
+		preferences: {
+			...base.preferences,
+			savedFilters: Array.from({ length: 21 }, (_, i) => ({
+				id: `sf-${i}`,
+				name: `Cookbook ${i}`
+			}))
+		}
+	};
+	assert.equal(appStateSchema.safeParse(tooMany).success, false);
+	assert.equal(isStrictlyNormalizedKitchenState(tooMany), false);
+
+	// Reject name > 60 chars
+	const longName = {
+		...base,
+		preferences: {
+			...base.preferences,
+			savedFilters: [{ id: 'sf-long', name: 'A'.repeat(61) }]
+		}
+	};
+	assert.equal(appStateSchema.safeParse(longName).success, false);
+	assert.equal(isStrictlyNormalizedKitchenState(longName), false);
+
+	// Reject invalid filter values
+	const invalidMaxTime = {
+		...base,
+		preferences: {
+			...base.preferences,
+			savedFilters: [{ id: 'sf-bad-time', name: 'Bad time', maxTime: 25 }]
+		}
+	};
+	assert.equal(appStateSchema.safeParse(invalidMaxTime).success, false);
+	assert.equal(isStrictlyNormalizedKitchenState(invalidMaxTime), false);
+
+	const invalidRating = {
+		...base,
+		preferences: {
+			...base.preferences,
+			savedFilters: [{ id: 'sf-bad-rating', name: 'Bad rating', ratingFilter: '2+' }]
+		}
+	};
+	assert.equal(appStateSchema.safeParse(invalidRating).success, false);
+	assert.equal(isStrictlyNormalizedKitchenState(invalidRating), false);
+
+	const duplicateIds = {
+		...base,
+		preferences: {
+			...base.preferences,
+			savedFilters: [
+				{ id: 'dup', name: 'First' },
+				{ id: 'dup', name: 'Second' }
+			]
+		}
+	};
+	assert.equal(appStateSchema.safeParse(duplicateIds).success, false);
+	assert.equal(isStrictlyNormalizedKitchenState(duplicateIds), false);
+
+	const blankId = {
+		...base,
+		preferences: {
+			...base.preferences,
+			savedFilters: [{ id: '   ', name: 'Blank id' }]
+		}
+	};
+	assert.equal(appStateSchema.safeParse(blankId).success, false);
+	assert.equal(isStrictlyNormalizedKitchenState(blankId), false);
+});
+
+test('PantryDeduction accepts legacy fixtures and preserves optional category and expires across schema and guest-storage', async () => {
+	const { sanitizeKitchenState } = await import('../src/lib/guest-storage.ts');
+	const base = buildFullNormalizedState();
+
+	// 1. Legacy fixture without category/expires remains strictly normalized
+	assert.equal(isStrictlyNormalizedKitchenState(base), true);
+	assert.equal(appStateSchema.safeParse(base).success, true);
+
+	// 2. Updated fixture with category and expires validates on both fast path and Zod path
+	const withMeta: AppState = {
+		...base,
+		meals: [
+			{
+				...base.meals[0]!,
+				pantryDeductions: [
+					{
+						pantryId: 'p-1',
+						name: 'Chicken',
+						quantity: 500,
+						unit: 'g',
+						category: 'Meat',
+						expires: '2026-12-09'
+					}
+				]
+			}
+		]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(withMeta), true);
+	const parsed = appStateSchema.safeParse(withMeta);
+	assert.equal(parsed.success, true);
+	assert.deepEqual(parsed.data?.meals[0]?.pantryDeductions, withMeta.meals[0]?.pantryDeductions);
+
+	// 3. Whitespace-padded category/expires trim cleanly and blank values are omitted
+	const padded = {
+		...base,
+		meals: [
+			{
+				...base.meals[0]!,
+				pantryDeductions: [
+					{
+						pantryId: 'p-1',
+						name: 'Chicken',
+						quantity: 500,
+						unit: 'g',
+						category: '  Meat  ',
+						expires: '  2026-12-09  '
+					},
+					{
+						pantryId: 'p-2',
+						name: 'Salt',
+						quantity: 5,
+						unit: 'g',
+						category: '   ',
+						expires: ''
+					}
+				]
+			}
+		]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(padded), false);
+	const validatedPadded = validateKitchenState(padded);
+	assert.ok(validatedPadded);
+	assert.deepEqual(validatedPadded.meals[0]?.pantryDeductions, [
+		{
+			pantryId: 'p-1',
+			name: 'Chicken',
+			quantity: 500,
+			unit: 'g',
+			category: 'Meat',
+			expires: '2026-12-09'
+		},
+		{
+			pantryId: 'p-2',
+			name: 'Salt',
+			quantity: 5,
+			unit: 'g'
+		}
+	]);
+
+	// 4. guest-storage sanitizer preserves category and expires
+	const sanitized = sanitizeKitchenState(padded);
+	assert.deepEqual(
+		sanitized.meals[0]?.pantryDeductions,
+		validatedPadded.meals[0]?.pantryDeductions
+	);
+});
+
+test('appStateSchema and validateKitchenState accept fractional servings from 0.25 to 10,000 and reject out-of-range values', () => {
+	const base = buildFullNormalizedState();
+	const recipe = {
+		...base.recipes[0],
+		id: 'r-frac',
+		servings: 1.5
+	};
+	const validFractional = {
+		...base,
+		recipes: [recipe],
+		meals: [
+			{
+				id: 'meal-frac',
+				date: '2026-12-10',
+				slot: 'Dinner',
+				recipeId: recipe.id,
+				servings: 0.5,
+				leftoverServings: 0.25
+			}
+		],
+		menus: [
+			{
+				id: 'menu-frac',
+				name: 'Small batch',
+				days: 1,
+				items: [{ dayOffset: 0, slot: 'Dinner', recipeId: recipe.id, servings: 1.5 }]
+			}
+		]
+	};
+
+	const parsed = appStateSchema.safeParse(validFractional);
+	assert.equal(parsed.success, true);
+	if (!parsed.success) return;
+	assert.equal(parsed.data.recipes[0].servings, 1.5);
+	assert.equal(parsed.data.meals[0].servings, 0.5);
+	assert.equal(parsed.data.menus?.[0].items[0].servings, 1.5);
+	assert.equal(isStrictlyNormalizedKitchenState(parsed.data), true);
+	assert.ok(validateKitchenState(parsed.data));
+
+	for (const badServings of [0, -0.5, 0.24, 10_000.5]) {
+		assert.equal(
+			appStateSchema.safeParse({
+				...validFractional,
+				recipes: [{ ...recipe, servings: badServings }]
+			}).success,
+			false
+		);
+		assert.equal(
+			appStateSchema.safeParse({
+				...validFractional,
+				meals: [{ ...validFractional.meals[0], servings: badServings }]
+			}).success,
+			false
+		);
+		assert.equal(
+			appStateSchema.safeParse({
+				...validFractional,
+				menus: [
+					{
+						...validFractional.menus[0],
+						items: [{ dayOffset: 0, slot: 'Dinner', recipeId: recipe.id, servings: badServings }]
+					}
+				]
+			}).success,
+			false
+		);
+	}
+});
