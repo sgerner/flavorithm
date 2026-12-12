@@ -195,6 +195,23 @@ test('editing an open saved recipe preserves selectedId on cancel and updates sa
 			?.nutritionStale,
 		false
 	);
+
+	// Combined quantity and non-zero macro edits clear nutritionStale and nutritionNeedsRefresh.
+	const combinedRescaleAndMacros = applyEditedRecipe(rescaled.recipes, rescaled.selectedId, {
+		...rescaled.saved!,
+		servings: 8,
+		ingredients: [
+			...rescaled.saved!.ingredients,
+			{ name: 'chicken breast', quantity: 400, unit: 'g' }
+		],
+		nutrition: { ...rescaled.saved!.nutrition, calories: 580, protein: 35 }
+	});
+	assert.equal(combinedRescaleAndMacros.nutritionNeedsRefresh, false);
+	assert.equal(
+		resolveSelectedRecipe(combinedRescaleAndMacros.recipes, combinedRescaleAndMacros.selectedId)
+			?.nutritionStale,
+		false
+	);
 });
 
 test('Basil edit subflow with selectedId === null keeps selectedId null on cancel and promotes saved or unsaved recipes on save', () => {
@@ -424,7 +441,7 @@ test('meal scheduling separates plannedRecipeId from selectedId across RecipeDet
 			reason: 'missing'
 		}
 	);
-	for (const badServings of [0, 2.5, MAX_SERVINGS + 1]) {
+	for (const badServings of [0, 0.24, -1, MAX_SERVINGS + 1]) {
 		assert.deepEqual(
 			completePlanMeal(recipes, openRecipe.id, '2026-11-21', 'Dinner', badServings, () => 'meal-1'),
 			{
@@ -433,6 +450,16 @@ test('meal scheduling separates plannedRecipeId from selectedId across RecipeDet
 			}
 		);
 	}
+	const fractionalYield = completePlanMeal(
+		recipes,
+		openRecipe.id,
+		'2026-11-21',
+		'Dinner',
+		1.5,
+		() => 'meal-frac'
+	);
+	assert.equal(fractionalYield.ok, true);
+	if (fractionalYield.ok) assert.equal(fractionalYield.meal.servings, 1.5);
 	const highYield = completePlanMeal(
 		recipes,
 		openRecipe.id,

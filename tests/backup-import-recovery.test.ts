@@ -2358,6 +2358,7 @@ test('discardRecovery supports toast Undo restoration, invalidates on account ch
 		});
 		assert.match(replaceConfirmHtml, /class="backup-replace-summary\b/);
 		assert.match(replaceConfirmHtml, /Archive contents:/);
+		assert.match(replaceConfirmHtml, /class="backup-replace-warning\b[^>]*>[\s\S]*saved\s+menus/);
 		assert.match(replaceConfirmHtml, /class="backup-replace-detached\b/);
 		assert.match(
 			replaceConfirmHtml,
