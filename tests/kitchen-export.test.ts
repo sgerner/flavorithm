@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { render } from 'svelte/server';
 import { handle } from '../src/hooks.server.ts';
@@ -18,7 +19,8 @@ process.env.FLAVORITHM_DB_PATH = ':memory:';
 
 const { createInitialState, createNewUserState } = await import('../src/lib/data.ts');
 const { formatRecipeQuantity } = await import('../src/lib/domain.ts');
-const { refreshRecipeShopping } = await import('../src/lib/kitchen-workflows.ts');
+const { createPantryMergeIndex, createShoppingDismissalMatcher, refreshRecipeShopping } =
+	await import('../src/lib/kitchen-workflows.ts');
 const { createKitchenSync } = await import('../src/lib/client-sync.ts');
 const { writePendingJournal } = await import('../src/lib/offline-sync.ts');
 const {
@@ -32,6 +34,7 @@ const {
 	fetchAccountExportPayload,
 	isPopulatedKitchenState,
 	measureStateSyncPayloadBytes,
+	mergeBackupIntoLiveKitchen,
 	parseKitchenBackupJson,
 	prepareKitchenBackupImport,
 	sanitizeKitchenState
@@ -39,13 +42,13 @@ const {
 const backend = await import('../src/lib/server/db.ts');
 const exportRoute = await import('../src/routes/api/export/+server.ts');
 
-import type { SyncConflict } from '../src/lib/offline-sync.ts';
+import type { DetachedHouseholdRecovery, SyncConflict } from '../src/lib/offline-sync.ts';
 import type { AppState, User } from '../src/lib/types.ts';
 import { MAX_MENUS } from '../src/lib/state-schema.ts';
 
 const hookedSyncStatusSource = injectScriptHook(
 	readRepoFile('src/lib/components/SyncStatus.svelte'),
-	`\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; }, setCoverReview: (v: boolean) => { coverReview = v; } });`,
+	`\t(globalThis as any).__onSyncStatusInit?.({ setReview: (v: boolean) => { review = v; }, setCoverReview: (v: boolean) => { coverReview = v; }, setRecoveryReview: (v: boolean) => { recoveryReview = v; } });`,
 	'src/lib/components/SyncStatus.svelte'
 );
 const syncStatusServerJs = compileSvelteServer(
@@ -63,6 +66,9 @@ function renderSyncStatusHtml(props: {
 	error?: string;
 	review?: boolean;
 	coverReview?: boolean;
+	recoveryReview?: boolean;
+	detachedRecovery?: boolean;
+	detachedRecoveryEntries?: DetachedHouseholdRecovery[];
 	lastCheckedAt?: number | null;
 	revalidating?: boolean;
 	now?: number;
@@ -70,6 +76,7 @@ function renderSyncStatusHtml(props: {
 	coverSyncActive?: boolean;
 	coverSyncUploaded?: number;
 	coverSyncTotal?: number;
+	coverPendingCount?: number;
 	coverIssues?: Array<{
 		coverId: string;
 		recipeTitles: string[];
@@ -113,18 +120,26 @@ function renderSyncStatusHtml(props: {
 			Array,
 			String,
 			Boolean,
+			Number,
 			RegExp,
 			__onSyncStatusInit: (api: {
 				setReview: (v: boolean) => void;
 				setCoverReview: (v: boolean) => void;
+				setRecoveryReview: (v: boolean) => void;
 			}) => {
 				if (props.review) api.setReview(true);
 				if (props.coverReview) api.setCoverReview(true);
+				if (props.recoveryReview) api.setRecoveryReview(true);
 			}
 		},
 		'SyncStatus.svelte'
 	);
-	const { review: _review, coverReview: _coverReview, ...componentProps } = props;
+	const {
+		review: _review,
+		coverReview: _coverReview,
+		recoveryReview: _recoveryReview,
+		...componentProps
+	} = props;
 	return render(SyncStatusServer, {
 		props: {
 			...componentProps,
@@ -2334,7 +2349,7 @@ test('SyncStatus renders Review cover uploads disclosure panel with affected rec
 	assert.match(expandedHtml, /Retry covers/);
 	assert.match(expandedHtml, /Back up my changes/);
 
-	// Session expiry hides cover review controls and panel.
+	// Session expiry hides cover review controls and panel, and reports queued covers when present.
 	const expiredHtml = renderSyncStatusHtml({
 		kitchen,
 		online: true,
@@ -2344,11 +2359,108 @@ test('SyncStatus renders Review cover uploads disclosure panel with affected rec
 		conflicts: [],
 		sessionExpired: true,
 		coverReview: true,
+		coverPendingCount: 2,
 		coverIssues: issues,
 		retryCovers: () => {}
 	});
+	assert.match(
+		expiredHtml,
+		/Session expired · Sign in again to sync · 2 cover photos pending on this device/
+	);
 	assert.doesNotMatch(expiredHtml, /Review cover uploads/);
 	assert.doesNotMatch(expiredHtml, /Smoky Chili/);
+
+	// Cover review panel reflects pending recipe state when pending is true and omits failure copy when coverIssues is empty.
+	const pendingWithIssuesHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		conflicts: [],
+		coverReview: true,
+		coverPendingCount: 1,
+		coverIssues: issues,
+		retryCovers: () => {}
+	});
+	assert.match(
+		pendingWithIssuesHtml,
+		/1 cover photo is queued on this device and will retry when connected\./
+	);
+	assert.match(
+		pendingWithIssuesHtml,
+		/Your recipe changes are still pending on this device, and these cover photos need attention before they appear on other devices\./
+	);
+	assert.doesNotMatch(pendingWithIssuesHtml, /Your recipes are saved/);
+
+	const pendingNoIssuesHtml = renderSyncStatusHtml({
+		kitchen,
+		online: false,
+		ready: true,
+		pending: true,
+		syncing: false,
+		conflicts: [],
+		coverReview: true,
+		coverPendingCount: 2,
+		coverIssues: [],
+		retryCovers: () => {}
+	});
+	assert.match(pendingNoIssuesHtml, /Your recipe changes are still pending on this device\./);
+	assert.doesNotMatch(pendingNoIssuesHtml, /still need attention/);
+	assert.doesNotMatch(pendingNoIssuesHtml, /Your recipes are saved/);
+
+	const savedNoIssuesHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		coverReview: true,
+		coverPendingCount: 1,
+		coverIssues: [],
+		retryCovers: () => {}
+	});
+	assert.match(
+		savedNoIssuesHtml,
+		/1 cover photo is queued on this device and will retry when connected\./
+	);
+	assert.doesNotMatch(savedNoIssuesHtml, /still need attention/);
+	assert.doesNotMatch(savedNoIssuesHtml, /Your recipes are saved/);
+
+	// Retry controls remain reachable when error is active (enabled online, disabled while offline or syncing).
+	const errorOnlineHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		error: 'Temporary sync failure'
+	});
+	assert.match(errorOnlineHtml, />Retry sync<\/button>/);
+
+	const errorOfflineHtml = renderSyncStatusHtml({
+		kitchen,
+		online: false,
+		ready: true,
+		pending: true,
+		syncing: false,
+		conflicts: [],
+		error: 'Temporary sync failure'
+	});
+	assert.match(errorOfflineHtml, /<button[^>]*disabled[^>]*>Retry sync<\/button>/);
+
+	const errorSyncingHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: true,
+		conflicts: [],
+		error: 'Temporary sync failure'
+	});
+	assert.match(errorSyncingHtml, /<button[^>]*disabled[^>]*>Retry sync<\/button>/);
 });
 
 test('mutating a parsed backup state forces replace-mode bounds validation again', () => {
@@ -2487,4 +2599,631 @@ test('backup merge rejects unique menus beyond the saved-menu limit', () => {
 		assert.equal(prepared.reason, 'oversized');
 		assert.match(prepared.error, /51 saved menus.*50-menu limit/i);
 	}
+});
+
+test('SyncStatus labels saved menu conflicts and formats MealMenu and MenuEntry values cleanly', () => {
+	const kitchen = createNewUserState();
+	kitchen.recipes = [
+		{
+			...createInitialState().recipes[0],
+			id: 'rec-pasta',
+			title: 'Lemon Pasta'
+		}
+	];
+	kitchen.menus = [
+		{
+			id: 'menu-1',
+			name: 'Holiday Prep',
+			days: 2,
+			items: [
+				{ dayOffset: 0, slot: 'Dinner', recipeId: 'rec-pasta', servings: 4 },
+				{ dayOffset: 1, slot: 'Lunch', note: 'Leftovers' }
+			]
+		}
+	];
+
+	const html = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		review: true,
+		conflicts: [
+			{
+				path: 'kitchen.menus',
+				local: kitchen.menus,
+				remote: []
+			},
+			{
+				path: 'kitchen.menus[menu-1]',
+				local: kitchen.menus[0],
+				remote: {
+					id: 'menu-1',
+					name: 'Holiday Prep',
+					days: 3,
+					items: [{ dayOffset: 0, slot: 'Dinner', recipeId: 'missing-recipe', servings: 2 }]
+				}
+			},
+			{
+				path: 'kitchen.menus[menu-1].name',
+				local: 'Holiday Prep',
+				remote: 'Festive Week'
+			},
+			{
+				path: 'kitchen.menus[menu-1].days',
+				local: 2,
+				remote: 3
+			},
+			{
+				path: 'kitchen.menus[menu-1].items',
+				local: [{ dayOffset: 0, slot: 'Dinner', recipeId: 'rec-pasta', servings: 4 }],
+				remote: [{ dayOffset: 1, slot: 'Lunch', note: 'Leftovers' }]
+			},
+			{
+				path: 'kitchen.menus[menu-1].items.0.dayOffset',
+				local: 0,
+				remote: 1
+			},
+			{
+				path: 'kitchen.menus[deleted-menu].name',
+				local: 'Old Menu',
+				remote: undefined
+			}
+		]
+	});
+
+	assert.match(html, /<strong>Saved menus<\/strong>/);
+	assert.match(html, /<strong>Holiday Prep · Saved menu<\/strong>/);
+	assert.match(html, /<strong>Holiday Prep · Name<\/strong>/);
+	assert.match(html, /<strong>Holiday Prep · Days<\/strong>/);
+	assert.match(html, /<strong>Holiday Prep · Menu items<\/strong>/);
+	assert.match(html, /<strong>Holiday Prep · Menu items · 0 · Day<\/strong>/);
+	assert.match(html, /<strong>Removed menu · Name<\/strong>/);
+	assert.doesNotMatch(html, /Kitchen preferences/);
+	assert.match(
+		html,
+		/Holiday Prep · 2 days · Day 1 Dinner · Lemon Pasta · 4 servings; Day 2 Lunch · Leftovers/
+	);
+	assert.match(html, /Holiday Prep · 3 days · Day 1 Dinner · Removed recipe · 2 servings/);
+	assert.doesNotMatch(html, /\bdayOffset:/);
+	assert.doesNotMatch(html, /\brecipeId:/);
+});
+
+test('SyncStatus handles deleted menu conflict when kitchen.menus is undefined', () => {
+	const kitchen = createNewUserState();
+	delete kitchen.menus;
+
+	const html = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		review: true,
+		conflicts: [{ path: 'kitchen.menus[gone-menu]', local: undefined, remote: undefined }]
+	});
+
+	assert.match(html, /<strong>Removed menu · Saved menu<\/strong>/);
+	assert.doesNotMatch(html, /Kitchen preferences/);
+});
+
+test('SyncStatus detached recovery summary includes saved menus only when non-empty', () => {
+	const kitchen = createNewUserState();
+	const stateWithOneMenu = createNewUserState();
+	stateWithOneMenu.menus = [
+		{
+			id: 'det-menu-1',
+			name: 'Weeknight',
+			days: 1,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Tacos' }]
+		}
+	];
+	const stateWithTwoMenus = createNewUserState();
+	stateWithTwoMenus.menus = [
+		...stateWithOneMenu.menus,
+		{
+			id: 'det-menu-2',
+			name: 'Weekend',
+			days: 2,
+			items: [{ dayOffset: 0, slot: 'Breakfast', note: 'Pancakes' }]
+		}
+	];
+	const stateWithoutMenus = createNewUserState();
+	delete stateWithoutMenus.menus;
+
+	const makeEntry = (householdId: string, local: AppState): DetachedHouseholdRecovery => ({
+		userId: 'u-det',
+		householdId,
+		detachedAt: 1000,
+		pending: {
+			userId: 'u-det',
+			householdId,
+			base: createNewUserState(),
+			local,
+			etag: null,
+			updatedAt: 1000
+		},
+		quarantined: []
+	});
+
+	const oneMenuHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		detachedRecovery: true,
+		recoveryReview: true,
+		detachedRecoveryEntries: [makeEntry('hh-1', stateWithOneMenu)]
+	});
+	assert.match(oneMenuHtml, /1 saved menu/);
+
+	const twoMenusHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		detachedRecovery: true,
+		recoveryReview: true,
+		detachedRecoveryEntries: [makeEntry('hh-2', stateWithTwoMenus)]
+	});
+	assert.match(twoMenusHtml, /2 saved menus/);
+
+	const zeroMenusHtml = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: false,
+		syncing: false,
+		conflicts: [],
+		detachedRecovery: true,
+		recoveryReview: true,
+		detachedRecoveryEntries: [makeEntry('hh-3', stateWithoutMenus)]
+	});
+	assert.doesNotMatch(zeroMenusHtml, /saved menu/);
+});
+
+test('backup preview, import summaries, and detached fold track saved menus when present and omit when empty', async () => {
+	const { buildBackupReplacePreview, formatBackupImportSummary } =
+		await import('../src/lib/kitchen-export.ts');
+	const emptyState = createNewUserState();
+	const emptyPreview = buildBackupReplacePreview({
+		exportedAt: '2026-12-08T00:00:00.000Z',
+		state: emptyState
+	});
+	assert.equal(emptyPreview.primaryCounts.menus, 0);
+	assert.equal(emptyPreview.detachedCounts.menus, 0);
+	assert.doesNotMatch(emptyPreview.primarySummary, /saved menu/);
+	assert.equal(emptyPreview.detachedSummary, null);
+
+	const primaryState = createNewUserState();
+	primaryState.menus = [
+		{
+			id: 'menu-primary-1',
+			name: 'Primary Menu',
+			days: 2,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Curry' }]
+		}
+	];
+	const detachedState = createNewUserState();
+	detachedState.menus = [
+		{
+			id: 'menu-detached-1',
+			name: 'Detached Menu 1',
+			days: 1,
+			items: [{ dayOffset: 0, slot: 'Lunch', note: 'Salad' }]
+		},
+		{
+			id: 'menu-detached-2',
+			name: 'Detached Menu 2',
+			days: 1,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Soup' }]
+		}
+	];
+	const detachedEntries: DetachedHouseholdRecovery[] = [
+		{
+			userId: 'u-menus',
+			householdId: 'hh-old',
+			detachedAt: 2000,
+			pending: {
+				userId: 'u-menus',
+				householdId: 'hh-old',
+				base: createNewUserState(),
+				local: detachedState,
+				etag: null,
+				updatedAt: 2000
+			},
+			quarantined: []
+		}
+	];
+
+	const preview = buildBackupReplacePreview({
+		exportedAt: '2026-12-08T00:00:00.000Z',
+		state: primaryState,
+		detachedHouseholds: detachedEntries
+	});
+	assert.equal(preview.primaryCounts.menus, 1);
+	assert.equal(preview.detachedCounts.menus, 2);
+	assert.match(preview.primarySummary, /1 saved menu/);
+	assert.match(
+		preview.detachedSummary ?? '',
+		/Also folds in 2 saved menus from previous household recovery data\./
+	);
+
+	assert.doesNotMatch(formatBackupImportSummary('merge', emptyState), /saved menu/);
+	assert.match(
+		formatBackupImportSummary('replace', primaryState, 'kitchen.json', { menus: 2 }),
+		/1 saved menu.*Recovered 2 saved menus from detached household data\./
+	);
+
+	const preparedReplace = prepareKitchenBackupImport({
+		mode: 'replace',
+		currentState: createNewUserState(),
+		backupState: primaryState,
+		detachedHouseholds: detachedEntries,
+		filename: 'menus-backup.json'
+	});
+	assert.equal(preparedReplace.ok, true);
+	if (preparedReplace.ok) {
+		assert.match(preparedReplace.summary, /1 saved menu/);
+		assert.match(preparedReplace.summary, /Recovered 2 saved menus from detached household data\./);
+	}
+
+	const preparedMerge = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState: createNewUserState(),
+		backupState: primaryState,
+		detachedHouseholds: detachedEntries,
+		filename: 'menus-backup.json'
+	});
+	assert.equal(preparedMerge.ok, true);
+	if (preparedMerge.ok) {
+		assert.match(preparedMerge.summary, /Merged .*1 saved menu/);
+		assert.match(preparedMerge.summary, /Recovered 2 saved menus from detached household data\./);
+	}
+});
+
+test('HouseholdDialogs confirmJoin modal warns that saved menus will be replaced across all branches', async () => {
+	const ariaLabels = await import('../src/lib/aria-labels.ts');
+	const householdDialogsJs = compileSvelteServer(
+		readRepoFile('src/lib/components/HouseholdDialogs.svelte'),
+		'src/lib/components/HouseholdDialogs.svelte'
+	);
+	const HouseholdDialogsServer = loadSvelteServerComponent(
+		householdDialogsJs,
+		{
+			'@lucide/svelte': iconProxy,
+			'#lib/aria-labels.ts': ariaLabels,
+			'#lib/focus.ts': defaultFocusStub,
+			'./FormField.svelte': noopComponentModule
+		},
+		{ Intl, Object, Array, String, Boolean },
+		'HouseholdDialogs.svelte'
+	);
+
+	const baseProps = {
+		modal: 'confirmJoin' as const,
+		user: {
+			id: 'u-join',
+			name: 'Alex',
+			email: 'alex@example.com',
+			householdId: 'hh-self'
+		},
+		online: true,
+		householdName: 'My Kitchen',
+		householdNameInput: 'My Kitchen',
+		householdNameError: '',
+		members: [],
+		invites: [],
+		copiedInvite: '',
+		joinCode: 'JOIN-CODE',
+		joinCodeError: '',
+		householdBusy: false,
+		error: '',
+		pendingUnsyncedExit: null,
+		onRenameHousehold: () => {},
+		onHouseholdNameInput: () => {},
+		onCreateInvite: () => {},
+		onCopyInvite: () => {},
+		onRevokeInvite: () => {},
+		onStartJoin: () => {},
+		onJoinCodeInput: () => {},
+		onConfirmJoin: () => {},
+		onDiscardAndConfirmJoin: () => {},
+		onOpenLeave: () => {},
+		onLeaveHousehold: () => {},
+		onDiscardAndLeave: () => {},
+		onCancelUnsyncedExit: () => {},
+		onExportKitchen: () => {},
+		onClose: () => {}
+	};
+
+	const withOwnerHtml = render(HouseholdDialogsServer, {
+		props: {
+			...baseProps,
+			targetHouseholdName: 'Family Kitchen',
+			targetOwnerName: 'Jordan'
+		}
+	}).body;
+	assert.match(withOwnerHtml, /Family Kitchen.*Jordan.*saved menus, and shopping list/s);
+
+	const withNameOnlyHtml = render(HouseholdDialogsServer, {
+		props: {
+			...baseProps,
+			targetHouseholdName: 'Family Kitchen',
+			targetOwnerName: ''
+		}
+	}).body;
+	assert.match(withNameOnlyHtml, /Family Kitchen.*saved menus, and shopping list/s);
+
+	const genericHtml = render(HouseholdDialogsServer, {
+		props: {
+			...baseProps,
+			targetHouseholdName: '',
+			targetOwnerName: ''
+		}
+	}).body;
+	assert.match(genericHtml, /Joining this household.*saved menus, and shopping list/s);
+});
+
+test('createPantryMergeIndex and backup merge preserve first-match consolidation, consolidate sequential backup lots, skip sample/expiring lots, and guard blank inputs', () => {
+	const index = createPantryMergeIndex([
+		{ id: 'sample-milk', name: 'Milk', quantity: 1, unit: 'cup', category: 'Dairy', sample: true },
+		{
+			id: 'expiring-milk',
+			name: 'Milk',
+			quantity: 1,
+			unit: 'cup',
+			category: 'Dairy',
+			expires: '2026-12-20'
+		},
+		{ id: 'first-milk', name: 'Milk', quantity: 2, unit: 'cup', category: 'Dairy' },
+		{ id: 'second-milk', name: 'Milk', quantity: 3, unit: 'cup', category: 'Dairy' }
+	]);
+
+	assert.equal(index.find('milk', 'pint')?.id, 'first-milk');
+	assert.equal(index.find('   ', 'cup'), undefined);
+	assert.equal(index.find('Milk', '   '), undefined);
+
+	// Adding a duplicate bucket key never overwrites the first-match entry.
+	index.add({ id: 'third-milk', name: 'Milk', quantity: 4, unit: 'cup', category: 'Dairy' });
+	assert.equal(index.find('milk', 'cup')?.id, 'first-milk');
+
+	// Sample and expiring lots added later are ignored by the index.
+	index.add({
+		id: 'sample-oats',
+		name: 'Oats',
+		quantity: 1,
+		unit: 'cup',
+		category: 'Grains',
+		sample: true
+	});
+	index.add({
+		id: 'expiring-oats',
+		name: 'Oats',
+		quantity: 1,
+		unit: 'cup',
+		category: 'Grains',
+		expires: '2026-12-25'
+	});
+	assert.equal(index.find('oats', 'cup'), undefined);
+
+	// First mergeable lot added later becomes discoverable.
+	index.add({ id: 'live-oats', name: 'Oats', quantity: 2, unit: 'cup', category: 'Grains' });
+	assert.equal(index.find('Oats', 'pint')?.id, 'live-oats');
+
+	// End-to-end backup merge:
+	// - consolidates into the first mergeable live lot when live pantry has duplicate bucket keys
+	// - skips sample and expiring live/backup lots
+	// - consolidates multiple backup lots of a new ingredient into the first newly pushed backup lot
+	const live = createNewUserState();
+	live.pantry = [
+		{
+			id: 'live-sample-flour',
+			name: 'Flour',
+			quantity: 1,
+			unit: 'cup',
+			category: 'Baking',
+			sample: true
+		},
+		{
+			id: 'live-expiring-flour',
+			name: 'Flour',
+			quantity: 1,
+			unit: 'cup',
+			category: 'Baking',
+			expires: '2026-12-20'
+		},
+		{ id: 'live-flour-1', name: 'Flour', quantity: 2, unit: 'cup', category: 'Baking' },
+		{ id: 'live-flour-2', name: 'Flour', quantity: 5, unit: 'cup', category: 'Baking' }
+	];
+	const backup = createNewUserState();
+	backup.pantry = [
+		{ id: 'backup-flour-add', name: 'Flour', quantity: 1, unit: 'pint', category: 'Baking' },
+		{
+			id: 'backup-flour-expiring',
+			name: 'Flour',
+			quantity: 3,
+			unit: 'cup',
+			category: 'Baking',
+			expires: '2026-12-30'
+		},
+		{
+			id: 'backup-flour-sample',
+			name: 'Flour',
+			quantity: 2,
+			unit: 'cup',
+			category: 'Baking',
+			sample: true
+		},
+		{ id: 'backup-sugar-1', name: 'Sugar', quantity: 1, unit: 'cup', category: 'Baking' },
+		{ id: 'backup-sugar-2', name: 'Sugar', quantity: 1, unit: 'pint', category: 'Baking' }
+	];
+
+	const merged = mergeBackupIntoLiveKitchen(live, backup, { refreshScopes: false });
+	assert.equal(merged.pantry.find((item) => item.id === 'live-flour-1')?.quantity, 4);
+	assert.equal(merged.pantry.find((item) => item.id === 'live-flour-2')?.quantity, 5);
+	assert.equal(
+		merged.pantry.some((item) => item.id === 'backup-flour-add'),
+		false
+	);
+	assert.equal(
+		merged.pantry.some((item) => item.id === 'backup-flour-expiring'),
+		true
+	);
+	assert.equal(
+		merged.pantry.some((item) => item.id === 'backup-flour-sample'),
+		true
+	);
+	assert.equal(merged.pantry.find((item) => item.id === 'backup-sugar-1')?.quantity, 3);
+	assert.equal(
+		merged.pantry.some((item) => item.id === 'backup-sugar-2'),
+		false
+	);
+});
+
+test('createShoppingDismissalMatcher and backup merge normalize legacy dismissal keys, trim padded scopes, and handle empty or undefined scopes', () => {
+	const emptyMatcher = createShoppingDismissalMatcher(undefined);
+	assert.equal(
+		emptyMatcher({
+			name: 'Olive oil',
+			unit: 'tbsp',
+			sourceKey: 'recipe:pasta'
+		}),
+		false
+	);
+
+	const matcher = createShoppingDismissalMatcher({
+		'recipe:pasta': {
+			'olive oil\u0000unit:tbsp': true,
+			'garlic::count': true,
+			'salt::count': false as unknown as true
+		},
+		'recipe:empty': {}
+	});
+
+	// Legacy \u0000 separator + unit:tbsp -> volume dimension, with whitespace-padded sourceKey.
+	assert.equal(
+		matcher({
+			name: 'Olive oil',
+			unit: 'cup',
+			sourceKey: '  recipe:pasta  '
+		}),
+		true
+	);
+	assert.equal(
+		matcher({
+			name: 'Garlic',
+			unit: 'clove',
+			sourceKey: 'recipe:pasta',
+			requirementKey: 'garlic\u0000count'
+		}),
+		true
+	);
+	assert.equal(
+		matcher({
+			name: 'Salt',
+			unit: 'pinch',
+			sourceKey: 'recipe:pasta'
+		}),
+		false
+	);
+	assert.equal(
+		matcher({
+			name: 'Olive oil',
+			unit: 'tbsp',
+			sourceKey: 'recipe:empty'
+		}),
+		false
+	);
+	assert.equal(
+		matcher({
+			name: 'Olive oil',
+			unit: 'tbsp',
+			sourceKey: '   '
+		}),
+		false
+	);
+
+	const live = createNewUserState();
+	live.dismissedShopping = {
+		'recipe:pasta': {
+			'olive oil\u0000unit:tbsp': true
+		}
+	};
+	const backup = createNewUserState();
+	backup.shopping = [
+		{
+			id: 'shop-dismissed-legacy',
+			name: 'Olive oil',
+			quantity: 2,
+			unit: 'tbsp',
+			checked: false,
+			sourceKey: '  recipe:pasta  '
+		},
+		{
+			id: 'shop-keep',
+			name: 'Basil',
+			quantity: 1,
+			unit: 'bunch',
+			checked: false,
+			sourceKey: '  recipe:pasta  '
+		}
+	];
+
+	const merged = mergeBackupIntoLiveKitchen(live, backup, { refreshScopes: false });
+	assert.deepEqual(
+		merged.shopping.map((item) => item.id),
+		['shop-keep']
+	);
+});
+
+test('mergeBackupIntoLiveKitchen scales linearly on large pantry and dismissed-shopping inputs', () => {
+	const count = 500;
+	const scope = 'week:2026-12-07';
+	const live = createNewUserState();
+	const backup = createNewUserState();
+	const dismissed: Record<string, true> = {};
+
+	for (let i = 0; i < count; i += 1) {
+		live.pantry.push({
+			id: `live-p-${i}`,
+			name: `Live Ingredient ${i}`,
+			quantity: 2,
+			unit: 'cup',
+			category: 'Pantry'
+		});
+		backup.pantry.push({
+			id: `backup-p-${i}`,
+			name: `Backup Ingredient ${i}`,
+			quantity: 1,
+			unit: 'cup',
+			category: 'Pantry'
+		});
+		dismissed[`dismissed item ${i}::count`] = true;
+		backup.shopping.push({
+			id: `backup-s-${i}`,
+			name: i % 2 === 0 ? `Dismissed Item ${i}` : `Keep Item ${i}`,
+			quantity: 1,
+			unit: 'piece',
+			checked: false,
+			sourceKey: scope
+		});
+	}
+	live.dismissedShopping = { [scope]: dismissed };
+
+	const startedAt = performance.now();
+	const merged = mergeBackupIntoLiveKitchen(live, backup, { refreshScopes: false });
+	const elapsedMs = performance.now() - startedAt;
+
+	assert.equal(merged.pantry.length, count * 2);
+	assert.equal(merged.shopping.length, count / 2);
+	assert.ok(
+		elapsedMs < 1_500,
+		`Expected indexed backup merge of ${count} items to complete in <1500ms, took ${elapsedMs.toFixed(1)}ms`
+	);
 });
