@@ -1024,9 +1024,9 @@ test('exits 1 immediately on unhealthy, exited, or dead state for either contain
 	}
 });
 
-test('AGENTS.md and docs/docker-deployment.md document verification checks and dual-container health gates', () => {
+test('AGENTS.md and docs/docker-deployment.md document shell syntax checks and dual-container health gates', () => {
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
-	assert.match(agentsDoc, /`npm run check`/);
+	assert.match(agentsDoc, /`npm run check`[^\n]*`deploy\/skynet\/\*\.sh`/);
 	assert.equal((agentsDoc.match(/`npm audit --audit-level=high`/g) ?? []).length, 2);
 
 	const deploymentDoc = readFileSync(dockerDeploymentDocPath, 'utf8');
