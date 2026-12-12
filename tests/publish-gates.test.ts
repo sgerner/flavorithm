@@ -1077,16 +1077,23 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 		workflow,
 		/workflow_dispatch:\s[\s\S]*?inputs:\s[\s\S]*?commit_sha:\s[\s\S]*?required:\s*true[\s\S]*?type:\s*string/
 	);
+	const concurrencySection = workflow.match(/\nconcurrency:\n([\s\S]*?)\njobs:\n/)?.[1] ?? '';
+	assert.match(concurrencySection, /group:\s*>-\s*\n\s*publish-container-\$\{\{/);
 	assert.match(
-		workflow,
-		/group:\s*publish-container-\$\{\{\s*github\.event\.workflow_run\.head_sha\s*\|\|\s*github\.event\.inputs\.commit_sha\s*\}\}/
+		concurrencySection,
+		/github\.event_name == 'workflow_run'\s*&&[\s\S]*?github\.event\.workflow_run\.conclusion == 'success'\s*&&[\s\S]*?github\.event\.workflow_run\.event == 'push'\s*&&[\s\S]*?github\.event\.workflow_run\.head_branch == 'main'\s*&&[\s\S]*?github\.event\.workflow_run\.head_repository\.fork == false\s*&&[\s\S]*?github\.event\.workflow_run\.head_repository\.full_name == github\.repository\s*&&[\s\S]*?github\.event\.workflow_run\.head_sha/
 	);
+	assert.match(
+		concurrencySection,
+		/github\.event_name == 'workflow_dispatch'\s*&&[\s\S]*?github\.ref == 'refs\/heads\/main'\s*&&[\s\S]*?github\.event\.inputs\.commit_sha != null\s*&&[\s\S]*?github\.event\.inputs\.commit_sha != ''\s*&&[\s\S]*?github\.event\.inputs\.commit_sha/
+	);
+	assert.match(concurrencySection, /\|\|\s*format\('ignored-\{0\}',\s*github\.run_id\)/);
 	assert.doesNotMatch(
 		workflow,
 		/(?<!github\.event\.)inputs\.commit_sha/,
 		'must use github.event.inputs.commit_sha instead of inputs.commit_sha on workflow_run workflows'
 	);
-	assert.match(workflow, /cancel-in-progress:\s*false/);
+	assert.match(concurrencySection, /cancel-in-progress:\s*false/);
 
 	const [, gateSection = '', publishSection = ''] = workflow.split(/\n  (?:gate|publish):\n/);
 	assert.match(gateSection, /github\.event_name == 'workflow_run'/);
@@ -1829,7 +1836,9 @@ test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a harde
 	assert.ok(composeOverride.includes('/tmp:rw,noexec,nosuid,size=32m,mode=1777'));
 	assert.equal(composeOverride.includes('/root/.docker'), false);
 	assert.ok(composeOverride.includes('CHOWN'));
+	assert.ok(composeOverride.includes('DAC_READ_SEARCH'));
 	assert.ok(composeOverride.includes('SETGID'));
+	assert.ok(composeOverride.includes('SETPCAP'));
 	assert.ok(composeOverride.includes('SETUID'));
 	assert.equal(composeOverride.includes('DAC_OVERRIDE'), false);
 	assert.equal(composeOverride.includes('FOWNER'), false);
@@ -1850,7 +1859,9 @@ test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a harde
 		'--tmpfs /tmp:rw,noexec,nosuid,size=32m,mode=1777',
 		'--cap-drop ALL',
 		'--cap-add CHOWN',
+		'--cap-add DAC_READ_SEARCH',
 		'--cap-add SETGID',
+		'--cap-add SETPCAP',
 		'--cap-add SETUID',
 		'--security-opt no-new-privileges:true',
 		'flavorithm-updater:ci',

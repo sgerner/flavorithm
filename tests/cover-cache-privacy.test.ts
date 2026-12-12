@@ -10,8 +10,6 @@ import {
 	clearMemoryCoverCacheForTests,
 	getCachedCover,
 	getCachedCoverSync,
-	putCachedCover,
-	putCachedCoverBytes,
 	putCachedCovers
 } from '../src/lib/cover-cache.ts';
 import { recipeCover } from '../src/lib/recipe-cover.ts';
@@ -469,14 +467,12 @@ async function mountPageHarness(options: {
 	};
 }
 
-test('putCachedCover/Bytes/Covers only write to IndexedDB when persist: true is explicitly requested', async () => {
+test('putCachedCovers only writes to IndexedDB when persist: true is explicitly requested', async () => {
 	const fake = createFakeIndexedDb();
 	const coverA = await makeJpegCover('#b54b2c');
 	const coverB = await makeJpegCover('#2b6f57');
 
 	await withFakeIndexedDb(fake, async () => {
-		await putCachedCover(coverA.id, coverA.base64);
-		await putCachedCoverBytes(coverB.id, coverB.bytes);
 		await putCachedCovers({ [coverA.id]: coverA.base64, [coverB.id]: coverB.base64 });
 
 		assert.equal(getCachedCoverSync(coverA.id), coverA.base64);
@@ -556,7 +552,7 @@ test('clearCachedCovers does not throw when IndexedDB fails in restricted browse
 	const cover = await makeJpegCover('#3d5a80');
 
 	await withFakeIndexedDb(failingOpen, async () => {
-		await putCachedCover(cover.id, cover.base64);
+		await putCachedCovers({ [cover.id]: cover.base64 });
 		assert.equal(getCachedCoverSync(cover.id), cover.base64);
 		await assert.doesNotReject(() => clearCachedCovers());
 		assert.equal(getCachedCoverSync(cover.id), null);
@@ -564,7 +560,7 @@ test('clearCachedCovers does not throw when IndexedDB fails in restricted browse
 
 	const failingClear = createFakeIndexedDb({ failClear: true });
 	await withFakeIndexedDb(failingClear, async () => {
-		await putCachedCover(cover.id, cover.base64, { persist: true });
+		await putCachedCovers({ [cover.id]: cover.base64 }, { persist: true });
 		await assert.doesNotReject(() => clearCachedCovers());
 		assert.equal(getCachedCoverSync(cover.id), null);
 	});
@@ -584,7 +580,7 @@ test('authenticated startup hydration purges pre-existing legacy records in flav
 
 	await withFakeIndexedDb(fake, async () => {
 		// Seed a pre-existing legacy cover record on disk before startup hydration.
-		await putCachedCover(legacyCover.id, legacyCover.base64, { persist: true });
+		await putCachedCovers({ [legacyCover.id]: legacyCover.base64 }, { persist: true });
 		assert.equal(fake.store.size, 1);
 
 		const harness = await mountPageHarness({
@@ -736,7 +732,7 @@ test('all session teardown and household transition handlers clear memoryCache a
 	const serverState = createNewUserState();
 
 	async function seedBothCaches() {
-		await putCachedCover(cover.id, cover.base64, { persist: true });
+		await putCachedCovers({ [cover.id]: cover.base64 }, { persist: true });
 		assert.equal(getCachedCoverSync(cover.id), cover.base64);
 		assert.equal(fake.store.size, 1);
 	}

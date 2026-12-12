@@ -484,6 +484,7 @@
 		pendingOpenSavedRecipeId = null;
 		if (!hasUnappliedInput()) {
 			confirmingAction = null;
+			clearPendingClip();
 			close?.();
 			return;
 		}

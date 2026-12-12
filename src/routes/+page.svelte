@@ -147,6 +147,7 @@
 		resolveInitialWeekServingsDraft,
 		resolvePlannerShoppingPreset,
 		resolveSlotPickerServings,
+		restoreMenuToState,
 		saveMenuToState,
 		scheduledMealsForWeek,
 		stepQuickPlannerServings,
@@ -2494,6 +2495,7 @@
 	let weekServingsFormEl = $state<HTMLFormElement | undefined>();
 	let menusPanelOpen = $state(false);
 	let menusToggleEl = $state<HTMLButtonElement | undefined>();
+	let menusPanelEl = $state<HTMLElement | undefined>();
 	let menuNameDraft = $state('');
 	let menuSaveError = $state('');
 	let menuSaveFormEl = $state<HTMLFormElement | undefined>();
@@ -2504,6 +2506,8 @@
 	let renamingMenuId = $state('');
 	let renameMenuDraft = $state('');
 	let renameMenuError = $state('');
+	let renameMenuFormEl = $state<HTMLFormElement | undefined>();
+	let renameMenuInputEl = $state<HTMLInputElement | undefined>();
 	let pickerTab = $state<'recipes' | 'menus'>('recipes');
 	let sessionPickerServings = $state<number | null>(null);
 	let pickerServingsDraft = $state('');
@@ -5513,7 +5517,7 @@
 			const pendingClip = readSessionImportClip(storage) ?? resolvedImportClip.clip;
 			if (!pendingClip) return;
 			if (!allowUrlClips && pendingClip.url) return;
-			if (user || !pendingClip.url) {
+			if (user || !managedAuth || !pendingClip.url) {
 				clearSessionImportClip(storage);
 			}
 			applyIncomingImportClip(pendingClip, { autoCapture: true });
@@ -10331,6 +10335,8 @@
 		const saved = saveMenuToState(kitchen, captured.menu);
 		if (!saved.ok) {
 			menuSaveError = saved.error;
+			await tick();
+			focusFirstInvalid(menuSaveFormEl);
 			return;
 		}
 		kitchen = saved.state;
@@ -10342,33 +10348,60 @@
 			`Saved menu “${captured.menu.name}” with ${mealCount} ${mealCount === 1 ? 'meal' : 'meals'}${truncatedClause}.`
 		);
 	}
-	function startRenameMenu(menu: MealMenu) {
+	async function startRenameMenu(menu: MealMenu) {
 		renamingMenuId = menu.id;
 		renameMenuDraft = menu.name;
 		renameMenuError = '';
+		await tick();
+		renameMenuInputEl?.focus({ preventScroll: true });
 	}
-	function cancelRenameMenu() {
+	async function cancelRenameMenu(restoreFocus = false) {
+		const previousMenuId = renamingMenuId;
 		renamingMenuId = '';
 		renameMenuDraft = '';
 		renameMenuError = '';
+		if (restoreFocus && previousMenuId) {
+			await tick();
+			menusPanelEl
+				?.querySelector<HTMLButtonElement>(
+					`button[data-menu-rename="${escapeSelectorValue(previousMenuId)}"]`
+				)
+				?.focus({ preventScroll: true });
+		}
 	}
-	function submitRenameMenu(menuId: string, event?: SubmitEvent) {
+	async function submitRenameMenu(menuId: string, event?: SubmitEvent) {
 		event?.preventDefault();
 		if (!requireActiveHouseholdSession()) return;
 		const renamed = renameMenuInState(kitchen, menuId, renameMenuDraft);
 		if (!renamed.ok) {
 			renameMenuError = renamed.error;
+			await tick();
+			focusFirstInvalid(renameMenuFormEl);
 			return;
 		}
 		kitchen = renamed.state;
-		cancelRenameMenu();
+		await cancelRenameMenu(true);
 		notify(`Renamed menu to “${renamed.menu.name}”.`);
 	}
 	function deleteSavedMenu(menu: MealMenu) {
 		if (!requireActiveHouseholdSession()) return;
+		const existingMenus = kitchen.menus ?? [];
+		const deletedIndex = existingMenus.findIndex((item) => item.id === menu.id);
+		if (deletedIndex < 0) return;
+		const deletedMenuSnapshot: MealMenu = {
+			...$state.snapshot(menu),
+			items: menu.items.map((item) => ({ ...$state.snapshot(item) }))
+		};
 		kitchen = deleteMenuFromState(kitchen, menu.id);
-		if (renamingMenuId === menu.id) cancelRenameMenu();
-		notify(`Deleted menu “${menu.name}”.`);
+		if (renamingMenuId === menu.id) void cancelRenameMenu();
+		notify(`Deleted menu “${deletedMenuSnapshot.name}”.`, () => {
+			const restored = restoreMenuToState(kitchen, deletedMenuSnapshot, deletedIndex);
+			if (!restored.ok) {
+				notify(restored.error);
+				return;
+			}
+			kitchen = restored.state;
+		});
 	}
 	function applySavedMenu(
 		menu: MealMenu,
@@ -12016,6 +12049,9 @@
 	}
 	function applyClosedModalState(next: ReturnType<typeof closeModalDialog<HouseholdMember>>) {
 		const closingModal = modal;
+		if (closingModal === 'auth' || closingModal === 'import') {
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
+		}
 		if (closingModal === 'pantry') {
 			abortStagedScanPreview();
 		}
@@ -12210,6 +12246,25 @@
 		const active = typeof document !== 'undefined' ? document.activeElement : null;
 		return isInsideWeekServings(active);
 	}
+	function isInsideMenusPanel(node: unknown): boolean {
+		if (!node || typeof node !== 'object') return false;
+		if (
+			menusPanelEl &&
+			(node === menusPanelEl ||
+				(typeof menusPanelEl.contains === 'function' && menusPanelEl.contains(node as Node)))
+		) {
+			return true;
+		}
+		const candidate = node as { closest?: (selector: string) => unknown };
+		return (
+			typeof candidate.closest === 'function' && Boolean(candidate.closest('#planner-menus-panel'))
+		);
+	}
+	function isFocusInMenusPanel(eventTarget?: unknown): boolean {
+		if (isInsideMenusPanel(eventTarget)) return true;
+		const active = typeof document !== 'undefined' ? document.activeElement : null;
+		return isInsideMenusPanel(active);
+	}
 	function requestModalClose() {
 		if (modal === 'import' && typeof recipeImport?.requestClose === 'function') {
 			void recipeImport.requestClose();
@@ -12248,6 +12303,8 @@
 			dismissToast(true);
 			return;
 		}
+		const menusPanelEscapeAllowed =
+			page === 'planner' && menusPanelOpen && (!activeToast?.undo || isFocusInMenusPanel(e.target));
 		const result = dismissEscapeLayer(e, {
 			modal,
 			parentModal,
@@ -12262,6 +12319,8 @@
 			shoppingEditActive: page === 'shopping' && Boolean(editingShoppingId),
 			shoppingNoteEditActive: page === 'shopping' && Boolean(editingShoppingNoteId),
 			pantryDraft,
+			renamingMenuId: menusPanelEscapeAllowed ? renamingMenuId : '',
+			menusPanelOpen: menusPanelEscapeAllowed,
 			plannedRecipeId,
 			recipeToDeleteId,
 			editingMealId,
@@ -12327,6 +12386,12 @@
 		} else if (result.dismissed === 'pantryDraft') {
 			e.preventDefault?.();
 			void cancelPantryEdit();
+		} else if (result.dismissed === 'menuRename') {
+			e.preventDefault?.();
+			void cancelRenameMenu(true);
+		} else if (result.dismissed === 'menusPanel') {
+			e.preventDefault?.();
+			closeMenusPanel(true);
 		} else if (page === 'saved' && saveFilterOpen) {
 			e.preventDefault?.();
 			closeSaveFilterPopover(true);
@@ -12426,6 +12491,7 @@
 		let replacedOwner = '';
 		if (resetImport) {
 			voiceController.clearImportAudio();
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 			importFromSearch = false;
 			autoStartImport = false;
 			replacedOwner = statusOwner;
@@ -12602,10 +12668,12 @@
 			: '';
 		if (targetUrl) {
 			if (!user) {
-				persistSessionImportClip(safeBrowserStorage('sessionStorage'), {
-					url: targetUrl,
-					text: importNotes
-				});
+				if (installationAuthMode === 'oidc' || installationAuthMode === 'proxy') {
+					persistSessionImportClip(safeBrowserStorage('sessionStorage'), {
+						url: targetUrl,
+						text: importNotes
+					});
+				}
 				resumeDialog = 'import';
 				openAuthentication();
 				notify(
@@ -15683,6 +15751,7 @@
 							id="planner-menus-panel"
 							class="menus-panel"
 							aria-label="Menus management"
+							bind:this={menusPanelEl}
 							in:revealMotion={{ y: -6, duration: 180 }}
 						>
 							<div class="menus-panel-grid">
@@ -15774,6 +15843,10 @@
 											<button
 												type="button"
 												class="text-button"
+												use:focusHandoff={{
+													within: '.menus-start-date-row',
+													target: '#menu-apply-start-date'
+												}}
 												onclick={() => {
 													menuStartDateDraft = visibleWeekStart;
 													menuStartDateTouched = false;
@@ -15790,27 +15863,50 @@
 											{#each savedMenus as menu (menu.id)}
 												<div class="menus-saved-row">
 													{#if renamingMenuId === menu.id}
+														{@const renameErrorId = `menu-rename-error-${menu.id}`}
 														<form
 															class="menus-rename-form"
+															bind:this={renameMenuFormEl}
 															novalidate
-															onsubmit={(e) => submitRenameMenu(menu.id, e)}
+															onsubmit={(e) => void submitRenameMenu(menu.id, e)}
 														>
 															<input
 																type="text"
 																aria-label={`New name for ${menu.name}`}
 																maxlength={MAX_MENU_NAME_LENGTH}
+																bind:this={renameMenuInputEl}
 																bind:value={renameMenuDraft}
 																aria-invalid={renameMenuError ? 'true' : undefined}
+																aria-describedby={renameMenuError ? renameErrorId : undefined}
 																oninput={() => {
 																	renameMenuError = '';
 																}}
 															/>
-															<button type="submit" class="primary">Save</button>
-															<button type="button" class="text-button" onclick={cancelRenameMenu}
-																>Cancel</button
+															<button
+																type="submit"
+																class="primary"
+																use:focusHandoff={{
+																	within: '.menus-saved-row',
+																	target: '.menus-rename-btn',
+																	fallback:
+																		'#planner-menus-panel .menus-apply-btn, #menu-name-input'
+																}}>Save</button
+															>
+															<button
+																type="button"
+																class="text-button"
+																use:focusHandoff={{
+																	within: '.menus-saved-row',
+																	target: '.menus-rename-btn',
+																	fallback:
+																		'#planner-menus-panel .menus-apply-btn, #menu-name-input'
+																}}
+																onclick={() => void cancelRenameMenu(true)}>Cancel</button
 															>
 															{#if renameMenuError}
-																<p class="error" role="alert">{renameMenuError}</p>
+																<p id={renameErrorId} class="error" role="alert">
+																	{renameMenuError}
+																</p>
 															{/if}
 														</form>
 													{:else}
@@ -15830,15 +15926,25 @@
 															>
 															<button
 																type="button"
-																class="icon-button menus-icon-btn"
+																class="icon-button menus-icon-btn menus-rename-btn"
+																data-menu-rename={menu.id}
 																aria-label={`Rename ${menu.name}`}
-																onclick={() => startRenameMenu(menu)}
+																use:focusHandoff={{
+																	within: '.menus-saved-row',
+																	target: '.menus-rename-form input'
+																}}
+																onclick={() => void startRenameMenu(menu)}
 																><Pencil size={15} aria-hidden="true" /></button
 															>
 															<button
 																type="button"
 																class="icon-button menus-icon-btn menus-delete-btn"
 																aria-label={`Delete ${menu.name}`}
+																use:focusHandoff={{
+																	row: '.menus-saved-row',
+																	target: '.menus-delete-btn',
+																	fallback: '#menu-name-input'
+																}}
 																onclick={() => deleteSavedMenu(menu)}
 																><Trash2 size={15} aria-hidden="true" /></button
 															>
@@ -19149,39 +19255,6 @@
 			animation: none;
 		}
 	}
-	.household-members {
-		margin-top: 10px;
-	}
-	.member-copy {
-		min-width: 0;
-		flex: 1 1 125px;
-		display: flex;
-		flex-direction: column;
-		gap: 3px;
-	}
-	.member-remove {
-		min-width: 44px;
-		min-height: 44px;
-		padding-inline: 6px;
-		font-size: 13px;
-	}
-	.household-invites {
-		margin-top: 22px;
-		padding: 18px 0 4px;
-		border-top: 1px solid var(--line);
-	}
-	.invite-list {
-		margin: 8px 0 14px;
-	}
-	.invite-row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		min-height: 44px;
-		border-bottom: 1px solid var(--line);
-		font-size: 14px;
-	}
 	.staged-scan-section {
 		margin: 18px 0 8px;
 		padding: 14px;
@@ -19597,36 +19670,6 @@
 		margin: 6px 0 0;
 		font-size: 13px;
 		color: var(--muted);
-	}
-	.backup-cover-progress {
-		display: grid;
-		gap: 8px;
-		margin-top: 12px;
-		padding: 10px 14px;
-		background: var(--wash);
-		color: var(--ink);
-		border: 1px solid var(--line);
-		border-left: 3px solid var(--green);
-		font-size: 13px;
-	}
-	.backup-cover-progress-bar {
-		width: 100%;
-		height: 8px;
-		accent-color: var(--green);
-	}
-	.backup-cover-retry {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		flex-wrap: wrap;
-		margin-top: 12px;
-		padding: 10px 14px;
-		background: var(--wash);
-		color: var(--ink);
-		border: 1px solid var(--line);
-		border-left: 3px solid var(--accent);
-		font-size: 13px;
 	}
 	.backup-status-banner {
 		display: flex;
@@ -20089,6 +20132,12 @@
 				calc(14rem + var(--toast-clearance, 0px))
 			);
 		}
+		:global(.main-content:has(.menus-panel)) {
+			padding-bottom: max(
+				calc(15.5rem + env(safe-area-inset-bottom)),
+				calc(14rem + var(--toast-clearance, 0px))
+			);
+		}
 		.week-servings-panel {
 			position: fixed;
 			left: 0;
@@ -20105,6 +20154,49 @@
 				max(12px, env(safe-area-inset-left));
 			border-width: 1px 0 0;
 			background: var(--paper);
+		}
+		.menus-panel {
+			position: fixed;
+			left: 0;
+			right: 0;
+			bottom: 0;
+			z-index: 60;
+			margin: 0;
+			max-height: min(62dvh, calc(100dvh - 68px));
+			overflow-y: auto;
+			overscroll-behavior: contain;
+			padding: 12px max(12px, env(safe-area-inset-right))
+				calc(max(12px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px))
+				max(12px, env(safe-area-inset-left));
+			border-width: 1px 0 0;
+			background: var(--paper);
+			box-shadow: 0 -10px 32px #0002;
+		}
+		.menus-panel-grid {
+			gap: 12px;
+		}
+		.menus-save-zone {
+			padding-bottom: 12px;
+		}
+		.menus-saved-row {
+			flex-direction: column;
+			align-items: stretch;
+			gap: 10px;
+			padding: 12px;
+		}
+		.menus-saved-info {
+			white-space: normal;
+			overflow: visible;
+			text-overflow: clip;
+			overflow-wrap: anywhere;
+			line-height: 1.4;
+		}
+		.menus-saved-actions {
+			width: 100%;
+			gap: 8px;
+		}
+		.menus-apply-btn {
+			flex: 1 1 auto;
 		}
 		.picker-servings-main {
 			align-items: flex-start;
@@ -20141,6 +20233,32 @@
 		:global(.main-content:has(.week-servings-panel) .calendar-toolbar) {
 			margin: 6px 0;
 		}
+		:global(.main-content:has(.menus-panel)) {
+			padding-top: 8px;
+			padding-bottom: max(
+				calc(11.5rem + env(safe-area-inset-bottom)),
+				calc(10.5rem + var(--toast-clearance, 0px))
+			);
+		}
+		:global(.main-content:has(.menus-panel) .starter-note) {
+			display: none;
+		}
+		:global(.main-content:has(.menus-panel) .page-heading) {
+			margin-bottom: 6px;
+		}
+		:global(.main-content:has(.menus-panel) .page-heading > div) {
+			display: flex;
+			flex-wrap: wrap;
+			align-items: baseline;
+			gap: 2px 12px;
+		}
+		:global(.main-content:has(.menus-panel) .page-heading p) {
+			margin-top: 0;
+			font-size: 13px;
+		}
+		:global(.main-content:has(.menus-panel) .calendar-toolbar) {
+			margin: 6px 0;
+		}
 		.week-servings-panel {
 			position: fixed;
 			left: 0;
@@ -20154,6 +20272,23 @@
 			overscroll-behavior: contain;
 			padding: 6px max(16px, env(safe-area-inset-right))
 				calc(max(6px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px))
+				max(16px, env(safe-area-inset-left));
+			border-width: 1px 0 0;
+			background: var(--paper);
+			box-shadow: 0 -10px 32px #0002;
+		}
+		.menus-panel {
+			position: fixed;
+			left: 0;
+			right: 0;
+			bottom: 0;
+			z-index: 60;
+			margin: 0;
+			max-height: min(68dvh, calc(100dvh - 58px));
+			overflow-y: auto;
+			overscroll-behavior: contain;
+			padding: 10px max(16px, env(safe-area-inset-right))
+				calc(max(10px, env(safe-area-inset-bottom)) + var(--toast-clearance, 0px))
 				max(16px, env(safe-area-inset-left));
 			border-width: 1px 0 0;
 			background: var(--paper);
@@ -20193,6 +20328,24 @@
 	}
 	@media (pointer: coarse) {
 		.stepper-input {
+			min-height: 44px;
+			font-size: 16px;
+		}
+		.menus-icon-btn {
+			width: 44px;
+			height: 44px;
+			min-width: 44px;
+			min-height: 44px;
+		}
+		.menus-apply-btn,
+		.menus-segmented button,
+		.picker-mode-tabs button,
+		.picker-menus-list .picker-menu-item {
+			min-height: 44px;
+		}
+		.menus-save-controls input,
+		.menus-rename-form input,
+		.menus-start-date-row input[type='date'] {
 			min-height: 44px;
 			font-size: 16px;
 		}
