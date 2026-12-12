@@ -1,3 +1,7 @@
+import { decodeHtmlEntities } from '#lib/recipe-scraper.ts';
+
+export { decodeHtmlEntities };
+
 export const MAX_META_TEXT_ATTRIBUTE_LENGTH = 40_000;
 export const MAX_WEBPAGE_RECIPE_TEXT_LENGTH = 20_000;
 
@@ -336,64 +340,6 @@ function findRawTextClose(html: string, tag: string, start: number): number {
 		index = html.indexOf('</', index + 2);
 	}
 	return -1;
-}
-
-function decodeHtmlCodePoint(codePoint: number): string | undefined {
-	try {
-		return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
-			? String.fromCodePoint(codePoint)
-			: undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-export function decodeHtmlEntities(text: string): string {
-	const firstAmp = text.indexOf('&');
-	if (firstAmp < 0) return text;
-	const parts: string[] = [];
-	let buffer = '';
-	const append = (value: string) => {
-		let offset = 0;
-		while (offset < value.length) {
-			const capacity = 4096 - buffer.length;
-			buffer += value.slice(offset, offset + capacity);
-			offset += capacity;
-			if (buffer.length === 4096) {
-				parts.push(buffer);
-				buffer = '';
-			}
-		}
-	};
-
-	let plainStart = 0;
-	for (let index = firstAmp; index < text.length; index += 1) {
-		if (text[index] !== '&') continue;
-		let semicolon = index + 1;
-		const limit = Math.min(text.length, index + 34);
-		while (semicolon < limit && text[semicolon] !== ';') semicolon += 1;
-		if (semicolon >= limit || text[semicolon] !== ';') continue;
-		const entity = text.slice(index + 1, semicolon).toLowerCase();
-		let decoded: string | undefined;
-		if (entity === 'amp') decoded = '&';
-		else if (entity === 'lt') decoded = '<';
-		else if (entity === 'gt') decoded = '>';
-		else if (entity === 'quot') decoded = '"';
-		else if (entity === 'apos') decoded = "'";
-		else if (entity === 'nbsp') decoded = ' ';
-		else if (/^#x[\da-f]+$/i.test(entity)) {
-			decoded = decodeHtmlCodePoint(Number.parseInt(entity.slice(2), 16));
-		} else if (/^#\d+$/.test(entity)) {
-			decoded = decodeHtmlCodePoint(Number.parseInt(entity.slice(1), 10));
-		}
-		append(text.slice(plainStart, index));
-		append(decoded ?? text.slice(index, semicolon + 1));
-		plainStart = semicolon + 1;
-		index = semicolon;
-	}
-	append(text.slice(plainStart));
-	if (buffer) parts.push(buffer);
-	return parts.join('');
 }
 
 export function collapseSingleLineText(value: string): string {
