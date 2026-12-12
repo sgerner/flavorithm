@@ -146,6 +146,7 @@
 		resumeFocusTarget?: ResumeFocusTarget;
 		scheduledMeal?: {
 			label: string;
+			note?: string;
 			cookedLabel?: string;
 			canReopen?: boolean;
 			reopenLabel?: string;
@@ -531,17 +532,25 @@
 						Up to {MAX_DRAFT_UI_TAGS} tags can be applied from the quick editor.
 					</p>{/if}
 			</div>{/if}
-		{#if scheduledMeal}<div class="detail-scheduled-strip">
+		{#if scheduledMeal}{@const scheduledMealNote = scheduledMeal.note?.trim() ?? ''}
+			<div class="detail-scheduled-strip">
 				<div class="detail-scheduled-copy">
 					<span class="detail-scheduled-label">{scheduledMeal.label}</span
 					>{#if scheduledMeal.cookedLabel}<span class="detail-scheduled-badge"
 							>{scheduledMeal.cookedLabel}</span
-						>{/if}
+						>{/if}{#if scheduledMealNote}<p class="detail-scheduled-note">
+							{scheduledMealNote}
+						</p>{/if}
 				</div>
 				{#if scheduledMeal.canReopen && onreopen}<button
 						type="button"
 						class="secondary detail-reopen-button"
 						aria-label={scheduledMeal.reopenLabel}
+						use:focusHandoff={{
+							within: '.recipe-dialog',
+							target: '.detail-actions button.primary',
+							fallback: '.close-detail'
+						}}
 						onclick={() => onreopen()}>Reopen</button
 					>{/if}
 			</div>{/if}
@@ -969,6 +978,7 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 6px 10px;
+		flex: 1 1 200px;
 		min-width: 0;
 	}
 	.detail-scheduled-label {
@@ -979,6 +989,15 @@
 		font-size: 12px;
 		font-weight: 600;
 		color: var(--ink);
+	}
+	.detail-scheduled-note {
+		flex: 1 0 100%;
+		margin: 0;
+		font-size: 13px;
+		line-height: 1.45;
+		color: var(--ink);
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.detail-reopen-button {
 		min-width: 44px;

@@ -20,6 +20,7 @@ import {
 	isKitchenStateShape,
 	isKitchenValidationSpied,
 	isStrictlyNormalizedKitchenState,
+	MAX_MENUS,
 	validatedImmutableRecipes
 } from '#lib/state-schema.ts';
 import { normalizeRecipeTagLabel, normalizeRecipeTagMatchKey } from '#lib/recipe-draft.ts';
@@ -2523,6 +2524,10 @@ function isIdRecord(item: unknown): item is Record<string, unknown> & { id: stri
 	return object(item) && typeof item.id === 'string';
 }
 
+function isOptionalEntityArray(path: string): boolean {
+	return path === 'kitchen.menus';
+}
+
 function indexedById(items: unknown[]): Map<string, Record<string, unknown>> | null {
 	const cached = collectionIndexCache.get(items);
 	if (cached !== undefined) return cached;
@@ -2849,7 +2854,13 @@ export function causallyIncludesDelta(
 	target: AppState,
 	skipRecipes = false
 ): boolean {
-	const includes = (old: unknown, mine: unknown, candidate: unknown, propKey?: string): boolean => {
+	const includes = (
+		old: unknown,
+		mine: unknown,
+		candidate: unknown,
+		propKey?: string,
+		path = 'kitchen'
+	): boolean => {
 		if (mine === old || mine === candidate) return true;
 		if (skipRecipes && old === base.recipes) return true;
 		if (propKey === 'pinnedTags') {
@@ -2866,7 +2877,7 @@ export function causallyIncludesDelta(
 				for (const name in oldRec) {
 					if (
 						Object.hasOwn(oldRec, name) &&
-						!includes(oldRec[name], mine[name], candidate[name], name)
+						!includes(oldRec[name], mine[name], candidate[name], name, `${path}.${name}`)
 					) {
 						return false;
 					}
@@ -2876,7 +2887,7 @@ export function causallyIncludesDelta(
 				if (
 					Object.hasOwn(mine, name) &&
 					!(oldRec && Object.hasOwn(oldRec, name)) &&
-					!includes(undefined, mine[name], candidate[name], name)
+					!includes(undefined, mine[name], candidate[name], name, `${path}.${name}`)
 				) {
 					return false;
 				}
@@ -2886,7 +2897,7 @@ export function causallyIncludesDelta(
 					Object.hasOwn(candidate, name) &&
 					!(oldRec && Object.hasOwn(oldRec, name)) &&
 					!Object.hasOwn(mine, name) &&
-					!includes(undefined, undefined, candidate[name], name)
+					!includes(undefined, undefined, candidate[name], name, `${path}.${name}`)
 				) {
 					return false;
 				}
@@ -2895,8 +2906,15 @@ export function causallyIncludesDelta(
 		}
 		if (equal(mine, old)) return true;
 		if (equal(mine, candidate)) return true;
-		if (mine === undefined || candidate === undefined) return false;
-		if (Array.isArray(mine) && Array.isArray(candidate) && Array.isArray(old)) {
+		const optionalArray = isOptionalEntityArray(path);
+		if (!optionalArray && (mine === undefined || candidate === undefined)) return false;
+		if (
+			(Array.isArray(mine) && Array.isArray(candidate) && Array.isArray(old)) ||
+			(optionalArray &&
+				(old === undefined || Array.isArray(old)) &&
+				(mine === undefined || Array.isArray(mine)) &&
+				(candidate === undefined || Array.isArray(candidate)))
+		) {
 			if (
 				propKey === 'tags' &&
 				isStringTagArray(old) &&
@@ -2905,18 +2923,19 @@ export function causallyIncludesDelta(
 			) {
 				return causallyIncludesTagSetDelta(old, mine, candidate);
 			}
-			const before = indexedById(old);
-			const left = indexedById(mine);
-			const right = indexedById(candidate);
+			const before = indexedById(Array.isArray(old) ? old : []);
+			const left = indexedById(Array.isArray(mine) ? mine : []);
+			const right = indexedById(Array.isArray(candidate) ? candidate : []);
 			if (before && left && right) {
 				for (const [id, oldItem] of before) {
 					const myItem = left.get(id);
 					if (myItem === oldItem) continue;
-					if (!includes(oldItem, myItem, right.get(id))) return false;
+					if (!includes(oldItem, myItem, right.get(id), undefined, `${path}[${id}]`)) return false;
 				}
 				for (const [id, myItem] of left) {
 					if (before.has(id)) continue;
-					if (!includes(undefined, myItem, right.get(id))) return false;
+					if (!includes(undefined, myItem, right.get(id), undefined, `${path}[${id}]`))
+						return false;
 				}
 				return true;
 			}
@@ -2987,6 +3006,8 @@ type MealPantryDeductionDelta = {
 	pantryId: string;
 	name: string;
 	unit: string;
+	category?: string;
+	expires?: string;
 	baseQuantity: number;
 	targetQuantity: number;
 	delta: number;
@@ -3056,6 +3077,8 @@ function computeMealPantryDeductionDeltas(
 					pantryId,
 					name: primaryBase.name,
 					unit: primaryBase.unit,
+					...(primaryBase.category !== undefined ? { category: primaryBase.category } : {}),
+					...(primaryBase.expires !== undefined ? { expires: primaryBase.expires } : {}),
 					baseQuantity: baseQty,
 					targetQuantity: 0,
 					delta: -baseQty
@@ -3066,6 +3089,8 @@ function computeMealPantryDeductionDeltas(
 					pantryId,
 					name: primaryTarget.name,
 					unit: primaryTarget.unit,
+					...(primaryTarget.category !== undefined ? { category: primaryTarget.category } : {}),
+					...(primaryTarget.expires !== undefined ? { expires: primaryTarget.expires } : {}),
 					baseQuantity: 0,
 					targetQuantity: targetQty,
 					delta: targetQty
@@ -3091,6 +3116,8 @@ function computeMealPantryDeductionDeltas(
 			pantryId,
 			name: ref.name,
 			unit: ref.unit,
+			...(ref.category !== undefined ? { category: ref.category } : {}),
+			...(ref.expires !== undefined ? { expires: ref.expires } : {}),
 			baseQuantity,
 			targetQuantity,
 			delta
@@ -3913,7 +3940,9 @@ function reconcileMealPantryDeductions(
 						pantryId: entry.pantryId,
 						name: entry.name,
 						quantity: creditQty,
-						unit: entry.unit
+						unit: entry.unit,
+						...(entry.category !== undefined ? { category: entry.category } : {}),
+						...(entry.expires !== undefined ? { expires: entry.expires } : {})
 					}
 				]);
 				if (credited !== resultPantry) {
@@ -3975,7 +4004,9 @@ function reconcileMealPantryDeductions(
 				pantryId: entry.pantryId,
 				name: entry.name,
 				quantity: entry.delta,
-				unit: entry.unit
+				unit: entry.unit,
+				...(entry.category !== undefined ? { category: entry.category } : {}),
+				...(entry.expires !== undefined ? { expires: entry.expires } : {})
 			});
 			if (entry.baseQuantity > 0) {
 				let perMealBase = baseDeductionsByMealAndLot.get(meal.id);
@@ -3987,7 +4018,9 @@ function reconcileMealPantryDeductions(
 					pantryId: entry.pantryId,
 					name: entry.name,
 					quantity: entry.baseQuantity,
-					unit: entry.unit
+					unit: entry.unit,
+					...(entry.category !== undefined ? { category: entry.category } : {}),
+					...(entry.expires !== undefined ? { expires: entry.expires } : {})
 				});
 			}
 			if (!seenPantryIds.has(entry.pantryId)) {
@@ -4784,7 +4817,10 @@ function mergeKitchenStatesDetailed(
 			});
 			return mergedPinned.length > 0 ? mergedPinned : undefined;
 		}
-		if (mine === undefined || theirs === undefined) return conflict(path, segments, mine, theirs);
+		const optionalArray = isOptionalEntityArray(path);
+		if (!optionalArray && (mine === undefined || theirs === undefined)) {
+			return conflict(path, segments, mine, theirs);
+		}
 		if (
 			isRecipeTagsPathSegments(segments) &&
 			isStringTagArray(mine) &&
@@ -4875,13 +4911,15 @@ function mergeKitchenStatesDetailed(
 			return result;
 		}
 		if (
-			Array.isArray(mine) &&
-			Array.isArray(theirs) &&
-			(Array.isArray(old) || (old === undefined && path === 'kitchen.menus'))
+			(Array.isArray(mine) && Array.isArray(theirs) && Array.isArray(old)) ||
+			(optionalArray &&
+				(old === undefined || Array.isArray(old)) &&
+				(mine === undefined || Array.isArray(mine)) &&
+				(theirs === undefined || Array.isArray(theirs)))
 		) {
 			const before = indexedById(Array.isArray(old) ? old : []);
-			const left = indexedById(mine);
-			const right = indexedById(theirs);
+			const left = indexedById(Array.isArray(mine) ? mine : []);
+			const right = indexedById(Array.isArray(theirs) ? theirs : []);
 			if (before && left && right) {
 				const result: unknown[] = [];
 				const visitId = (id: string) => {
@@ -4905,7 +4943,11 @@ function mergeKitchenStatesDetailed(
 				for (const id of before.keys()) {
 					if (!right.has(id) && !left.has(id)) visitId(id);
 				}
-				return result;
+				if (path === 'kitchen.menus' && result.length > MAX_MENUS) {
+					const chosen = conflict(path, segments, mine, theirs);
+					return Array.isArray(chosen) && chosen.length === 0 ? undefined : chosen;
+				}
+				return optionalArray && result.length === 0 ? undefined : result;
 			}
 		}
 		return conflict(path, segments, mine, theirs);
@@ -5417,11 +5459,19 @@ export function derivePostHandoffBase(
 			}
 			return nextBase;
 		}
-		if (Array.isArray(b1) && Array.isArray(l1) && Array.isArray(b2) && Array.isArray(l2)) {
-			const b1Map = indexedById(b1);
-			const l1Map = indexedById(l1);
-			const b2Map = indexedById(b2);
-			const l2Map = indexedById(l2);
+		const optionalArray = isOptionalEntityArray(path);
+		if (
+			(Array.isArray(b1) && Array.isArray(l1) && Array.isArray(b2) && Array.isArray(l2)) ||
+			(optionalArray &&
+				(b1 === undefined || Array.isArray(b1)) &&
+				(l1 === undefined || Array.isArray(l1)) &&
+				(b2 === undefined || Array.isArray(b2)) &&
+				(l2 === undefined || Array.isArray(l2)))
+		) {
+			const b1Map = indexedById(Array.isArray(b1) ? b1 : []);
+			const l1Map = indexedById(Array.isArray(l1) ? l1 : []);
+			const b2Map = indexedById(Array.isArray(b2) ? b2 : []);
+			const l2Map = indexedById(Array.isArray(l2) ? l2 : []);
 			if (b1Map && l1Map && b2Map && l2Map) {
 				const nextBase: unknown[] = [];
 				forEachUniqueId4(b1Map, b2Map, l1Map, l2Map, (id) => {
@@ -5434,7 +5484,7 @@ export function derivePostHandoffBase(
 					);
 					if (child !== undefined) nextBase.push(child);
 				});
-				return nextBase;
+				return optionalArray && nextBase.length === 0 ? undefined : nextBase;
 			}
 		}
 		needsPeerSupersede = true;
@@ -5798,11 +5848,19 @@ function composeDeltaPair(
 			};
 		}
 
-		if (Array.isArray(b1) && Array.isArray(l1) && Array.isArray(b2) && Array.isArray(l2)) {
-			const b1Map = indexedById(b1);
-			const l1Map = indexedById(l1);
-			const b2Map = indexedById(b2);
-			const l2Map = indexedById(l2);
+		const optionalArray = isOptionalEntityArray(path);
+		if (
+			(Array.isArray(b1) && Array.isArray(l1) && Array.isArray(b2) && Array.isArray(l2)) ||
+			(optionalArray &&
+				(b1 === undefined || Array.isArray(b1)) &&
+				(l1 === undefined || Array.isArray(l1)) &&
+				(b2 === undefined || Array.isArray(b2)) &&
+				(l2 === undefined || Array.isArray(l2)))
+		) {
+			const b1Map = indexedById(Array.isArray(b1) ? b1 : []);
+			const l1Map = indexedById(Array.isArray(l1) ? l1 : []);
+			const b2Map = indexedById(Array.isArray(b2) ? b2 : []);
+			const l2Map = indexedById(Array.isArray(l2) ? l2 : []);
 			if (b1Map && l1Map && b2Map && l2Map) {
 				const entries = new Map<string, { base: unknown; local: unknown }>();
 				forEachUniqueId4(l1Map, l2Map, b1Map, b2Map, (id) => {
@@ -5829,7 +5887,10 @@ function composeDeltaPair(
 					const value = entries.get(id)?.local;
 					if (value !== undefined) nextLocal.push(value);
 				});
-				return { base: nextBase, local: nextLocal };
+				return {
+					base: optionalArray && nextBase.length === 0 ? undefined : nextBase,
+					local: optionalArray && nextLocal.length === 0 ? undefined : nextLocal
+				};
 			}
 		}
 

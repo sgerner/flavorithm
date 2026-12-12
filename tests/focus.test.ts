@@ -4178,3 +4178,80 @@ test(
 		assert.equal(doc.activeElement, tagChip);
 	})
 );
+
+test(
+	'batch selection focus fallback and hidden-warning Drop hidden handoff stay off document.body',
+	withMockDOM(async (doc) => {
+		const main = doc.el('main', { id: 'kitchen-content', tabindex: '-1' });
+		const recipeSection = doc.el('section', { class: 'recipe-section' });
+		const recipeActions = doc.el('div', { class: 'recipe-actions' });
+		const selectRecipesBtn = doc.el('button', {
+			class: 'secondary select-recipes-button',
+			type: 'button'
+		});
+		const headerNewRecipeBtn = doc.el('button', { class: 'secondary', type: 'button' });
+		recipeActions.append(selectRecipesBtn, headerNewRecipeBtn);
+
+		const batchBar = doc.el('div', { class: 'batch-recipe-bar' });
+		const warningBanner = doc.el('div', { class: 'batch-hidden-warning', role: 'status' });
+		const dropHiddenBtn = doc.el('button', {
+			class: 'text-button batch-drop-hidden',
+			type: 'button'
+		});
+		warningBanner.append(dropHiddenBtn);
+
+		const batchActions = doc.el('div', { class: 'batch-recipe-actions' });
+		const editTagsBtn = doc.el('button', {
+			class: 'secondary batch-edit-tags-button',
+			type: 'button'
+		});
+		const cancelSelectionBtn = doc.el('button', {
+			class: 'text-button batch-cancel-selection',
+			type: 'button'
+		});
+		batchActions.append(editTagsBtn, cancelSelectionBtn);
+		batchBar.append(warningBanner, batchActions);
+
+		const emptyState = doc.el('div', { class: 'empty-state' });
+		const emptyNewRecipeBtn = doc.el('button', { class: 'secondary', type: 'button' });
+		emptyState.append(emptyNewRecipeBtn);
+
+		recipeSection.append(recipeActions, batchBar, emptyState);
+		main.append(recipeSection);
+		doc.body.append(main);
+
+		// 1. Drop hidden inside .batch-hidden-warning hands focus within .batch-recipe-bar
+		const handoffDrop = focusHandoff(dropHiddenBtn as unknown as HTMLElement, {
+			within: '.batch-recipe-bar',
+			target: '.batch-edit-tags-button',
+			fallback: '.batch-cancel-selection'
+		});
+		dropHiddenBtn.focus();
+		dropHiddenBtn.dispatchEvent({ type: 'click', bubbles: true });
+		warningBanner.remove();
+		handoffDrop.destroy();
+		await flushMicrotasks();
+		assert.equal(doc.activeElement === editTagsBtn, true);
+
+		// 2. When selectRecipesButton is still connected, restore focus to it
+		assert.equal(focusMod.isFocusableElement(selectRecipesBtn as unknown as Element), true);
+		selectRecipesBtn.focus();
+		assert.equal(doc.activeElement === selectRecipesBtn, true);
+
+		// 3. When selectRecipesButton unmounts (emptying Saved), fall back in order:
+		// .empty-state button -> .recipe-actions button -> #kitchen-content
+		selectRecipesBtn.remove();
+		assert.equal(focusMod.isFocusableElement(selectRecipesBtn as unknown as Element), false);
+		const fallbackSelectors = ['.empty-state button', '.recipe-actions button', '#kitchen-content'];
+		focusMod.focusFirstMatching(fallbackSelectors, doc as unknown as Document);
+		assert.equal(doc.activeElement === emptyNewRecipeBtn, true);
+
+		emptyState.remove();
+		focusMod.focusFirstMatching(fallbackSelectors, doc as unknown as Document);
+		assert.equal(doc.activeElement === headerNewRecipeBtn, true);
+
+		headerNewRecipeBtn.disabled = true;
+		focusMod.focusFirstMatching(fallbackSelectors, doc as unknown as Document);
+		assert.equal(doc.activeElement === main, true);
+	})
+);
