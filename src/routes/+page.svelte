@@ -6551,8 +6551,7 @@
 			}
 			const nextStep = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 			const voiceNextStep = resolveVoicePostAuth(pendingVoiceContinuation);
-			const pendingImportStorage = safeBrowserStorage('sessionStorage');
-			const pendingImportClip = readSessionImportClip(pendingImportStorage);
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 			if (nextStep === 'settings') {
 				await openSettings(true);
 			} else if (nextStep === 'resume') {
@@ -6565,14 +6564,10 @@
 				pendingVoiceContinuation = voiceNextStep.continuation;
 				resumeDialog = '';
 				restoreVoiceSurface(voiceNextStep.surface);
-			} else if (pendingImportClip) {
-				clearSessionImportClip(pendingImportStorage);
-				resumeDialog = '';
-				applyIncomingImportClip(pendingImportClip, { autoCapture: true });
 			} else if (resumeDialog) {
 				const target = resumeDialog;
 				resumeDialog = '';
-				if (target === 'import' && importSession.url.trim()) {
+				if (target === 'import' && hasResumableImportUrl(importSession)) {
 					openImport(undefined, { autoCapture: true });
 				} else {
 					openModal(target);
@@ -12599,6 +12594,14 @@
 		pendingAIContinuation = { kind: 'import' };
 		void openSettings('ai');
 	}
+	function hasResumableImportUrl(session: ImportSession): boolean {
+		if (session.url.trim()) return true;
+		if (session.photo) return false;
+		const trimmedText = session.text.trim();
+		if (!trimmedText || hasOnlyAttributedSourceUrl(trimmedText)) return false;
+		const extracted = extractRecipeUrlFromText(trimmedText);
+		return !extracted.hasUnsupportedScheme && extracted.urlCount === 1 && Boolean(extracted.url);
+	}
 	async function captureImport(
 		input: { url?: string; prompt: string; adjustments?: string; image?: string },
 		signal: AbortSignal
@@ -12717,6 +12720,7 @@
 							signal
 						);
 						if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+						clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 						return imported;
 					}
 					if (trimmedAdjustments) {
@@ -12768,7 +12772,7 @@
 			}
 		}
 		try {
-			return await ai(
+			const captured = await ai(
 				'capture',
 				{
 					...input,
@@ -12777,6 +12781,11 @@
 				signal,
 				continuation
 			);
+			if (captured) {
+				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				clearSessionImportClip(safeBrowserStorage('sessionStorage'));
+			}
+			return captured;
 		} catch (e) {
 			if (isAISetupRedirectError(e)) return null;
 			throw e;
@@ -12803,6 +12812,7 @@
 		invalidateImportSessionUndo(importSession);
 		importSession = applied.nextSession;
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+		clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 		importFromSearch = false;
 		autoStartImport = false;
 		resumeDialog = '';
