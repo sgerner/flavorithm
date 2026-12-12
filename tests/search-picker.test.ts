@@ -588,6 +588,54 @@ test('SearchPicker.svelte selects resolved input after single-value pick and Esc
 		assert.equal(cookbookApi.getState().resolvedValue, 'Cookbooks: Weeknight 30m');
 		cookbookApi.focusInput(mockInput);
 		(svelteInternalClient as any).flush();
+
+		// Editing a nonempty filter query must NOT remove the highlighted option on Delete or Backspace
+		cookbookApi.typeInput('week');
+		(svelteInternalClient as any).flush();
+		await cookbookApi.keyboard({
+			key: 'ArrowDown',
+			preventDefault: () => {},
+			stopPropagation: () => {}
+		});
+		let prevented = false;
+		await cookbookApi.keyboard({
+			key: 'Delete',
+			preventDefault: () => {
+				prevented = true;
+			},
+			stopPropagation: () => {}
+		});
+		assert.equal(
+			prevented,
+			false,
+			'Delete while editing a nonempty filter query should not preventDefault'
+		);
+		assert.deepEqual(
+			removedIds,
+			[],
+			'Delete while editing a nonempty filter query must not remove the active cookbook'
+		);
+		await cookbookApi.keyboard({
+			key: 'Backspace',
+			preventDefault: () => {
+				prevented = true;
+			},
+			stopPropagation: () => {}
+		});
+		assert.equal(
+			prevented,
+			false,
+			'Backspace while editing a nonempty filter query should not preventDefault'
+		);
+		assert.deepEqual(
+			removedIds,
+			[],
+			'Backspace while editing a nonempty filter query must not remove the active cookbook'
+		);
+
+		// Clearing the filter query allows Delete to remove the highlighted cookbook
+		cookbookApi.typeInput('');
+		(svelteInternalClient as any).flush();
 		await cookbookApi.keyboard({
 			key: 'ArrowDown',
 			preventDefault: () => {},
@@ -595,10 +643,32 @@ test('SearchPicker.svelte selects resolved input after single-value pick and Esc
 		});
 		await cookbookApi.keyboard({
 			key: 'Delete',
+			preventDefault: () => {
+				prevented = true;
+			},
+			stopPropagation: () => {}
+		});
+		assert.equal(prevented, true, 'Delete with empty query should preventDefault');
+		assert.deepEqual(removedIds, ['sf-1']);
+
+		// Re-focusing without typing also allows Backspace to remove the highlighted cookbook
+		prevented = false;
+		cookbookApi.focusInput(mockInput);
+		(svelteInternalClient as any).flush();
+		await cookbookApi.keyboard({
+			key: 'ArrowDown',
 			preventDefault: () => {},
 			stopPropagation: () => {}
 		});
-		assert.deepEqual(removedIds, ['sf-1']);
+		await cookbookApi.keyboard({
+			key: 'Backspace',
+			preventDefault: () => {
+				prevented = true;
+			},
+			stopPropagation: () => {}
+		});
+		assert.equal(prevented, true, 'Backspace when not filtering should preventDefault');
+		assert.deepEqual(removedIds, ['sf-1', 'sf-2']);
 	} finally {
 		for (const dispose of disposes) dispose();
 	}

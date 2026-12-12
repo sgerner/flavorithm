@@ -116,7 +116,8 @@
 			return;
 		}
 		if (
-			(event.key === 'Delete' || (event.key === 'Backspace' && (!filtering || !query))) &&
+			(event.key === 'Delete' || event.key === 'Backspace') &&
+			(!filtering || !query) &&
 			open &&
 			hasRemoveHandler &&
 			active >= 0 &&
