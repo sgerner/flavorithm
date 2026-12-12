@@ -796,16 +796,23 @@ test('PantryView SSR renders expired summary count, bulk expired actions, and pe
 			scanBusy: false,
 			busy: false,
 			voiceBusy: false,
-			commitInlineEdits: () => {},
 			onAddIngredients: () => {},
 			onRestock: () => {},
 			onRestockExpired: () => {},
 			onDiscardExpired: () => {},
+			onRemoveItem: () => {},
+			onClearDepleted: () => {},
+			onResetFilters: () => {},
 			onFreshKitchen: () => {},
 			onScanClick: () => {},
 			onDictate: () => {},
 			onUseFirst: () => {},
-			onCookFromPantry: () => {}
+			onCookFromPantry: () => {},
+			onStartEdit: () => {},
+			onSaveEdit: () => {},
+			onCancelEdit: () => {},
+			onAdjustQuantity: () => {},
+			onToggleStock: () => {}
 		}
 	}).body;
 
@@ -851,16 +858,23 @@ test('PantryView SSR renders expired summary count, bulk expired actions, and pe
 			scanBusy: false,
 			busy: false,
 			voiceBusy: false,
-			commitInlineEdits: () => {},
 			onAddIngredients: () => {},
 			onRestock: () => {},
 			onRestockExpired: () => {},
 			onDiscardExpired: () => {},
+			onRemoveItem: () => {},
+			onClearDepleted: () => {},
+			onResetFilters: () => {},
 			onFreshKitchen: () => {},
 			onScanClick: () => {},
 			onDictate: () => {},
 			onUseFirst: () => {},
-			onCookFromPantry: () => {}
+			onCookFromPantry: () => {},
+			onStartEdit: () => {},
+			onSaveEdit: () => {},
+			onCancelEdit: () => {},
+			onAdjustQuantity: () => {},
+			onToggleStock: () => {}
 		}
 	}).body;
 
@@ -1278,14 +1292,21 @@ test('PantryView SSR renders multi-select toggle, batch bar, hidden-filter notic
 			scanBusy: false,
 			busy: false,
 			voiceBusy: false,
-			commitInlineEdits: () => {},
 			onAddIngredients: () => {},
 			onRestock: () => {},
+			onRemoveItem: () => {},
+			onClearDepleted: () => {},
+			onResetFilters: () => {},
 			onFreshKitchen: () => {},
 			onScanClick: () => {},
 			onDictate: () => {},
 			onUseFirst: () => {},
-			onCookFromPantry: () => {}
+			onCookFromPantry: () => {},
+			onStartEdit: () => {},
+			onSaveEdit: () => {},
+			onCancelEdit: () => {},
+			onAdjustQuantity: () => {},
+			onToggleStock: () => {}
 		}
 	}).body;
 
@@ -1451,14 +1472,21 @@ test('PantryView reuses parent-provided derivations without re-sorting and prese
 		scanBusy: false,
 		busy: false,
 		voiceBusy: false,
-		commitInlineEdits: () => {},
 		onAddIngredients: () => {},
 		onRestock: () => {},
+		onRemoveItem: () => {},
+		onClearDepleted: () => {},
+		onResetFilters: () => {},
 		onFreshKitchen: () => {},
 		onScanClick: () => {},
 		onDictate: () => {},
 		onUseFirst: () => {},
-		onCookFromPantry: () => {}
+		onCookFromPantry: () => {},
+		onStartEdit: () => {},
+		onSaveEdit: () => {},
+		onCancelEdit: () => {},
+		onAdjustQuantity: () => {},
+		onToggleStock: () => {}
 	};
 
 	// 1. Standalone grouped render (pantrySort = 'category', pantryCategory = 'all'):
