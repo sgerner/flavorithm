@@ -4208,40 +4208,28 @@
 	function buildPantryQuickUpdateMessage(
 		previousItem: AppState['pantry'][number],
 		savedItem: AppState['pantry'][number],
-		details: {
-			clearedExpiredDate: boolean;
-			retiredCheckedShopping: boolean;
-			removedFromFilter: boolean;
-		}
+		clearedExpiredDate: boolean,
+		retiredCheckedShopping: boolean,
+		removedFromFilter: boolean
 	): string {
-		if (
-			!details.clearedExpiredDate &&
-			!details.retiredCheckedShopping &&
-			!details.removedFromFilter
-		) {
-			return '';
-		}
+		if (!clearedExpiredDate && !retiredCheckedShopping && !removedFromFilter) return '';
 		const wasDepleted = !Number.isFinite(previousItem.quantity) || previousItem.quantity <= 0;
 		const isNowDepleted = !Number.isFinite(savedItem.quantity) || savedItem.quantity <= 0;
+		const { name } = savedItem;
 		if (wasDepleted && !isNowDepleted) {
-			if (details.clearedExpiredDate && details.retiredCheckedShopping) {
-				return `Refilled ${savedItem.name}, cleared expired date, and updated your shopping list.`;
+			if (clearedExpiredDate && retiredCheckedShopping) {
+				return `Refilled ${name}, cleared expired date, and updated your shopping list.`;
 			}
-			if (details.clearedExpiredDate) {
-				return `Refilled ${savedItem.name} and cleared its expired date.`;
-			}
-			if (details.retiredCheckedShopping) {
-				return `Refilled ${savedItem.name} and updated your shopping list.`;
-			}
-			return `Refilled ${savedItem.name}.`;
+			return `Refilled ${name}${
+				clearedExpiredDate
+					? ' and cleared its expired date'
+					: retiredCheckedShopping
+						? ' and updated your shopping list'
+						: ''
+			}.`;
 		}
-		if (!wasDepleted && isNowDepleted) {
-			return `Marked ${savedItem.name} out of stock.`;
-		}
-		if (details.retiredCheckedShopping) {
-			return `Updated ${savedItem.name} and your shopping list.`;
-		}
-		return `Updated ${savedItem.name}.`;
+		if (!wasDepleted && isNowDepleted) return `Marked ${name} out of stock.`;
+		return `Updated ${name}${retiredCheckedShopping ? ' and your shopping list' : ''}.`;
 	}
 	async function applyPantryQuickUpdate(
 		item: AppState['pantry'][number],
@@ -4263,7 +4251,6 @@
 			refreshScopes: true,
 			extraScopes: preEditMealScopes,
 			extraRecipeIds: preEditRecipeIds,
-			staleMessage: 'Your kitchen changed again. Review the current items before editing.',
 			mutate: (previous) => {
 				const previousItem = previous.pantry.find((entry) => entry.id === item.id);
 				if (!previousItem) return null;
@@ -4279,13 +4266,16 @@
 					: previous.shopping.map((entry) => ({ ...entry }));
 				const clearedExpiredDate = Boolean(previousItem.expires && !savedItem.expires);
 				const retiredCheckedShopping =
-					nextShopping.length !== previous.shopping.length ||
-					nextShopping.some((entry, index) => {
-						const prior = previous.shopping[index];
-						return !prior || prior.id !== entry.id || prior.quantity !== entry.quantity;
-					});
-				const staysInFilter =
-					filterPantryItems(
+					Boolean(added) &&
+					(nextShopping.length !== previous.shopping.length ||
+						nextShopping.some(
+							(entry, index) =>
+								entry.id !== previous.shopping[index]?.id ||
+								entry.quantity !== previous.shopping[index]?.quantity
+						));
+				const removedFromFilter =
+					previousIds.includes(item.id) &&
+					!filterPantryItems(
 						[savedItem],
 						{
 							query: pantryQuery,
@@ -4294,16 +4284,17 @@
 							stock: pantryStock
 						},
 						now
-					).length > 0;
-				const removedFromFilter = previousIds.includes(item.id) && !staysInFilter;
+					).length;
 				return {
 					pantry: nextPantry,
 					shopping: nextShopping,
-					message: buildPantryQuickUpdateMessage(previousItem, savedItem, {
+					message: buildPantryQuickUpdateMessage(
+						previousItem,
+						savedItem,
 						clearedExpiredDate,
 						retiredCheckedShopping,
 						removedFromFilter
-					})
+					)
 				};
 			}
 		});
@@ -4969,7 +4960,7 @@
 			shopping: AppState['shopping'];
 			message?: string;
 		} | null;
-		staleMessage: string;
+		staleMessage?: string;
 		refreshScopes?: boolean;
 		extraScopes?: Iterable<string>;
 		extraRecipeIds?: Iterable<string>;
@@ -4994,16 +4985,14 @@
 			? refreshActiveScopes(options.extraScopes, options.extraRecipeIds)
 			: 0;
 		pruneEditingShoppingState();
-		const appliedPantry = JSON.stringify(kitchen.pantry);
-		const appliedShopping = JSON.stringify(kitchen.shopping);
-		const appliedDismissed = JSON.stringify(kitchen.dismissedShopping ?? null);
 		options.afterApply?.();
 		const toastMessage = outcome.message
 			? `${outcome.message}${retiredCustomizedClause(retired)}`
-			: retired > 0
-				? `${retired} edited shopping ${retired === 1 ? 'item was' : 'items were'} cleared because ${retired === 1 ? 'it is' : 'they are'} now covered.`
-				: '';
+			: retiredCustomizedMessage(retired);
 		if (toastMessage) {
+			const appliedPantry = JSON.stringify(kitchen.pantry);
+			const appliedShopping = JSON.stringify(kitchen.shopping);
+			const appliedDismissed = JSON.stringify(kitchen.dismissedShopping ?? null);
 			notify(toastMessage, () => {
 				if (
 					JSON.stringify(kitchen.pantry) === appliedPantry &&
@@ -5018,7 +5007,10 @@
 					options.afterUndo?.();
 					pruneEditingShoppingState();
 				} else {
-					notify(options.staleMessage);
+					notify(
+						options.staleMessage ??
+							'Your kitchen changed again. Review the current items before editing.'
+					);
 				}
 			});
 		}
@@ -9937,11 +9929,14 @@
 			? ` · ${count} covered edited shopping ${count === 1 ? 'item' : 'items'} cleared`
 			: '';
 	}
+	function retiredCustomizedMessage(count: number) {
+		return count > 0
+			? `${count} edited shopping ${count === 1 ? 'item was' : 'items were'} cleared because ${count === 1 ? 'it is' : 'they are'} now covered.`
+			: '';
+	}
 	function notifyRetiredCustomized(count: number) {
-		if (count <= 0) return;
-		notify(
-			`${count} edited shopping ${count === 1 ? 'item was' : 'items were'} cleared because ${count === 1 ? 'it is' : 'they are'} now covered.`
-		);
+		const message = retiredCustomizedMessage(count);
+		if (message) notify(message);
 	}
 	function refreshSingleRecipeScope(recipeId: string): number {
 		if (!recipeId || !recipesById.has(recipeId)) {
@@ -11601,8 +11596,7 @@
 						? `${result.addedCount} depleted item${result.addedCount === 1 ? '' : 's'} added to your shopping list.`
 						: 'Depleted items are already on your shopping list.';
 				return { pantry: result.pantry, shopping: result.shopping, message };
-			},
-			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+			}
 		});
 		if (!applied) return;
 		if (page === 'pantry') {
@@ -11653,8 +11647,7 @@
 						? `Discarded ${result.restockedCount} expired item${result.restockedCount === 1 ? '' : 's'} and added ${result.addedCount} to your shopping list.`
 						: `Discarded ${result.restockedCount} expired item${result.restockedCount === 1 ? '' : 's'}; already covered.`;
 				return { pantry: result.pantry, shopping: result.shopping, message };
-			},
-			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+			}
 		});
 		if (!applied) return;
 		if (page === 'pantry') {
@@ -11696,8 +11689,7 @@
 					? `Discarded expired ${singleName}.`
 					: `Discarded ${result.discardedCount} expired item${result.discardedCount === 1 ? '' : 's'}.`;
 				return { pantry: result.pantry, shopping: previous.shopping, message };
-			},
-			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+			}
 		});
 		if (!applied) return;
 		if (page === 'pantry') {
