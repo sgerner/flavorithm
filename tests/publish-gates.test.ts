@@ -1836,7 +1836,9 @@ test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a harde
 	assert.ok(composeOverride.includes('/tmp:rw,noexec,nosuid,size=32m,mode=1777'));
 	assert.equal(composeOverride.includes('/root/.docker'), false);
 	assert.ok(composeOverride.includes('CHOWN'));
+	assert.ok(composeOverride.includes('DAC_READ_SEARCH'));
 	assert.ok(composeOverride.includes('SETGID'));
+	assert.ok(composeOverride.includes('SETPCAP'));
 	assert.ok(composeOverride.includes('SETUID'));
 	assert.equal(composeOverride.includes('DAC_OVERRIDE'), false);
 	assert.equal(composeOverride.includes('FOWNER'), false);
@@ -1857,7 +1859,9 @@ test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a harde
 		'--tmpfs /tmp:rw,noexec,nosuid,size=32m,mode=1777',
 		'--cap-drop ALL',
 		'--cap-add CHOWN',
+		'--cap-add DAC_READ_SEARCH',
 		'--cap-add SETGID',
+		'--cap-add SETPCAP',
 		'--cap-add SETUID',
 		'--security-opt no-new-privileges:true',
 		'flavorithm-updater:ci',

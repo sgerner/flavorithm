@@ -203,10 +203,12 @@ dictation until `setup-whisper.sh` completes.
 Built from `deploy/skynet/Dockerfile.updater` with `git`, `curl`, `jq`, and
 `setpriv` baked into a read-only container image, the updater starts via
 `deploy/skynet/updater-entrypoint.sh`, repairs any legacy root-owned entries
-under `/state` and `/app`, and drops privileges and capabilities (`CHOWN`,
-`SETGID`, and `SETUID` cleared via `setpriv --inh-caps=-all`) to the bind-mount
-owner UID/GID and `/var/run/docker.sock` group (storing Docker CLI config under
-`/tmp/.docker` on a mode-`1777` `/tmp` tmpfs). `update.sh` then copies itself
+under `/state` and `/app`, and clears capabilities (`CHOWN`, `DAC_READ_SEARCH`,
+`SETGID`, `SETPCAP`, and `SETUID`) via `setpriv`
+(`--inh-caps=-all --ambient-caps=-all --bounding-set=-all`) on both non-root
+(dropping to the bind-mount owner UID/GID and `/var/run/docker.sock` group) and
+root-owned fallback paths (storing Docker CLI config under `/tmp/.docker` on a
+mode-`1777` `/tmp` tmpfs). `update.sh` then copies itself
 into an isolated `0700` temporary directory (`mktemp -d`) at startup and checks
 the public `main` branch every 15 minutes without requiring GitHub credentials.
 Private deployments (or deployments needing authenticated GitHub API rate limits
