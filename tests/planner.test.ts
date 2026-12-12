@@ -13160,6 +13160,94 @@ test('menus panel clamps mid-week default start date to todayKey and pickRecipe 
 	);
 });
 
+test('deleteMenuWithUndo and undoDeletedMenu restore menus at their prior index and fail safely on conflicts', () => {
+	const menuA = {
+		id: 'menu-a',
+		name: 'Weeknight Favorites',
+		days: 5,
+		items: [{ dayOffset: 0, slot: 'Dinner', note: 'Pasta' }]
+	};
+	const menuB = {
+		id: 'menu-b',
+		name: 'Summer Grill',
+		days: 3,
+		items: [{ dayOffset: 1, slot: 'Dinner', note: 'Burgers' }]
+	};
+	const menuC = {
+		id: 'menu-c',
+		name: 'Cozy Soups',
+		days: 4,
+		items: [{ dayOffset: 2, slot: 'Lunch', note: 'Tomato soup' }]
+	};
+	const base = dataMod.createInitialState();
+	const stateWithThree = { ...base, menus: [menuA, menuB, menuC] };
+
+	// Deleting a missing ID returns null snapshot and unchanged state
+	const missing = plannerMod.deleteMenuWithUndo(stateWithThree, 'menu-missing');
+	assert.equal(missing.undoSnapshot, null);
+	assert.equal(missing.state, stateWithThree);
+
+	// Deleting middle menu captures index 1 and restores at index 1
+	const deletedMiddle = plannerMod.deleteMenuWithUndo(stateWithThree, 'menu-b');
+	assert.ok(deletedMiddle.undoSnapshot);
+	assert.equal(deletedMiddle.undoSnapshot.index, 1);
+	assert.deepEqual(
+		deletedMiddle.state.menus?.map((m) => m.id),
+		['menu-a', 'menu-c']
+	);
+
+	// Mutating original menu item after capture does not corrupt snapshot
+	menuB.items[0]!.note = 'Mutated';
+	const restoredMiddle = plannerMod.undoDeletedMenu(
+		deletedMiddle.state,
+		deletedMiddle.undoSnapshot
+	);
+	assert.equal(restoredMiddle.ok, true);
+	if (!restoredMiddle.ok) return;
+	assert.deepEqual(
+		restoredMiddle.state.menus?.map((m) => m.id),
+		['menu-a', 'menu-b', 'menu-c']
+	);
+	assert.equal(restoredMiddle.state.menus?.[1]?.items[0]?.note, 'Burgers');
+	assert.equal(restoredMiddle.menu.name, 'Summer Grill');
+
+	// Deleting the sole menu omits `menus` and undo restores it
+	const stateWithOne = { ...base, menus: [menuA] };
+	const deletedLast = plannerMod.deleteMenuWithUndo(stateWithOne, 'menu-a');
+	assert.equal('menus' in deletedLast.state, false);
+	const restoredLast = plannerMod.undoDeletedMenu(deletedLast.state, deletedLast.undoSnapshot);
+	assert.equal(restoredLast.ok, true);
+	if (!restoredLast.ok) return;
+	assert.deepEqual(
+		restoredLast.state.menus?.map((m) => m.id),
+		['menu-a']
+	);
+
+	// Fails safely when another device already recreated the same menu ID
+	const duplicateResult = plannerMod.undoDeletedMenu(stateWithThree, deletedMiddle.undoSnapshot);
+	assert.equal(duplicateResult.ok, false);
+	if (duplicateResult.ok) return;
+	assert.equal(duplicateResult.reason, 'duplicate');
+	assert.match(duplicateResult.error, /already exists/i);
+
+	// Fails safely when household is already at MAX_MENUS capacity
+	const atCapacityResult = plannerMod.undoDeletedMenu(
+		deletedMiddle.state,
+		deletedMiddle.undoSnapshot,
+		2
+	);
+	assert.equal(atCapacityResult.ok, false);
+	if (atCapacityResult.ok) return;
+	assert.equal(atCapacityResult.reason, 'capacity');
+	assert.match(atCapacityResult.error, /already have 2 saved menus/i);
+
+	// Fails safely for null/invalid snapshot
+	const invalidResult = plannerMod.undoDeletedMenu(deletedMiddle.state, null);
+	assert.equal(invalidResult.ok, false);
+	if (invalidResult.ok) return;
+	assert.equal(invalidResult.reason, 'invalid');
+});
+
 test('Clear week and Clear day bulk actions preserve cooked meals, reconcile shopping, support 3-way Undo, and toggle SSR disabled/visibility states', () => {
 	const harness = createReactivePlanner();
 	try {
