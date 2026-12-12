@@ -564,6 +564,7 @@ function injectPlannerHook(svelteSource: string): string {
 		get leftoverError() { return leftoverError; },
 		get effectiveCookMaxServings() { return effectiveCookMaxServings; },
 		get rankedPickerRecipes() { return rankedPickerRecipes; },
+		get savedFilterCounts() { return savedFilterCounts; },
 		get statusVersion() { return statusStore.state.version; },
 		initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag = 'etag-test') => {
 			kitchenSync = createKitchenSync({
@@ -980,6 +981,7 @@ type PlannerHarnessApi = {
 	readonly leftoverError: string;
 	readonly effectiveCookMaxServings: number;
 	readonly rankedPickerRecipes: Recipe[];
+	readonly savedFilterCounts: Map<string, number>;
 	readonly statusVersion: number;
 	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
 };
@@ -13223,26 +13225,51 @@ test('pickerQuery filters pre-ranked pickerBaseRecipes with zero rankRecipes or 
 	});
 	try {
 		const { api } = harness;
-		api.page = 'planner';
+		const savedChili = { ...chili, saved: true };
+		const savedCreme = { ...cremeBrulee, saved: true };
+		const savedPeanut = { ...peanutNoodles, saved: true };
+		api.page = 'saved';
 		api.kitchen = {
 			...dataMod.createNewUserState(),
-			recipes: [chili, cremeBrulee, peanutNoodles, hiddenRecipe],
+			recipes: [savedChili, savedCreme, savedPeanut, hiddenRecipe],
 			pantry: [
 				{ id: 'p-beans', name: 'black beans', quantity: 4, unit: 'can', category: 'Pantry' }
 			],
 			preferences: {
 				...dataMod.createNewUserState().preferences,
-				allergies: 'peanuts'
+				allergies: 'peanuts',
+				savedFilters: [
+					{
+						id: 'sf-safe-weeknight',
+						name: 'Safe Weeknight',
+						tags: ['Weeknight'],
+						hideConflictingRecipes: true
+					},
+					{
+						id: 'sf-all-weeknight',
+						name: 'All Weeknight',
+						tags: ['Weeknight'],
+						hideConflictingRecipes: false
+					}
+				]
 			},
 			meals: [],
 			shopping: []
 		};
-		api.openRecipePicker();
 
-		// Initial read computes pickerConflictReports and pickerBaseRecipes once.
+		// Saved-filter counts (#453) and recipe list populate the shared recipeConflictReports map (#419) once.
 		rankCalls = 0;
 		conflictCalls = 0;
 		conflictMapCalls = 0;
+		assert.equal(api.savedFilterCounts.get('sf-safe-weeknight'), 1);
+		assert.equal(api.savedFilterCounts.get('sf-all-weeknight'), 2);
+		assert.equal(conflictMapCalls, 1);
+		assert.equal(conflictCalls, 0);
+
+		// Switching to Planner and opening the picker reuses the same shared recipeConflictReports map
+		// without recomputing conflict reports, while computing pickerBaseRecipes once.
+		api.page = 'planner';
+		api.openRecipePicker();
 		const initialIds = Array.from(api.rankedPickerRecipes, (r) => r.id);
 		assert.deepEqual(initialIds, ['r-chili', 'r-creme', 'r-peanut']);
 		assert.equal(rankCalls, 1);
@@ -13342,7 +13369,7 @@ test('pickerQuery filters pre-ranked pickerBaseRecipes with zero rankRecipes or 
 		harness.dispose();
 	}
 
-	// SSR pickRecipe renders conflict badge and summary from cached pickerConflictReports
+	// SSR pickRecipe renders conflict badge and summary from shared recipeConflictReports
 	// without invoking per-card evaluateRecipeConflicts.
 	let ssrConflictCalls = 0;
 	let ssrConflictMapCalls = 0;
