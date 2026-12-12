@@ -554,3 +554,104 @@ test('decodeHtmlEntities and parseRecipeHtml decode culinary entities, reject NU
 		'Bake at 350°F in a 9″ pan &#0; &#x0;.'
 	]);
 });
+
+test('recipe-html-parser counts only active application/ld+json scripts toward the 50-script cap', async () => {
+	// 1. JSON-LD after 60 regular scripts (including mixed-case MIME type with charset parameter)
+	const regularScripts = Array.from({ length: 60 }, (_, i) => {
+		if (i % 4 === 0)
+			return `<script>window.__cfg_${i} = "<p>hidden script text ${i}</p>";</script>`;
+		if (i % 4 === 1) return `<script type="text/javascript">console.log(${i});</script>`;
+		if (i % 4 === 2) return `<script type="module">export const n = ${i};</script>`;
+		return `<script type="application/json">{"notJsonLd":${i}}</script>`;
+	}).join('');
+	const scriptHeavyHtml = `<!DOCTYPE html><html><head>${regularScripts}<script type="APPLICATION/LD+JSON; charset=utf-8">{"@context":"https://schema.org","@type":"Recipe","name":"Script Heavy Pasta","recipeIngredient":["1 lb pasta","2 cloves garlic"],"recipeInstructions":["Boil pasta.","Toss with garlic."]}</script></head><body><main><p>Visible recipe body.</p></main></body></html>`;
+
+	let scriptHeavyParseCount = 0;
+	const scriptHeavyOptions = defaultParserOptions('https://recipes.example.com/script-heavy', {
+		onJsonLdParse: () => {
+			scriptHeavyParseCount += 1;
+		}
+	});
+	const parsedScriptHeavy = parseRecipeHtml(scriptHeavyHtml, scriptHeavyOptions);
+	assert.equal(scriptHeavyParseCount, 1);
+	assert.equal(parsedScriptHeavy.jsonLdRecords.length, 1);
+	assert.equal(
+		(parsedScriptHeavy.jsonLdRecords[0] as { name?: string }).name,
+		'Script Heavy Pasta'
+	);
+	assert.ok(parsedScriptHeavy.bodyText.includes('Visible recipe body.'));
+	assert.ok(!parsedScriptHeavy.bodyText.includes('hidden script text'));
+
+	// Chunked streaming parity across single-chunk, 7-char, and 1-char boundaries
+	const parityOptions = defaultParserOptions('https://recipes.example.com/script-heavy');
+	assert.deepEqual(parseInChunks(scriptHeavyHtml, 7, parityOptions), parsedScriptHeavy);
+	assert.deepEqual(parseInChunks(scriptHeavyHtml, 1, parityOptions), parsedScriptHeavy);
+
+	// Deterministic importRecipeFromUrl succeeds without AI fallback
+	const imported = await importRecipeFromUrl(
+		{ url: 'https://recipes.example.com/script-heavy' },
+		async () =>
+			new Response(scriptHeavyHtml, {
+				status: 200,
+				headers: { 'content-type': 'text/html; charset=utf-8' }
+			})
+	);
+	assert.equal(imported.recipe.title, 'Script Heavy Pasta');
+	assert.equal(imported.recipe.ingredients.length, 2);
+	assert.deepEqual(imported.recipe.steps, ['Boil pasta.', 'Toss with garlic.']);
+
+	// 2. JSON-LD inside <template>, <noscript>, and <svg> is ignored and does not consume the 50-script cap
+	const inertTemplateScripts = Array.from(
+		{ length: 20 },
+		(_, i) => `<script type="application/ld+json">{"inert":"template-${i}"}</script>`
+	).join('');
+	const inertNoscriptScripts = Array.from(
+		{ length: 20 },
+		(_, i) => `<script type="application/ld+json">{"inert":"noscript-${i}"}</script>`
+	).join('');
+	const inertSvgScripts = Array.from(
+		{ length: 15 },
+		(_, i) => `<script type="application/ld+json">{"inert":"svg-${i}"}</script>`
+	).join('');
+	const activeJsonLdScripts = Array.from(
+		{ length: 52 },
+		(_, i) => `<script type="application/ld+json">{"activeIdx":${i}}</script>`
+	).join('');
+	const inertAndActiveHtml = `<html><head><template>${inertTemplateScripts}</template><noscript>${inertNoscriptScripts}</noscript><svg>${inertSvgScripts}</svg>${activeJsonLdScripts}</head><body><p>Body</p></body></html>`;
+
+	let activeParseCount = 0;
+	const parsedInertAndActive = parseRecipeHtml(
+		inertAndActiveHtml,
+		defaultParserOptions('https://recipes.example.com/inert-and-active', {
+			onJsonLdParse: () => {
+				activeParseCount += 1;
+			}
+		})
+	);
+	assert.equal(activeParseCount, 50);
+	assert.equal(parsedInertAndActive.jsonLdRecords.length, 50);
+	assert.deepEqual(parsedInertAndActive.jsonLdRecords[0], { activeIdx: 0 });
+	assert.deepEqual(parsedInertAndActive.jsonLdRecords[49], { activeIdx: 49 });
+
+	const inertParityOptions = defaultParserOptions('https://recipes.example.com/inert-and-active');
+	assert.deepEqual(parseInChunks(inertAndActiveHtml, 7, inertParityOptions), parsedInertAndActive);
+	assert.deepEqual(parseInChunks(inertAndActiveHtml, 1, inertParityOptions), parsedInertAndActive);
+
+	// 3. Malformed active JSON-LD blocks still count toward the 50-script cap
+	const malformedJsonLdScripts = Array.from(
+		{ length: 50 },
+		(_, i) => `<script type="application/ld+json">{broken-${i}</script>`
+	).join('');
+	const malformedHtml = `<html><head>${malformedJsonLdScripts}<script type="application/ld+json">{"afterCap":true}</script></head><body></body></html>`;
+	let malformedParseCount = 0;
+	const parsedMalformed = parseRecipeHtml(
+		malformedHtml,
+		defaultParserOptions('https://recipes.example.com/malformed', {
+			onJsonLdParse: () => {
+				malformedParseCount += 1;
+			}
+		})
+	);
+	assert.equal(malformedParseCount, 50);
+	assert.equal(parsedMalformed.jsonLdRecords.length, 0);
+});

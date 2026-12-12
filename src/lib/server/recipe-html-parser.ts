@@ -814,7 +814,7 @@ export function createRecipeHtmlStreamParser(
 
 	// Collector 4: JSON-LD <script type="application/ld+json">
 	const jsonLdRecords: unknown[] = [];
-	let scriptCount = 0;
+	let jsonLdScriptCount = 0;
 	let inJsonLdScript = false;
 	let jsonLdParts = createRawTextCollector();
 
@@ -1320,15 +1320,19 @@ export function createRecipeHtmlStreamParser(
 			if (closing) {
 				flushJsonLdScript();
 			} else if (!selfClosing) {
-				scriptCount += 1;
-				if (scriptCount <= 50) {
+				if (!isMetaIgnored() && jsonLdScriptCount < 50) {
 					cachedAttributes ??= data.slice(attrStart, attrEnd);
 					const type = readHtmlAttribute(cachedAttributes, 'type')
 						?.split(';')[0]
 						.trim()
 						.toLowerCase();
-					inJsonLdScript = type === 'application/ld+json';
-					jsonLdParts = createRawTextCollector();
+					if (type === 'application/ld+json') {
+						jsonLdScriptCount += 1;
+						inJsonLdScript = true;
+						jsonLdParts = createRawTextCollector();
+					} else {
+						inJsonLdScript = false;
+					}
 				} else {
 					inJsonLdScript = false;
 				}

@@ -1077,16 +1077,23 @@ test('container workflow filters gate and publish, supports workflow_dispatch re
 		workflow,
 		/workflow_dispatch:\s[\s\S]*?inputs:\s[\s\S]*?commit_sha:\s[\s\S]*?required:\s*true[\s\S]*?type:\s*string/
 	);
+	const concurrencySection = workflow.match(/\nconcurrency:\n([\s\S]*?)\njobs:\n/)?.[1] ?? '';
+	assert.match(concurrencySection, /group:\s*>-\s*\n\s*publish-container-\$\{\{/);
 	assert.match(
-		workflow,
-		/group:\s*publish-container-\$\{\{\s*github\.event\.workflow_run\.head_sha\s*\|\|\s*github\.event\.inputs\.commit_sha\s*\}\}/
+		concurrencySection,
+		/github\.event_name == 'workflow_run'\s*&&[\s\S]*?github\.event\.workflow_run\.conclusion == 'success'\s*&&[\s\S]*?github\.event\.workflow_run\.event == 'push'\s*&&[\s\S]*?github\.event\.workflow_run\.head_branch == 'main'\s*&&[\s\S]*?github\.event\.workflow_run\.head_repository\.fork == false\s*&&[\s\S]*?github\.event\.workflow_run\.head_repository\.full_name == github\.repository\s*&&[\s\S]*?github\.event\.workflow_run\.head_sha/
 	);
+	assert.match(
+		concurrencySection,
+		/github\.event_name == 'workflow_dispatch'\s*&&[\s\S]*?github\.ref == 'refs\/heads\/main'\s*&&[\s\S]*?github\.event\.inputs\.commit_sha != null\s*&&[\s\S]*?github\.event\.inputs\.commit_sha != ''\s*&&[\s\S]*?github\.event\.inputs\.commit_sha/
+	);
+	assert.match(concurrencySection, /\|\|\s*format\('ignored-\{0\}',\s*github\.run_id\)/);
 	assert.doesNotMatch(
 		workflow,
 		/(?<!github\.event\.)inputs\.commit_sha/,
 		'must use github.event.inputs.commit_sha instead of inputs.commit_sha on workflow_run workflows'
 	);
-	assert.match(workflow, /cancel-in-progress:\s*false/);
+	assert.match(concurrencySection, /cancel-in-progress:\s*false/);
 
 	const [, gateSection = '', publishSection = ''] = workflow.split(/\n  (?:gate|publish):\n/);
 	assert.match(gateSection, /github\.event_name == 'workflow_run'/);
