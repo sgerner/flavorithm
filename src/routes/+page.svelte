@@ -353,11 +353,10 @@
 		COOKING_TIME_VALUES,
 		DIET_OPTIONS,
 		MAX_ALLERGIES_LENGTH,
-		compileConflictPreferences,
 		createGenerateDraft,
 		dietLabel,
 		evaluateRecipeConflicts,
-		evaluateRecipeConflictsWithCompiled,
+		evaluateRecipeConflictsMap,
 		formatSavedPreferencesSummary,
 		hasActiveDiet,
 		hasActiveDietaryRestrictions,
@@ -370,8 +369,7 @@
 		rankPantryRecipes,
 		rankRecipes,
 		type CookingTimeOption,
-		type DietValue,
-		type RecipeConflictReport
+		type DietValue
 	} from '#lib/discovery.ts';
 	import {
 		applyBatchRecipeTagChanges,
@@ -413,6 +411,7 @@
 		isRecipeMaxTimeOption,
 		isRecipeRatingFilter,
 		isRecipeTagActive,
+		matchesRecipeSearch,
 		MAX_PINNED_TAGS,
 		MAX_RECIPE_TAG_LENGTH,
 		MAX_RECIPE_UI_TAGS,
@@ -3225,14 +3224,9 @@
 		}
 		return matches;
 	});
-	let recipeConflictReports = $derived.by(() => {
-		const compiled = compileConflictPreferences(kitchen.preferences);
-		const reports = new Map<string, RecipeConflictReport>();
-		for (const recipe of kitchen.recipes) {
-			reports.set(recipe.id, evaluateRecipeConflictsWithCompiled(recipe, compiled));
-		}
-		return reports;
-	});
+	let recipeConflictReports = $derived(
+		evaluateRecipeConflictsMap(kitchen.recipes, kitchen.preferences)
+	);
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
 	let activeSecondaryFilterCount = $derived(
@@ -3992,26 +3986,20 @@
 	}
 	let facetPickerValue = $derived(facetPickerDisplay.value);
 	let facetPickerFallback = $derived(facetPickerDisplay.fallback);
-	let pickerMatchingRecipes = $derived.by(() => {
-		const visible = visiblePlannerRecipes(kitchen.recipes);
-		if (!pickerQuery.trim()) return visible;
-		return filterRecipes(visible, 'discover', {
-			filter: DEFAULT_RECIPE_FILTER,
-			query: pickerQuery,
-			showHiddenRecipes: true,
-			tags: [],
-			cuisine: '',
-			hideConflictingRecipes: false
-		});
-	});
-	let rankedPickerRecipes = $derived(
-		rankRecipes(pickerMatchingRecipes, kitchen.pantry, kitchen.preferences, currentCalendarNow(), {
+	let pickerVisibleRecipes = $derived(visiblePlannerRecipes(kitchen.recipes));
+	let pickerBaseRecipes = $derived(
+		rankRecipes(pickerVisibleRecipes, kitchen.pantry, kitchen.preferences, currentCalendarNow(), {
 			includeConflicts: true,
 			pantryIndex: usablePantryIndex,
 			pantryMatches: usablePantryMatches,
 			conflictReports: recipeConflictReports
 		})
 	);
+	let rankedPickerRecipes = $derived.by(() => {
+		const query = pickerQuery.trim();
+		if (!query) return pickerBaseRecipes;
+		return pickerBaseRecipes.filter((recipe) => matchesRecipeSearch(recipe, query));
+	});
 	let recipes = $derived.by(() => {
 		if (isPantryFilterActive && activeSort === 'recommended') {
 			return rankedPantryMatches;
@@ -18982,10 +18970,8 @@
 							Pick random recipe
 						</button>
 						<div class="pick-list">
-							{#each rankedPickerRecipes as recipe}{@const conflict = evaluateRecipeConflicts(
-									recipe,
-									kitchen.preferences
-								)}<button
+							{#each rankedPickerRecipes as recipe (recipe.id)}{@const conflict =
+									recipeConflictReports.get(recipe.id)}<button
 									type="button"
 									use:recipeCover={recipe}
 									onclick={() => choosePickedRecipe(recipe)}
@@ -19004,7 +18990,7 @@
 												recipeCookHistory.get(recipe.id),
 												currentCalendarNow()
 											)}</small
-										>{#if conflict.hasConflict}<small class="picker-conflict-warning"
+										>{#if conflict?.hasConflict}<small class="picker-conflict-warning"
 												><span class="conflict-pill">{conflict.badge}</span>
 												{conflict.summary} · Check labels</small
 											>{/if}</span
