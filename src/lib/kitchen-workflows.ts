@@ -4709,8 +4709,10 @@ export function recategorizePantryItems(
 export function setPantryItemsStock(
 	pantry: Ingredient[],
 	selectedIds: Iterable<string>,
-	inStock: boolean
+	inStock: boolean,
+	now: Date = new Date()
 ): { pantry: Ingredient[]; updatedCount: number } {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const selection = new Set(selectedIds);
 	if (selection.size === 0) {
 		return { pantry: pantry.map((item) => ({ ...item })), updatedCount: 0 };
@@ -4741,6 +4743,9 @@ export function setPantryItemsStock(
 			...promoteSampleIngredient(item),
 			quantity: nextQuantity
 		};
+		if (inStock && nextQuantity > 0 && expiryStatus(item.expires, safeNow) === 'expired') {
+			delete updated.expires;
+		}
 		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
 		else delete updated.restockQuantity;
 		updatedCount++;

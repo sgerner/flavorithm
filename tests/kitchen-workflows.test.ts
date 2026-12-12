@@ -12933,13 +12933,15 @@ test('setPantryItemsStock preserves restockQuantity baselines when marking out o
 			quantity: 0,
 			restockQuantity: 2,
 			unit: 'kg',
-			category: 'Grains'
+			category: 'Grains',
+			expires: '2026-12-05'
 		},
 		{
 			id: 'p-3',
 			name: 'olive oil',
 			quantity: 0,
 			unit: 'tbsp',
+			expires: '2026-12-20',
 			category: 'Oils'
 		}
 	];
@@ -12951,13 +12953,20 @@ test('setPantryItemsStock preserves restockQuantity baselines when marking out o
 	assert.equal(markedOut.pantry[0]?.sample, undefined);
 	assert.equal(markedOut.pantry[1]?.quantity, 0);
 
-	const markedIn = setPantryItemsStock(markedOut.pantry, ['p-1', 'p-2', 'p-3'], true);
+	const markedIn = setPantryItemsStock(
+		markedOut.pantry,
+		['p-1', 'p-2', 'p-3'],
+		true,
+		new Date('2026-12-12T12:00:00Z')
+	);
 	assert.equal(markedIn.updatedCount, 3);
 	assert.equal(markedIn.pantry[0]?.quantity, 500);
 	assert.equal(markedIn.pantry[0]?.restockQuantity, 500);
 	assert.equal(markedIn.pantry[1]?.quantity, 2);
 	assert.equal(markedIn.pantry[1]?.restockQuantity, 2);
+	assert.equal(markedIn.pantry[1]?.expires, undefined);
 	assert.ok((markedIn.pantry[2]?.quantity ?? 0) > 0);
+	assert.equal(markedIn.pantry[2]?.expires, '2026-12-20');
 });
 
 test('deletePantryItems removes only selected ids and reports deletedCount', () => {

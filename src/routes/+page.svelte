@@ -11737,10 +11737,11 @@
 		if (!requireActiveHouseholdSession()) return;
 		commitInlineEdits();
 		if (!selectedIds.length) return;
+		const now = currentCalendarNow();
 		applyPantryShoppingMutation({
 			refreshScopes: true,
 			mutate: (previous) => {
-				const result = setPantryItemsStock(previous.pantry, selectedIds, inStock);
+				const result = setPantryItemsStock(previous.pantry, selectedIds, inStock, now);
 				if (!result.updatedCount) return null;
 				const message = `Marked ${result.updatedCount} pantry item${result.updatedCount === 1 ? '' : 's'} ${inStock ? 'in stock' : 'out of stock'}.`;
 				return { pantry: result.pantry, shopping: previous.shopping, message };
