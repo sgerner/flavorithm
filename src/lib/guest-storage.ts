@@ -2,7 +2,7 @@ import { HOST_CONNECTION_ID } from './ai-connections.ts';
 import { clearCachedCovers } from './cover-cache.ts';
 import { createInitialState, defaultPreferences, themes } from './data.ts';
 import { backfillSampleData } from './kitchen-workflows.ts';
-import { readPendingJournal } from './offline-sync.ts';
+import { readCoverUploadQueue, readPendingJournal } from './offline-sync.ts';
 import { COVER_PATH, MAX_RECIPES } from './domain.ts';
 import {
 	isHttpsUrl,
@@ -205,12 +205,14 @@ export function readCachedAccount(storage: StorageLike): User | null {
 	}
 }
 
-/** Restore the last local account in expired-session mode when unsynced journal deltas exist. */
+/** Restore the last local account in expired-session mode when unsynced journal deltas or queued cover uploads exist. */
 export function restoreExpiredSessionAccount(storage: StorageLike): User | null {
 	const cached = readCachedAccount(storage);
 	if (!cached) return null;
 	const journal = readPendingJournal(storage, cached);
-	return journal.records.length > 0 ? cached : null;
+	if (journal.records.length > 0) return cached;
+	const coverQueue = readCoverUploadQueue(storage, cached);
+	return coverQueue.ids.length > 0 ? cached : null;
 }
 
 export const SESSION_EXPIRED_CODE = 'session_expired';

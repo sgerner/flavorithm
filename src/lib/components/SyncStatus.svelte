@@ -265,7 +265,9 @@
 			{:else if sessionExpired}<span
 					>{pending
 						? 'Session expired · Changes saved on this device'
-						: 'Session expired · Sign in again to sync'}</span
+						: 'Session expired · Sign in again to sync'}{coverPendingCount > 0
+						? ` · ${coverPendingCount} cover photo${coverPendingCount === 1 ? '' : 's'} pending on this device`
+						: ''}</span
 				>
 			{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
 			{:else if coverSyncActive && coverSyncTotal > 0}<RefreshCw
@@ -335,11 +337,15 @@
 					}
 				}}>Review changes</DisclosureButton
 			>
-		{:else if !showSyncNow && online && !busySyncing && (!ready || pending || Boolean(error))}<button
+		{:else if !sessionExpired && !showSyncNow && (!ready || pending || Boolean(error))}<button
 				class="secondary"
 				type="button"
+				disabled={!online || busySyncing}
+				use:busyAction={busySyncing}
 				use:focusHandoff={{ fallback: '#kitchen-content' }}
-				onclick={retry}>Retry sync</button
+				onclick={() => {
+					if (online && !busySyncing) retry();
+				}}>Retry sync</button
 			>
 		{/if}
 		{#if !sessionExpired && hasCoverWork}
@@ -392,29 +398,36 @@
 					></progress>
 				{:else if coverPendingCount > 0}
 					<p>
-						{coverPendingCount} cover photos are queued on this device and will retry when connected.
+						{coverPendingCount === 1
+							? '1 cover photo is queued on this device and will retry when connected.'
+							: `${coverPendingCount} cover photos are queued on this device and will retry when connected.`}
 					</p>
 				{/if}
-				<p>
-					Your recipes are saved, but these cover photos still need attention before they appear on
-					other devices.
-				</p>
-				<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable cover issue list needs keyboard focus.) -->
-				<div
-					class="sync-review-list"
-					tabindex="0"
-					role="region"
-					aria-label="Cover photo upload issues"
-				>
-					<ul>
-						{#each coverIssues as issue (issue.coverId)}
-							<li>
-								<strong>{issue.recipeTitles.join(', ')}</strong>
-								<div>{issue.reason}</div>
-							</li>
-						{/each}
-					</ul>
-				</div>
+				{#if coverIssues.length > 0}
+					<p>
+						{pending
+							? 'Your recipe changes are still pending on this device, and these cover photos need attention before they appear on other devices.'
+							: 'Your recipes are saved, but these cover photos still need attention before they appear on other devices.'}
+					</p>
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable cover issue list needs keyboard focus.) -->
+					<div
+						class="sync-review-list"
+						tabindex="0"
+						role="region"
+						aria-label="Cover photo upload issues"
+					>
+						<ul>
+							{#each coverIssues as issue (issue.coverId)}
+								<li>
+									<strong>{issue.recipeTitles.join(', ')}</strong>
+									<div>{issue.reason}</div>
+								</li>
+							{/each}
+						</ul>
+					</div>
+				{:else if pending}
+					<p>Your recipe changes are still pending on this device.</p>
+				{/if}
 				<div class="sync-actions">
 					<button class="secondary" type="button" onclick={exportPending}
 						><Download size={16} /> Back up my changes</button

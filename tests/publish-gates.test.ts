@@ -18,6 +18,11 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import {
+	validateComposePins,
+	validateDockerfilePins,
+	verifyContainerPins
+} from '../scripts/verify-container-pins.mjs';
+import {
 	validateCronExpression,
 	validateDependabotYaml,
 	validateWorkflowYaml,
@@ -26,6 +31,7 @@ import {
 
 const scriptPath = resolve('scripts/verify-publish-gates.mjs');
 const githubConfigsScriptPath = resolve('scripts/verify-github-configs.mjs');
+const containerPinsScriptPath = resolve('scripts/verify-container-pins.mjs');
 const dependabotPath = resolve('.github/dependabot.yml');
 const workflowsDirectory = resolve('.github/workflows');
 const ciWorkflowPath = resolve('.github/workflows/ci.yml');
@@ -2892,4 +2898,231 @@ test('verifyPublishGates arms request timeouts after synchronous fetch initializ
 	});
 	assert.equal(result.ready, true);
 	assert.equal(calls, 3, 'cold synchronous fetch setup must not consume requestTimeoutMs');
+});
+
+test('Dockerfile pins a single shared base stage by exact version and sha256 digest, and verify-container-pins is wired into check and docs', () => {
+	const dockerfile = readFileSync(dockerfilePath, 'utf8');
+	const fromLines = dockerfile
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => /^FROM\s+/i.test(line));
+	assert.equal(fromLines.length, 5, `Expected 5 stages in Dockerfile, got ${fromLines.length}`);
+	assert.match(
+		fromLines[0] ?? '',
+		/^FROM node:\d+\.\d+\.\d+-bookworm-slim@sha256:[0-9a-f]{64} AS base$/,
+		'Dockerfile must define a single pinned base stage with exact version tag and lowercase sha256 digest'
+	);
+	assert.deepEqual(fromLines.slice(1), [
+		'FROM base AS dependencies',
+		'FROM dependencies AS build',
+		'FROM base AS production-dependencies',
+		'FROM base AS runtime'
+	]);
+
+	const liveResult = verifyContainerPins();
+	assert.deepEqual(liveResult.dockerfiles, ['Dockerfile', 'deploy/skynet/Dockerfile.updater']);
+	assert.deepEqual(liveResult.composeFiles, ['deploy/skynet/compose.override.yml']);
+
+	const cliRun = spawnSync(process.execPath, [containerPinsScriptPath], {
+		encoding: 'utf8'
+	});
+	assert.equal(cliRun.status, 0, cliRun.stderr);
+	assert.equal(cliRun.stderr, '');
+
+	const pkg = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as {
+		scripts?: Record<string, string>;
+	};
+	assert.match(pkg.scripts?.check ?? '', /\bnode scripts\/verify-container-pins\.mjs\b/);
+
+	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+	const checkStepLine =
+		agentsDoc.split(/\r?\n/).find((line) => line.startsWith('2. `npm run check`')) ?? '';
+	assert.match(checkStepLine, /scripts\/verify-container-pins\.mjs/);
+	assert.match(checkStepLine, /`Dockerfile`/);
+
+	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
+	assert.match(automationDoc, /scripts\/verify-container-pins\.mjs/);
+	assert.match(automationDoc, /shared `base` stage/);
+});
+
+test('validateDockerfilePins accepts shared-stage pinned Dockerfiles and rejects missing digests, malformed digests, floating tags, and ARG interpolation', () => {
+	const digest = '0123456789abcdef'.repeat(4);
+
+	const validSharedStage = [
+		'# Shared pinned base',
+		`FROM node:26.15.0-bookworm-slim@sha256:${digest} AS base`,
+		'',
+		'FROM base AS dependencies',
+		'RUN npm ci --ignore-scripts',
+		'',
+		'FROM dependencies AS build',
+		'RUN npm run build',
+		'',
+		'FROM base AS production-dependencies',
+		'RUN npm ci --omit=dev --ignore-scripts',
+		'',
+		'FROM base AS runtime',
+		'CMD ["node", "server.mjs"]',
+		''
+	].join('\n');
+	const validResult = validateDockerfilePins(validSharedStage, 'Dockerfile');
+	assert.equal(validResult.stageCount, 5);
+	assert.deepEqual(validResult.externalImages, [`node:26.15.0-bookworm-slim@sha256:${digest}`]);
+
+	const validWithPlatformAndScratch = [
+		`FROM --platform=$BUILDPLATFORM \\`,
+		`  docker:29.10.1-cli@sha256:${digest} AS builder`,
+		'from scratch as empty'
+	].join('\n');
+	const platformResult = validateDockerfilePins(validWithPlatformAndScratch, 'Dockerfile.multi');
+	assert.equal(platformResult.stageCount, 2);
+	assert.deepEqual(platformResult.externalImages, [`docker:29.10.1-cli@sha256:${digest}`]);
+
+	assert.throws(
+		() => validateDockerfilePins('FROM node:26.15.0-bookworm-slim AS base\n', 'Dockerfile'),
+		/Dockerfile:1:.*64-character lowercase @sha256: digest/
+	);
+	assert.throws(
+		() =>
+			validateDockerfilePins(
+				`FROM node:26.15.0-bookworm-slim@sha256:${'A'.repeat(64)} AS base\n`,
+				'Dockerfile'
+			),
+		/Dockerfile:1:.*64-character lowercase @sha256: digest/
+	);
+	assert.throws(
+		() =>
+			validateDockerfilePins(
+				`FROM node:26.15.0-bookworm-slim@sha256:${'a'.repeat(63)} AS base\n`,
+				'Dockerfile'
+			),
+		/Dockerfile:1:.*64-character lowercase @sha256: digest/
+	);
+	assert.throws(
+		() =>
+			validateDockerfilePins(
+				`FROM node:26.15.0-bookworm-slim@sha512:${digest} AS base\n`,
+				'Dockerfile'
+			),
+		/Dockerfile:1:.*64-character lowercase @sha256: digest/
+	);
+	assert.throws(
+		() =>
+			validateDockerfilePins(`FROM node:26-bookworm-slim@sha256:${digest} AS base\n`, 'Dockerfile'),
+		/Dockerfile:1:.*floating tag '26-bookworm-slim'/
+	);
+	assert.throws(
+		() =>
+			validateDockerfilePins(
+				`FROM node:26.15-bookworm-slim@sha256:${digest} AS base\n`,
+				'Dockerfile'
+			),
+		/Dockerfile:1:.*floating tag '26\.15-bookworm-slim'/
+	);
+	assert.throws(
+		() => validateDockerfilePins(`FROM node:latest@sha256:${digest} AS base\n`, 'Dockerfile'),
+		/Dockerfile:1:.*floating tag 'latest'/
+	);
+	assert.throws(
+		() => validateDockerfilePins(`FROM node@sha256:${digest} AS base\n`, 'Dockerfile'),
+		/Dockerfile:1:.*explicit version tag/
+	);
+	assert.throws(
+		() =>
+			validateDockerfilePins(
+				'ARG BASE_IMAGE=node:26.15.0-bookworm-slim\nFROM $BASE_IMAGE AS base\n',
+				'Dockerfile'
+			),
+		/Dockerfile:2:.*without ARG interpolation/
+	);
+	assert.throws(
+		() => validateDockerfilePins('FROM base AS runtime\n', 'Dockerfile'),
+		/Dockerfile:1:.*64-character lowercase @sha256: digest/
+	);
+	assert.throws(
+		() => validateDockerfilePins('# comment only\n', 'Dockerfile'),
+		/Dockerfile: expected at least one FROM instruction/
+	);
+});
+
+test('validateComposePins enforces sha256 digests on external services while skipping local build tags, and CLI fails on unpinned fixtures', () => {
+	const digest = 'fedcba9876543210'.repeat(4);
+
+	const validCompose = [
+		'services:',
+		'  flavorithm:',
+		'    image: flavorithm:local',
+		'    build:',
+		'      context: .',
+		'  flavorithm-whisper:',
+		`    image: ghcr.io/ggml-org/whisper.cpp:main@sha256:${digest}`,
+		'  flavorithm-updater:',
+		'    image: flavorithm-updater:local',
+		'    build:',
+		'      context: ./deploy/skynet',
+		''
+	].join('\n');
+	const composeResult = validateComposePins(validCompose, 'deploy/skynet/compose.override.yml');
+	assert.deepEqual(composeResult.externalImages, [
+		`ghcr.io/ggml-org/whisper.cpp:main@sha256:${digest}`
+	]);
+	assert.deepEqual(composeResult.skippedLocalImages, [
+		'flavorithm:local',
+		'flavorithm-updater:local'
+	]);
+
+	assert.throws(
+		() =>
+			validateComposePins(
+				'services:\n  flavorithm-whisper:\n    image: ghcr.io/ggml-org/whisper.cpp:main\n',
+				'deploy/skynet/compose.override.yml'
+			),
+		/deploy\/skynet\/compose\.override\.yml:3.*64-character lowercase @sha256: digest/
+	);
+	assert.throws(
+		() =>
+			validateComposePins(
+				`services:\n  flavorithm-whisper:\n    image: ghcr.io/ggml-org/whisper.cpp:main@sha256:${'F'.repeat(64)}\n`,
+				'deploy/skynet/compose.override.yml'
+			),
+		/deploy\/skynet\/compose\.override\.yml:3.*64-character lowercase @sha256: digest/
+	);
+	assert.throws(
+		() =>
+			validateComposePins(
+				'services:\n  rogue:\n    image: flavorithm:local\n',
+				'deploy/skynet/compose.override.yml'
+			),
+		/deploy\/skynet\/compose\.override\.yml:3.*64-character lowercase @sha256: digest/
+	);
+
+	const tempRoot = mkdtempSync(join(tmpdir(), 'flavorithm-container-pins-'));
+	try {
+		mkdirSync(join(tempRoot, 'deploy', 'skynet'), { recursive: true });
+		writeFileSync(
+			join(tempRoot, 'Dockerfile'),
+			`FROM node:26.15.0-bookworm-slim@sha256:${digest} AS base\nFROM base AS runtime\n`,
+			'utf8'
+		);
+		writeFileSync(
+			join(tempRoot, 'deploy', 'skynet', 'Dockerfile.updater'),
+			`FROM docker:29.10.1-cli@sha256:${digest}\n`,
+			'utf8'
+		);
+		writeFileSync(join(tempRoot, 'deploy', 'skynet', 'compose.override.yml'), validCompose, 'utf8');
+
+		const okCli = spawnSync(process.execPath, [containerPinsScriptPath, '--root', tempRoot], {
+			encoding: 'utf8'
+		});
+		assert.equal(okCli.status, 0, okCli.stderr);
+
+		writeFileSync(join(tempRoot, 'Dockerfile'), 'FROM node:26-bookworm-slim AS runtime\n', 'utf8');
+		const badCli = spawnSync(process.execPath, [containerPinsScriptPath, '--root', tempRoot], {
+			encoding: 'utf8'
+		});
+		assert.equal(badCli.status, 1);
+		assert.match(badCli.stderr, /Dockerfile:1:/);
+	} finally {
+		rmSync(tempRoot, { recursive: true, force: true });
+	}
 });
