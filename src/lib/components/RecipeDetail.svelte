@@ -20,8 +20,11 @@
 	import { evaluateRecipeConflicts, normalizeDiet, parseAllergies } from '#lib/discovery.ts';
 	import { fadeMotion, revealMotion } from '#lib/motion.ts';
 	import {
+		MIN_RECIPE_SERVINGS,
 		NUTRITION_COMPARISON_ROWS,
 		RATING_STARS,
+		SERVING_MULTIPLIERS,
+		activeServingMultiplier,
 		bookmarkLabel,
 		cleanRecipeSourceName,
 		formatNutritionDelta,
@@ -42,6 +45,7 @@
 		resolveServingsFallback,
 		safeRecipeSourceUrl,
 		scaleNutritionValue,
+		scaleServingsByMultiplier,
 		starRatingLabel,
 		stepServings,
 		toggleRecipeRating,
@@ -142,6 +146,7 @@
 		resumeFocusTarget?: ResumeFocusTarget;
 		scheduledMeal?: {
 			label: string;
+			note?: string;
 			cookedLabel?: string;
 			canReopen?: boolean;
 			reopenLabel?: string;
@@ -212,6 +217,7 @@
 		fieldAria('recipe-servings', { helpIds: ['servings-help'], error: servingsError })
 	);
 	let activeServings = $derived(resolveActiveServings(servingCount, lastValidServings));
+	let activeMultiplier = $derived(activeServingMultiplier(recipe.servings, servingCount));
 	let sourceName = $derived(cleanRecipeSourceName(recipe.sourceName));
 	let sourceUrl = $derived(safeRecipeSourceUrl(recipe.source));
 	let nutritionMultiplier = $derived(
@@ -232,6 +238,13 @@
 
 	function adjustServings(delta: -1 | 1) {
 		const next = stepServings(servingCount, delta, lastValidServings);
+		servingCount = next;
+		lastValidServings = next;
+		customServingsTouched = true;
+	}
+
+	function applyMultiplier(multiplier: number) {
+		const next = scaleServingsByMultiplier(recipe.servings, multiplier);
 		servingCount = next;
 		lastValidServings = next;
 		customServingsTouched = true;
@@ -519,17 +532,25 @@
 						Up to {MAX_DRAFT_UI_TAGS} tags can be applied from the quick editor.
 					</p>{/if}
 			</div>{/if}
-		{#if scheduledMeal}<div class="detail-scheduled-strip">
+		{#if scheduledMeal}{@const scheduledMealNote = scheduledMeal.note?.trim() ?? ''}
+			<div class="detail-scheduled-strip">
 				<div class="detail-scheduled-copy">
 					<span class="detail-scheduled-label">{scheduledMeal.label}</span
 					>{#if scheduledMeal.cookedLabel}<span class="detail-scheduled-badge"
 							>{scheduledMeal.cookedLabel}</span
-						>{/if}
+						>{/if}{#if scheduledMealNote}<p class="detail-scheduled-note">
+							{scheduledMealNote}
+						</p>{/if}
 				</div>
 				{#if scheduledMeal.canReopen && onreopen}<button
 						type="button"
 						class="secondary detail-reopen-button"
 						aria-label={scheduledMeal.reopenLabel}
+						use:focusHandoff={{
+							within: '.recipe-dialog',
+							target: '.detail-actions button.primary',
+							fallback: '.close-detail'
+						}}
 						onclick={() => onreopen()}>Reopen</button
 					>{/if}
 			</div>{/if}
@@ -602,8 +623,8 @@
 			<button class="text-button recipe-manage-button" onclick={remove}>Delete</button>
 		</div>
 		<p class="field-help" id="servings-help">
-			Enter 1–{MAX_SERVINGS.toLocaleString('en-US')} whole servings to scale ingredients, cook, plan,
-			shop, share, or duplicate.
+			Enter {MIN_RECIPE_SERVINGS}–{MAX_SERVINGS.toLocaleString('en-US')} servings or pick a multiplier
+			to scale ingredients, cook, plan, shop, share, or duplicate.
 		</p>
 		{#if servingsError}<p class="error" id={servingsAria.errorId} role="alert">
 				{servingsError}
@@ -659,24 +680,37 @@
 				<div>
 					<div class="section-line">
 						<h3>Ingredients</h3>
-						<div class="servings" role="group" aria-label="Adjust servings">
-							<label for={servingsAria.id}>Servings</label><button
-								type="button"
-								aria-label="Decrease servings"
-								onclick={() => adjustServings(-1)}>-</button
-							><input
-								type="number"
-								inputmode="numeric"
-								min="1"
-								max={MAX_SERVINGS}
-								step="1"
-								bind:value={servingCount}
-								{...servingsAria.props}
-							/><button
-								type="button"
-								aria-label="Increase servings"
-								onclick={() => adjustServings(1)}>+</button
-							>
+						<div class="servings-controls">
+							<div class="servings" role="group" aria-label="Adjust servings">
+								<label for={servingsAria.id}>Servings</label><button
+									type="button"
+									aria-label="Decrease servings"
+									onclick={() => adjustServings(-1)}>-</button
+								><input
+									type="number"
+									inputmode="decimal"
+									min={MIN_RECIPE_SERVINGS}
+									max={MAX_SERVINGS}
+									step="any"
+									bind:value={servingCount}
+									{...servingsAria.props}
+								/><button
+									type="button"
+									aria-label="Increase servings"
+									onclick={() => adjustServings(1)}>+</button
+								>
+							</div>
+							<div class="servings-multipliers" role="group" aria-label="Servings multipliers">
+								{#each SERVING_MULTIPLIERS as multiplier}{@const active =
+										activeMultiplier === multiplier}<button
+										type="button"
+										class="servings-multiplier-button"
+										class:active
+										aria-pressed={active}
+										aria-label={`Scale recipe by ${multiplier}×`}
+										onclick={() => applyMultiplier(multiplier)}>{multiplier}×</button
+									>{/each}
+							</div>
 						</div>
 					</div>
 					{#each groupRecipeIngredients(recipe.ingredients) as group}
@@ -944,6 +978,7 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 6px 10px;
+		flex: 1 1 200px;
 		min-width: 0;
 	}
 	.detail-scheduled-label {
@@ -954,6 +989,15 @@
 		font-size: 12px;
 		font-weight: 600;
 		color: var(--ink);
+	}
+	.detail-scheduled-note {
+		flex: 1 0 100%;
+		margin: 0;
+		font-size: 13px;
+		line-height: 1.45;
+		color: var(--ink);
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.detail-reopen-button {
 		min-width: 44px;
@@ -1054,6 +1098,40 @@
 		min-height: 44px;
 		padding-inline: 12px;
 		white-space: nowrap;
+	}
+	.servings-controls {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-end;
+		gap: 6px;
+	}
+	.servings-multipliers {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		gap: 6px;
+	}
+	.servings-multiplier-button {
+		min-width: 44px;
+		min-height: 36px;
+		padding: 4px 10px;
+		border: 1px solid var(--control-border);
+		background: var(--surface);
+		color: var(--ink);
+		font-size: 13px;
+		font-weight: 500;
+		line-height: 1;
+		font-variant-numeric: tabular-nums;
+	}
+	.servings-multiplier-button:hover {
+		background: var(--wash);
+	}
+	.servings-multiplier-button.active {
+		background: var(--chip-active-bg);
+		color: var(--ink);
+		border: 2px solid var(--chip-active-border);
+		font-weight: 700;
+		padding: 3px 9px;
 	}
 	.servings input {
 		width: 76px;
@@ -1156,6 +1234,12 @@
 		flex: 0 0 auto;
 	}
 	@media (max-width: 650px) {
+		.servings-controls {
+			align-items: flex-start;
+		}
+		.servings-multipliers {
+			justify-content: flex-start;
+		}
 		.nutrition-diff-row {
 			display: flex;
 			flex-wrap: wrap;
@@ -1235,6 +1319,9 @@
 		.detail-tag-search-row input {
 			min-height: 44px;
 			font-size: 16px;
+		}
+		.servings-multiplier-button {
+			min-height: 44px;
 		}
 	}
 	@media (forced-colors: active) {

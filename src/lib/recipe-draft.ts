@@ -1,6 +1,7 @@
 import { prefixSafeLabel } from '#lib/aria-labels.ts';
 import {
 	COVER_PATH,
+	hasZeroNutrition,
 	parseIngredientLine,
 	parseIngredientLines,
 	splitIngredientSegments,
@@ -14,6 +15,7 @@ import {
 } from '#lib/recipe-scraper.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
+export const MIN_SERVINGS = 0.25;
 export const MAX_SERVINGS = 10_000;
 export const MAX_COOKING_TIME = 100_000;
 export const MIN_INGREDIENT_QUANTITY = 0.000001;
@@ -1971,7 +1973,10 @@ export function createDraftBaseline(recipe: RecipeDraftBaseline): RecipeDraftBas
 
 export function isValidServings(value: unknown): value is number {
 	return (
-		typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_SERVINGS
+		typeof value === 'number' &&
+		Number.isFinite(value) &&
+		value >= MIN_SERVINGS &&
+		value <= MAX_SERVINGS
 	);
 }
 
@@ -2013,6 +2018,35 @@ export function hasNutritionChanged(
 	baselineNutrition: Recipe['nutrition']
 ): boolean {
 	return NUTRITION_FIELDS.some(([key]) => nutrition[key] !== baselineNutrition[key]);
+}
+
+export interface ResolveRecipeNutritionStaleInput {
+	nutrition: Recipe['nutrition'];
+	provenance?: Recipe['provenance'];
+	previousStale?: boolean;
+	quantitiesChanged: boolean;
+	nutritionChanged: boolean;
+	quantitiesMismatchNutritionSource?: boolean;
+}
+
+export function resolveRecipeNutritionStale(
+	input: ResolveRecipeNutritionStaleInput
+): boolean | undefined {
+	if (hasZeroNutrition(input.nutrition)) {
+		if (
+			input.provenance === 'manual' ||
+			input.nutritionChanged ||
+			input.quantitiesChanged ||
+			input.quantitiesMismatchNutritionSource
+		) {
+			return true;
+		}
+		return input.previousStale;
+	}
+	if (input.quantitiesMismatchNutritionSource) return true;
+	if (input.nutritionChanged) return false;
+	if (input.quantitiesChanged) return true;
+	return input.previousStale;
 }
 
 export function isDraftNutritionStale(

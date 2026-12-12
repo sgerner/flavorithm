@@ -800,11 +800,11 @@ test('PantryView SSR renders expired summary count, bulk expired actions, and pe
 	);
 	assert.match(
 		withExpiredHtml,
-		/data-pantry-dec="exp-1"[^>]*aria-label="Decrease quantity Greek yogurt, expires 2026-12-03"/
+		/data-pantry-dec="exp-1"[^>]*aria-label="Decrease Greek yogurt by 1 tub, expires 2026-12-03"[^>]*title="Decrease Greek yogurt by 1 tub, expires 2026-12-03"/
 	);
 	assert.match(
 		withExpiredHtml,
-		/data-pantry-inc="exp-1"[^>]*aria-label="Increase quantity Greek yogurt, expires 2026-12-03"/
+		/data-pantry-inc="exp-1"[^>]*aria-label="Increase Greek yogurt by 1 tub, expires 2026-12-03"[^>]*title="Increase Greek yogurt by 1 tub, expires 2026-12-03"/
 	);
 	assert.match(
 		withExpiredHtml,
