@@ -9,8 +9,7 @@ import { COVER_PATH, MAX_COVER_BYTES } from '../src/lib/cover-upload.ts';
 import {
 	STAGED_COVER_PIN_MS,
 	clearMemoryCoverCacheForTests,
-	putCachedCover,
-	putCachedCoverBytes,
+	putCachedCovers,
 	unpinCachedCovers
 } from '../src/lib/cover-cache.ts';
 import {
@@ -924,7 +923,7 @@ test('recipeCover resolves cached cover bytes as a base64 JPEG data URL before S
 			.toBuffer();
 		const coverId = 'b'.repeat(64);
 		const coverPath = `/api/recipe-covers/${coverId}`;
-		await putCachedCoverBytes(coverId, new Uint8Array(jpeg));
+		await putCachedCovers({ [coverId]: jpeg.toString('base64') });
 
 		let currentSrc: string | null = coverPath;
 		const listeners = new Set<(event?: Event) => void>();
@@ -1150,10 +1149,13 @@ test('cover-cache pruneOverflow preserves active pinnedUntil staged covers while
 			updatedAt: 300
 		});
 
-		await putCachedCover(triggerId, tinyJpeg, {
-			persist: true,
-			pinnedUntil: Date.now() + STAGED_COVER_PIN_MS
-		});
+		await putCachedCovers(
+			{ [triggerId]: tinyJpeg },
+			{
+				persist: true,
+				pinnedUntil: Date.now() + STAGED_COVER_PIN_MS
+			}
+		);
 		await new Promise((resolve) => setTimeout(resolve, 20));
 
 		// Pinned covers survive even though pinnedId has the oldest updatedAt; expired & unpinned are evicted.
