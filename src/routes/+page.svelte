@@ -5330,7 +5330,7 @@
 			const pendingClip = readSessionImportClip(storage) ?? resolvedImportClip.clip;
 			if (!pendingClip) return;
 			if (!allowUrlClips && pendingClip.url) return;
-			if (user || !pendingClip.url) {
+			if (user || !managedAuth || !pendingClip.url) {
 				clearSessionImportClip(storage);
 			}
 			applyIncomingImportClip(pendingClip, { autoCapture: true });
@@ -11862,6 +11862,9 @@
 	}
 	function applyClosedModalState(next: ReturnType<typeof closeModalDialog<HouseholdMember>>) {
 		const closingModal = modal;
+		if (closingModal === 'auth' || closingModal === 'import') {
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
+		}
 		if (closingModal === 'pantry') {
 			abortStagedScanPreview();
 		}
@@ -12298,6 +12301,7 @@
 		let replacedOwner = '';
 		if (resetImport) {
 			voiceController.clearImportAudio();
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 			importFromSearch = false;
 			autoStartImport = false;
 			replacedOwner = statusOwner;
@@ -12474,10 +12478,12 @@
 			: '';
 		if (targetUrl) {
 			if (!user) {
-				persistSessionImportClip(safeBrowserStorage('sessionStorage'), {
-					url: targetUrl,
-					text: importNotes
-				});
+				if (installationAuthMode === 'oidc' || installationAuthMode === 'proxy') {
+					persistSessionImportClip(safeBrowserStorage('sessionStorage'), {
+						url: targetUrl,
+						text: importNotes
+					});
+				}
 				resumeDialog = 'import';
 				openAuthentication();
 				notify(
