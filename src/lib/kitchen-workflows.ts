@@ -362,6 +362,31 @@ export function isShoppingItemDismissed(
 	return dismissedKeys.includes(shoppingTombstoneKey(item));
 }
 
+/**
+ * Build a per-scope cached matcher for active shopping dismissal tombstones so repeated
+ * lookups across many shopping rows avoid rebuilding normalized key arrays on every call.
+ */
+export function createShoppingDismissalMatcher(
+	dismissedShopping: AppState['dismissedShopping']
+): (item: Pick<ShoppingItem, 'sourceKey' | 'name' | 'unit' | 'requirementKey'>) => boolean {
+	if (!dismissedShopping) {
+		return () => false;
+	}
+	const scopeCache = new Map<string, ReadonlySet<string>>();
+	return (item) => {
+		if (!item.sourceKey) return false;
+		const scope = item.sourceKey.trim();
+		if (!scope) return false;
+		let dismissedSet = scopeCache.get(scope);
+		if (dismissedSet === undefined) {
+			dismissedSet = new Set(dismissedKeysForScope(dismissedShopping, scope));
+			scopeCache.set(scope, dismissedSet);
+		}
+		if (dismissedSet.size === 0) return false;
+		return dismissedSet.has(shoppingTombstoneKey(item));
+	};
+}
+
 /** Return normalized requirement keys tombstoned in a shopping scope. */
 export function dismissedKeysForScope(
 	dismissedShopping: AppState['dismissedShopping'],
@@ -597,7 +622,7 @@ export function listPantryCategories(
 	if (activeTrimmed && activeKey !== 'all' && !byKey.has(activeKey)) {
 		byKey.set(activeKey, { key: activeKey, label: activeTrimmed, count: 0 });
 	}
-	return Array.from(byKey.values()).sort((a, b) => a.label.localeCompare(b.label));
+	return Array.from(byKey.values()).sort((a, b) => pantryDefaultCollator.compare(a.label, b.label));
 }
 
 export function filterPantryItems(
@@ -640,8 +665,11 @@ function pantryExpiryOrdinal(expires?: string): number {
 	return parsed ? dateOrdinal(parsed) : Number.MAX_SAFE_INTEGER;
 }
 
+const pantryBaseCollator = new Intl.Collator(undefined, { sensitivity: 'base' });
+const pantryDefaultCollator = new Intl.Collator();
+
 function comparePantryText(a: string, b: string): number {
-	return a.localeCompare(b, undefined, { sensitivity: 'base' }) || a.localeCompare(b);
+	return pantryBaseCollator.compare(a, b) || pantryDefaultCollator.compare(a, b);
 }
 
 export function groupPantryByCategory(pantry: Ingredient[]): PantryCategoryGroup[] {
@@ -650,18 +678,28 @@ export function groupPantryByCategory(pantry: Ingredient[]): PantryCategoryGroup
 		{
 			key: string;
 			label: string;
-			entries: Array<{ item: Ingredient; index: number; expiryOrdinal: number }>;
+			entries: Array<{
+				item: Ingredient;
+				index: number;
+				expiryOrdinal: number;
+				trimmedName: string;
+			}>;
 		}
 	>();
 	pantry.forEach((item, index) => {
 		const label = item.category?.trim() || 'Pantry';
 		const key = label.toLowerCase();
 		const expiryOrdinal = pantryExpiryOrdinal(item.expires);
+		const trimmedName = item.name.trim();
 		const existing = byKey.get(key);
 		if (existing) {
-			existing.entries.push({ item, index, expiryOrdinal });
+			existing.entries.push({ item, index, expiryOrdinal, trimmedName });
 		} else {
-			byKey.set(key, { key, label, entries: [{ item, index, expiryOrdinal }] });
+			byKey.set(key, {
+				key,
+				label,
+				entries: [{ item, index, expiryOrdinal, trimmedName }]
+			});
 		}
 	});
 	return Array.from(byKey.values())
@@ -670,7 +708,7 @@ export function groupPantryByCategory(pantry: Ingredient[]): PantryCategoryGroup
 			const items = [...group.entries]
 				.sort(
 					(a, b) =>
-						comparePantryText(a.item.name.trim(), b.item.name.trim()) ||
+						comparePantryText(a.trimmedName, b.trimmedName) ||
 						a.expiryOrdinal - b.expiryOrdinal ||
 						a.index - b.index
 				)
@@ -692,19 +730,20 @@ export function sortPantryItems(pantry: Ingredient[], sort: PantrySort = 'catego
 	const indexed = pantry.map((item, index) => ({
 		item,
 		index,
-		expiryOrdinal: pantryExpiryOrdinal(item.expires)
+		expiryOrdinal: pantryExpiryOrdinal(item.expires),
+		trimmedName: item.name.trim()
 	}));
 	if (sort === 'expires') {
 		indexed.sort(
 			(a, b) =>
 				a.expiryOrdinal - b.expiryOrdinal ||
-				comparePantryText(a.item.name.trim(), b.item.name.trim()) ||
+				comparePantryText(a.trimmedName, b.trimmedName) ||
 				a.index - b.index
 		);
 	} else {
 		indexed.sort(
 			(a, b) =>
-				comparePantryText(a.item.name.trim(), b.item.name.trim()) ||
+				comparePantryText(a.trimmedName, b.trimmedName) ||
 				a.expiryOrdinal - b.expiryOrdinal ||
 				a.index - b.index
 		);
@@ -1670,12 +1709,16 @@ export function sortShoppingItems(
 	if (sort === 'order') {
 		sorted = [...sortable];
 	} else {
-		const indexed = sortable.map((item, index) => ({ item, index }));
+		const indexed = sortable.map((item, index) => ({
+			item,
+			index,
+			trimmedName: sort === 'name' ? item.name.trim() : ''
+		}));
 		if (sort === 'name') {
 			indexed.sort(
 				(a, b) =>
 					(a.item.checked ? 1 : 0) - (b.item.checked ? 1 : 0) ||
-					comparePantryText(a.item.name.trim(), b.item.name.trim()) ||
+					comparePantryText(a.trimmedName, b.trimmedName) ||
 					a.index - b.index
 			);
 		} else {
@@ -3700,6 +3743,36 @@ const MAX_PANTRY_ITEMS = 1_000;
 
 function isMergeablePantryLot(item: Pick<Ingredient, 'sample' | 'expires'>): boolean {
 	return !item.sample && !item.expires?.trim();
+}
+
+export type PantryMergeIndex = {
+	find(name: string, unit: string): Ingredient | undefined;
+	add(item: Ingredient): void;
+};
+
+/**
+ * Build a first-match bucket index for user-owned, non-expiring pantry lots so repeated
+ * merge lookups avoid linearly rescanning `pantry`.
+ */
+export function createPantryMergeIndex(pantry: readonly Ingredient[]): PantryMergeIndex {
+	const byBucket = new Map<string, Ingredient>();
+	const add = (item: Ingredient): void => {
+		if (!isMergeablePantryLot(item)) return;
+		const key = bucketKey(item.name, item.unit);
+		if (!byBucket.has(key)) {
+			byBucket.set(key, item);
+		}
+	};
+	for (const item of pantry) {
+		add(item);
+	}
+	return {
+		find(name: string, unit: string): Ingredient | undefined {
+			if (!name.trim() || !unit.trim()) return undefined;
+			return byBucket.get(bucketKey(name, unit));
+		},
+		add
+	};
 }
 
 /** Find an existing user-owned, non-expiring pantry row matching an ingredient's normalized name and unit dimension. */
