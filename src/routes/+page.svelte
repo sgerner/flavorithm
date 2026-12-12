@@ -193,6 +193,7 @@
 		Trash,
 		BookmarkX,
 		Check,
+		ChevronDown,
 		ChevronLeft,
 		ChevronRight,
 		Eye,
@@ -379,6 +380,7 @@
 		buildRecipeFacetPickerOptions,
 		collectHouseholdRecipeTags,
 		cloneRecipe,
+		countActiveSecondaryRecipeFilters,
 		createBlankRecipe,
 		createDuplicateRecipeDraft,
 		createRecipeSortState,
@@ -422,6 +424,7 @@
 		reconcileBatchTagDraft,
 		removeRecipeTagFilter,
 		resetRecipeFilterState,
+		resolveActiveFilterTabKey,
 		resolveCanonicalRecipeTag,
 		resolveRecipeCardTags,
 		resolveRecipeFacetPickerDisplay,
@@ -513,6 +516,7 @@
 	import StatusRegion from '#lib/components/StatusRegion.svelte';
 	import SegmentedRadioGroup from '#lib/components/SegmentedRadioGroup.svelte';
 	import TabList from '#lib/components/TabList.svelte';
+	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import PantryView from '#lib/components/PantryView.svelte';
 	import ShoppingView from '#lib/components/ShoppingView.svelte';
@@ -931,11 +935,25 @@
 	let selectedTags = $state<string[]>([]);
 	let selectedCuisine = $state('');
 	let sortByView = $state<RecipeViewSortState>(createRecipeSortState());
-	let lastActivePill = $state<string>(DEFAULT_RECIPE_FILTER);
+	let mobileFiltersOpen = $state(false);
+	let lastActivePill = $state<string | null>(DEFAULT_RECIPE_FILTER);
+	let filterTabsScrollRequest = $state<{ key: string | null; nonce: number }>({
+		key: DEFAULT_RECIPE_FILTER,
+		nonce: 0
+	});
+	let lastFilterStripPage = '';
+	let lastFilterStripContainer: HTMLDivElement | null = null;
 	let lastRandomRecipeId = $state<string | null>(null);
 	let lastRandomPlannerRecipeId = $state<string | null>(null);
 	let filterTabs = $state<HTMLDivElement | null>(null);
 	let filterOverflow = $state(measureFilterTabsOverflow(null));
+	function requestFilterTabScroll(key: string) {
+		lastActivePill = key;
+		filterTabsScrollRequest = { key, nonce: filterTabsScrollRequest.nonce + 1 };
+	}
+	function clearFilterTabScroll() {
+		lastActivePill = null;
+	}
 	let hasDietaryRestrictions = $derived(hasActiveDietaryRestrictions(kitchen.preferences));
 	let shouldHideConflicts = $derived(
 		isRecipeBrowseView(page) && hideConflictingRecipes && hasDietaryRestrictions
@@ -946,7 +964,9 @@
 	);
 	let isForYouActive = $derived(
 		!isPantryFilterActive &&
+			pantryReadiness === 'any' &&
 			maxTime === null &&
+			ratingFilter === 'any' &&
 			selectedPresets.length === 0 &&
 			cookStatus === 'all' &&
 			filter === DEFAULT_RECIPE_FILTER
@@ -1012,7 +1032,6 @@
 		});
 	}
 	function applyRecipeFilterState(next: RecipeFilterState) {
-		lastActivePill = DEFAULT_RECIPE_FILTER;
 		priorityPantryIds = [];
 		filter = next.filter;
 		query = next.query;
@@ -1022,42 +1041,67 @@
 		hideConflictingRecipes = Boolean(next.hideConflictingRecipes);
 		ratingFilter = next.ratingFilter ?? 'any';
 		maxTime = next.maxTime ?? null;
-		pantryOnly = Boolean(next.pantryOnly);
-		pantryReadiness = next.pantryReadiness ?? 'any';
+		const nextPantryOnly = Boolean(next.pantryOnly);
+		const nextPantryActive = nextPantryOnly || next.filter === PANTRY_FILTER;
+		pantryOnly = nextPantryOnly;
+		pantryReadiness = nextPantryActive ? (next.pantryReadiness ?? 'any') : 'any';
 		selectedPresets = [...(next.presets ?? [])];
 		cookStatus = next.cookStatus ?? 'all';
+		const nextTarget = resolveActiveFilterTabKey({
+			preferred: null,
+			filter: next.filter,
+			pantryOnly: nextPantryActive,
+			quickAndEasy:
+				(next.maxTime ?? null) === QUICK_AND_EASY_MAX_TIME || next.filter === QUICK_AND_EASY_FILTER,
+			presets: next.presets ?? [],
+			cookStatus: next.cookStatus ?? 'all',
+			hideConflictingRecipes:
+				isRecipeBrowseView(page) && Boolean(next.hideConflictingRecipes) && hasDietaryRestrictions,
+			showHiddenRecipes: next.showHiddenRecipes,
+			pantryFilterKey: PANTRY_FILTER
+		});
+		requestFilterTabScroll(nextTarget);
 	}
 	function resetRecipeFilters() {
 		applyRecipeFilterState(resetRecipeFilterState());
 		announceRecipeFilter(false);
 	}
 	function selectForYouFilter() {
-		lastActivePill = DEFAULT_RECIPE_FILTER;
 		priorityPantryIds = [];
 		pantryOnly = false;
 		pantryReadiness = 'any';
 		maxTime = null;
+		ratingFilter = 'any';
 		selectedPresets = [];
 		cookStatus = 'all';
 		filter = DEFAULT_RECIPE_FILTER;
+		requestFilterTabScroll(DEFAULT_RECIPE_FILTER);
 		announceRecipeFilter(false);
 	}
 	function togglePantryFilter() {
 		const nextActive = !isPantryFilterActive;
-		lastActivePill = nextActive ? PANTRY_FILTER : DEFAULT_RECIPE_FILTER;
 		pantryOnly = nextActive;
 		if (filter === PANTRY_FILTER) filter = DEFAULT_RECIPE_FILTER;
 		if (!nextActive) {
 			priorityPantryIds = [];
 			pantryReadiness = 'any';
 		}
+		if (nextActive) {
+			requestFilterTabScroll(PANTRY_FILTER);
+		} else {
+			clearFilterTabScroll();
+		}
 		announceRecipeFilter(false);
 	}
 	function toggleQuickAndEasyFilter() {
 		const nextActive = !isQuickAndEasyActive;
-		lastActivePill = nextActive ? QUICK_AND_EASY_FILTER : DEFAULT_RECIPE_FILTER;
 		maxTime = nextActive ? QUICK_AND_EASY_MAX_TIME : null;
 		if (filter === QUICK_AND_EASY_FILTER) filter = DEFAULT_RECIPE_FILTER;
+		if (nextActive) {
+			requestFilterTabScroll(QUICK_AND_EASY_FILTER);
+		} else {
+			clearFilterTabScroll();
+		}
 		announceRecipeFilter(false);
 	}
 	function togglePresetFilter(preset: RecipePresetFilter) {
@@ -1066,7 +1110,11 @@
 		selectedPresets = currentlyActive
 			? selectedPresets.filter((item) => item !== preset)
 			: toggleRecipePresetFilter(selectedPresets, preset);
-		lastActivePill = currentlyActive ? DEFAULT_RECIPE_FILTER : preset;
+		if (currentlyActive) {
+			clearFilterTabScroll();
+		} else {
+			requestFilterTabScroll(preset);
+		}
 		announceRecipeFilter(false);
 	}
 	function clearPantryFilter() {
@@ -1141,8 +1189,8 @@
 		}
 		page = next.view;
 		if (next.crossedViews) {
-			lastActivePill = DEFAULT_RECIPE_FILTER;
 			priorityPantryIds = [];
+			requestFilterTabScroll(DEFAULT_RECIPE_FILTER);
 		}
 		filter = next.state.filter;
 		query = next.state.query;
@@ -1221,41 +1269,39 @@
 	bindFilterTabsStrip({
 		getContainer: () => filterTabs,
 		getTargetKey: () => {
+			const currentContainer = filterTabs;
 			const currentPage = page;
-			const currentFilter = filter;
-			const currentPantry = isPantryFilterActive;
-			const currentQuick = isQuickAndEasyActive;
-			const currentPresets = selectedPresets;
-			const currentHidden = showHiddenRecipes;
-			const currentCookStatus = cookStatus;
-			const currentHideConflicts =
-				isRecipeBrowseView(currentPage) && hideConflictingRecipes && hasDietaryRestrictions;
-
-			const preferred = lastActivePill;
-			if (currentPage !== 'discover' && currentPage !== 'saved') return null;
-			const isKeyActive = (key: string) =>
-				key === 'hide-conflicts'
-					? currentHideConflicts
-					: key === 'hidden'
-						? currentHidden
-						: key === PANTRY_FILTER
-							? currentPantry
-							: key === QUICK_AND_EASY_FILTER
-								? currentQuick
-								: key === 'cooked'
-									? currentCookStatus === 'cooked'
-									: key === 'never-cooked'
-										? currentCookStatus === 'never-cooked'
-										: currentPresets.some((preset) => preset === key) || currentFilter === key;
-			if (preferred !== DEFAULT_RECIPE_FILTER && isKeyActive(preferred)) return preferred;
-			if (currentPantry) return PANTRY_FILTER;
-			if (currentQuick) return QUICK_AND_EASY_FILTER;
-			if (currentPresets.length > 0) return currentPresets[0]!;
-			if (currentFilter !== DEFAULT_RECIPE_FILTER) return currentFilter;
-			if (currentCookStatus !== 'all') return currentCookStatus;
-			if (currentHideConflicts) return 'hide-conflicts';
-			if (currentHidden) return 'hidden';
-			return DEFAULT_RECIPE_FILTER;
+			const request = filterTabsScrollRequest;
+			if (currentPage !== 'discover' && currentPage !== 'saved') {
+				lastFilterStripPage = currentPage;
+				lastFilterStripContainer = null;
+				return null;
+			}
+			if (!currentContainer) {
+				lastFilterStripContainer = null;
+				return null;
+			}
+			const viewChanged =
+				currentPage !== lastFilterStripPage || currentContainer !== lastFilterStripContainer;
+			lastFilterStripPage = currentPage;
+			lastFilterStripContainer = currentContainer;
+			if (viewChanged) {
+				return untrack(() =>
+					resolveActiveFilterTabKey({
+						preferred: lastActivePill,
+						filter,
+						pantryOnly: isPantryFilterActive,
+						quickAndEasy: isQuickAndEasyActive,
+						presets: selectedPresets,
+						cookStatus,
+						hideConflictingRecipes:
+							isRecipeBrowseView(currentPage) && hideConflictingRecipes && hasDietaryRestrictions,
+						showHiddenRecipes,
+						pantryFilterKey: PANTRY_FILTER
+					})
+				);
+			}
+			return request.nonce > 0 ? request.key : null;
 		},
 		datasetKey: 'filter',
 		syncOverflow: syncFilterOverflow,
@@ -3166,6 +3212,16 @@
 	});
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
+	let activeSecondaryFilterCount = $derived(
+		countActiveSecondaryRecipeFilters({
+			tags: selectedTags,
+			cuisine: selectedCuisine,
+			maxTime,
+			ratingFilter,
+			sort: activeSort,
+			view: activeView
+		})
+	);
 	let recipeCookHistory = $derived(buildRecipeCookHistoryIndex(kitchen.meals));
 
 	let nonFacetMatched = $derived.by(() => {
@@ -6554,8 +6610,7 @@
 			}
 			const nextStep = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 			const voiceNextStep = resolveVoicePostAuth(pendingVoiceContinuation);
-			const pendingImportStorage = safeBrowserStorage('sessionStorage');
-			const pendingImportClip = readSessionImportClip(pendingImportStorage);
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 			if (nextStep === 'settings') {
 				await openSettings(true);
 			} else if (nextStep === 'resume') {
@@ -6568,14 +6623,10 @@
 				pendingVoiceContinuation = voiceNextStep.continuation;
 				resumeDialog = '';
 				restoreVoiceSurface(voiceNextStep.surface);
-			} else if (pendingImportClip) {
-				clearSessionImportClip(pendingImportStorage);
-				resumeDialog = '';
-				applyIncomingImportClip(pendingImportClip, { autoCapture: true });
 			} else if (resumeDialog) {
 				const target = resumeDialog;
 				resumeDialog = '';
-				if (target === 'import' && importSession.url.trim()) {
+				if (target === 'import' && hasResumableImportUrl(importSession)) {
 					openImport(undefined, { autoCapture: true });
 				} else {
 					openModal(target);
@@ -10290,7 +10341,7 @@
 		renameMenuError = '';
 		if (restoreFocus) menusToggleEl?.focus({ preventScroll: true });
 	}
-	function toggleMenusPanel() {
+	function toggleMenusPanel(now: Date = new Date()) {
 		if (menusPanelOpen) {
 			closeMenusPanel();
 			return;
@@ -10307,7 +10358,10 @@
 		renameMenuDraft = '';
 		renameMenuError = '';
 		if (!menuStartDateTouched) {
-			menuStartDateDraft = visibleWeekStart;
+			menuStartDateDraft = defaultPlannerMealDate({
+				weekStart: visibleWeekStart,
+				todayKey: dateKey(now)
+			});
 		}
 		menusPanelOpen = true;
 	}
@@ -10419,9 +10473,13 @@
 		if (!requireActiveHouseholdSession()) return;
 		const safeNow = options?.now ?? new Date();
 		const todayKey = dateKey(safeNow);
+		const defaultMenuStart = defaultPlannerMealDate({
+			weekStart: visibleWeekStart,
+			todayKey
+		});
 		const targetStart = (
 			options?.startDate ??
-			(menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : visibleWeekStart)
+			(menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : defaultMenuStart)
 		).trim();
 		const mode = options?.mode ?? menuApplyMode;
 		commitInlineEdits();
@@ -10587,6 +10645,7 @@
 		const trigger = activeFocusedElement();
 		resetMealDialogState();
 		pickerTab = 'recipes';
+		menuApplyError = '';
 		cancelNutrition();
 		openRecipeDetail(null);
 		if (slotTarget) {
@@ -11316,7 +11375,7 @@
 		cookStatus = 'all';
 		pantryOnly = true;
 		pantryReadiness = 'any';
-		lastActivePill = PANTRY_FILTER;
+		requestFilterTabScroll(PANTRY_FILTER);
 		filter = DEFAULT_RECIPE_FILTER;
 		navigate('discover');
 	}
@@ -11338,7 +11397,7 @@
 		cookStatus = 'all';
 		pantryOnly = true;
 		pantryReadiness = 'any';
-		lastActivePill = PANTRY_FILTER;
+		requestFilterTabScroll(PANTRY_FILTER);
 		filter = DEFAULT_RECIPE_FILTER;
 		navigate('discover');
 	}
@@ -12596,6 +12655,14 @@
 		pendingAIContinuation = { kind: 'import' };
 		void openSettings('ai');
 	}
+	function hasResumableImportUrl(session: ImportSession): boolean {
+		if (session.url.trim()) return true;
+		if (session.photo) return false;
+		const trimmedText = session.text.trim();
+		if (!trimmedText || hasOnlyAttributedSourceUrl(trimmedText)) return false;
+		const extracted = extractRecipeUrlFromText(trimmedText);
+		return !extracted.hasUnsupportedScheme && extracted.urlCount === 1 && Boolean(extracted.url);
+	}
 	async function captureImport(
 		input: { url?: string; prompt: string; adjustments?: string; image?: string },
 		signal: AbortSignal
@@ -12714,6 +12781,7 @@
 							signal
 						);
 						if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+						clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 						return imported;
 					}
 					if (trimmedAdjustments) {
@@ -12765,7 +12833,7 @@
 			}
 		}
 		try {
-			return await ai(
+			const captured = await ai(
 				'capture',
 				{
 					...input,
@@ -12774,6 +12842,11 @@
 				signal,
 				continuation
 			);
+			if (captured) {
+				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				clearSessionImportClip(safeBrowserStorage('sessionStorage'));
+			}
+			return captured;
 		} catch (e) {
 			if (isAISetupRedirectError(e)) return null;
 			throw e;
@@ -12800,6 +12873,7 @@
 		invalidateImportSessionUndo(importSession);
 		importSession = applied.nextSession;
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+		clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 		importFromSearch = false;
 		autoStartImport = false;
 		resumeDialog = '';
@@ -14833,8 +14907,13 @@
 										class={{ active: cookStatus === 'cooked' }}
 										pressed={cookStatus === 'cooked'}
 										onclick={() => {
-											lastActivePill = 'cooked';
-											cookStatus = cookStatus === 'cooked' ? 'all' : 'cooked';
+											const nextActive = cookStatus !== 'cooked';
+											cookStatus = nextActive ? 'cooked' : 'all';
+											if (nextActive) {
+												requestFilterTabScroll('cooked');
+											} else {
+												clearFilterTabScroll();
+											}
 											announceRecipeFilter(false);
 										}}>Cooked</ToggleButton
 									>
@@ -14843,8 +14922,13 @@
 										class={{ active: cookStatus === 'never-cooked' }}
 										pressed={cookStatus === 'never-cooked'}
 										onclick={() => {
-											lastActivePill = 'never-cooked';
-											cookStatus = cookStatus === 'never-cooked' ? 'all' : 'never-cooked';
+											const nextActive = cookStatus !== 'never-cooked';
+											cookStatus = nextActive ? 'never-cooked' : 'all';
+											if (nextActive) {
+												requestFilterTabScroll('never-cooked');
+											} else {
+												clearFilterTabScroll();
+											}
 											announceRecipeFilter(false);
 										}}>Never cooked</ToggleButton
 									>
@@ -14853,8 +14937,13 @@
 											class={{ active: hideConflictingRecipes }}
 											pressed={hideConflictingRecipes}
 											onclick={() => {
-												lastActivePill = 'hide-conflicts';
-												hideConflictingRecipes = !hideConflictingRecipes;
+												const nextActive = !hideConflictingRecipes;
+												hideConflictingRecipes = nextActive;
+												if (nextActive) {
+													requestFilterTabScroll('hide-conflicts');
+												} else {
+													clearFilterTabScroll();
+												}
 												announceRecipeFilter(false);
 											}}>Hide conflicts</ToggleButton
 										>{/if}
@@ -14863,95 +14952,130 @@
 										class={{ active: showHiddenRecipes }}
 										pressed={showHiddenRecipes}
 										onclick={() => {
-											lastActivePill = 'hidden';
-											showHiddenRecipes = !showHiddenRecipes;
+											const nextActive = !showHiddenRecipes;
+											showHiddenRecipes = nextActive;
+											if (nextActive) {
+												requestFilterTabScroll('hidden');
+											} else {
+												clearFilterTabScroll();
+											}
 											announceRecipeFilter(false);
 										}}>Hidden recipes</ToggleButton
 									>
 								</div>
 							</div>
 							<div class="recipe-toolbar-controls">
-								<div class="search-box" class:has-clear={query.length > 0}>
-									<Search size={17} aria-hidden="true" /><input
-										type="search"
-										aria-label="Search recipes"
-										placeholder="Search recipes"
-										bind:value={query}
-										oninput={() => announceRecipeFilter(true)}
-									/>{#if query}<button
-											type="button"
-											class="search-clear"
-											aria-label="Clear search"
-											use:focusHandoff={{ within: '.search-box', target: 'input' }}
-											onclick={() => {
-												query = '';
+								<div class="recipe-toolbar-search-row">
+									<div class="search-box" class:has-clear={query.length > 0}>
+										<Search size={17} aria-hidden="true" /><input
+											type="search"
+											aria-label="Search recipes"
+											placeholder="Search recipes"
+											bind:value={query}
+											oninput={() => announceRecipeFilter(true)}
+										/>{#if query}<button
+												type="button"
+												class="search-clear"
+												aria-label="Clear search"
+												use:focusHandoff={{ within: '.search-box', target: 'input' }}
+												onclick={() => {
+													query = '';
+													announceRecipeFilter(false);
+												}}><X size={16} aria-hidden="true" /></button
+											>{/if}
+									</div>
+									<DisclosureButton
+										class={{
+											'recipe-filters-toggle': true,
+											'has-active': activeSecondaryFilterCount > 0
+										}}
+										expanded={mobileFiltersOpen}
+										controls="recipe-filters-panel"
+										onclick={() => {
+											mobileFiltersOpen = !mobileFiltersOpen;
+										}}
+									>
+										<SlidersHorizontal size={16} aria-hidden="true" /><span>Filters</span
+										>{#if activeSecondaryFilterCount > 0}<span class="visually-hidden">{' '}</span
+											><span class="recipe-filters-badge"
+												>{activeSecondaryFilterCount}<span class="visually-hidden">{' active'}</span
+												></span
+											>{/if}<ChevronDown
+											size={16}
+											aria-hidden="true"
+											class="recipe-filters-chevron"
+										/>
+									</DisclosureButton>
+								</div>
+								<div
+									id="recipe-filters-panel"
+									class="recipe-toolbar-secondary"
+									class:open={mobileFiltersOpen}
+								>
+									<div class="recipe-facet-picker">
+										<SearchPicker
+											compact
+											queryMode
+											label="Filter by tag or cuisine"
+											placeholder="Tag or cuisine…"
+											emptyMessage="No matching tags or cuisines."
+											options={facetPickerOptions}
+											value={facetPickerValue}
+											fallback={facetPickerFallback}
+											onselect={selectFacetOption}
+										/>
+									</div>
+									<div class="recipe-filter-select">
+										<label class="visually-hidden" for="recipe-max-time-select">Max time</label
+										><select
+											id="recipe-max-time-select"
+											aria-invalid="false"
+											value={maxTime === null ? '' : String(maxTime)}
+											onchange={(event) => {
+												const raw = event.currentTarget.value;
+												const parsed = Number(raw);
+												maxTime = raw && isRecipeMaxTimeOption(parsed) ? parsed : null;
+												if (filter === QUICK_AND_EASY_FILTER) filter = DEFAULT_RECIPE_FILTER;
 												announceRecipeFilter(false);
-											}}><X size={16} aria-hidden="true" /></button
-										>{/if}
-								</div>
-								<div class="recipe-facet-picker">
-									<SearchPicker
-										compact
-										queryMode
-										label="Filter by tag or cuisine"
-										placeholder="Tag or cuisine…"
-										emptyMessage="No matching tags or cuisines."
-										options={facetPickerOptions}
-										value={facetPickerValue}
-										fallback={facetPickerFallback}
-										onselect={selectFacetOption}
-									/>
-								</div>
-								<div class="recipe-filter-select">
-									<label class="visually-hidden" for="recipe-max-time-select">Max time</label
-									><select
-										id="recipe-max-time-select"
-										aria-invalid="false"
-										value={maxTime === null ? '' : String(maxTime)}
-										onchange={(event) => {
-											const raw = event.currentTarget.value;
-											const parsed = Number(raw);
-											maxTime = raw && isRecipeMaxTimeOption(parsed) ? parsed : null;
-											if (filter === QUICK_AND_EASY_FILTER) filter = DEFAULT_RECIPE_FILTER;
-											announceRecipeFilter(false);
-										}}
-									>
-										<option value="">Max time: Any</option>
-										{#each RECIPE_MAX_TIME_OPTIONS as option (option.value)}<option
-												value={String(option.value)}>{option.label}</option
-											>{/each}
-									</select>
-								</div>
-								<div class="recipe-filter-select">
-									<label class="visually-hidden" for="recipe-rating-select">Rating</label><select
-										id="recipe-rating-select"
-										aria-invalid="false"
-										value={ratingFilter}
-										onchange={(event) => {
-											const raw = event.currentTarget.value;
-											ratingFilter = isRecipeRatingFilter(raw) ? raw : 'any';
-											announceRecipeFilter(false);
-										}}
-									>
-										{#each RECIPE_RATING_FILTER_OPTIONS as option (option.id)}<option
-												value={option.id}>{option.label}</option
-											>{/each}
-									</select>
-								</div>
-								<div class="recipe-sort-control">
-									<label for="recipe-sort-select">Sort</label><select
-										id="recipe-sort-select"
-										aria-invalid="false"
-										value={activeSort}
-										onchange={(event) => {
-											sortByView[activeView] = event.currentTarget.value as RecipeSortMode;
-											announceRecipeFilter(false);
-										}}
-									>
-										{#each RECIPE_SORT_OPTIONS as option (option.id)}<option value={option.id}
-												>{option.label}</option
-											>{/each}
-									</select>
+											}}
+										>
+											<option value="">Max time: Any</option>
+											{#each RECIPE_MAX_TIME_OPTIONS as option (option.value)}<option
+													value={String(option.value)}>{option.label}</option
+												>{/each}
+										</select>
+									</div>
+									<div class="recipe-filter-select">
+										<label class="visually-hidden" for="recipe-rating-select">Rating</label><select
+											id="recipe-rating-select"
+											aria-invalid="false"
+											value={ratingFilter}
+											onchange={(event) => {
+												const raw = event.currentTarget.value;
+												ratingFilter = isRecipeRatingFilter(raw) ? raw : 'any';
+												announceRecipeFilter(false);
+											}}
+										>
+											{#each RECIPE_RATING_FILTER_OPTIONS as option (option.id)}<option
+													value={option.id}>{option.label}</option
+												>{/each}
+										</select>
+									</div>
+									<div class="recipe-sort-control">
+										<label for="recipe-sort-select">Sort</label><select
+											id="recipe-sort-select"
+											aria-invalid="false"
+											value={activeSort}
+											onchange={(event) => {
+												sortByView[activeView] = event.currentTarget.value as RecipeSortMode;
+												announceRecipeFilter(false);
+											}}
+										>
+											{#each RECIPE_SORT_OPTIONS as option (option.id)}<option value={option.id}
+													>{option.label}</option
+												>{/each}
+										</select>
+									</div>
 								</div>
 								<button
 									type="button"
@@ -15628,7 +15752,6 @@
 						{scanBusy}
 						{busy}
 						{voiceBusy}
-						{commitInlineEdits}
 						now={currentCalendarNow()}
 						onSyncCategoryOverflow={syncPantryCategoryOverflow}
 						onAnnounceFilter={announcePantryFilter}
@@ -15638,6 +15761,7 @@
 						onDiscardExpired={discardExpiredPantryItemsHandler}
 						onRemoveItem={removePantryItem}
 						onClearDepleted={clearDepletedPantryItems}
+						onResetFilters={resetPantryFilters}
 						onFreshKitchen={freshKitchen}
 						onScanClick={openPantryPhotoScan}
 						onDictate={dictate}
@@ -15758,10 +15882,14 @@
 					</div>
 					{#if menusPanelOpen}
 						{@const savedMenus = kitchen.menus ?? []}
+						{@const defaultMenuStart = defaultPlannerMealDate({
+							weekStart: visibleWeekStart,
+							todayKey
+						})}
 						{@const effectiveMenuStart =
-							menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : visibleWeekStart}
+							menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : defaultMenuStart}
 						{@const applyButtonLabel =
-							effectiveMenuStart === visibleWeekStart ? 'Apply to week' : 'Apply menu'}
+							effectiveMenuStart === defaultMenuStart ? 'Apply to week' : 'Apply menu'}
 						{@const menuRowLabels = savedMenuRowLabels(savedMenus, applyButtonLabel)}
 						<section
 							id="planner-menus-panel"
@@ -15843,7 +15971,7 @@
 												menuApplyError = '';
 											}}
 										/>
-										{#if menuStartDateTouched && effectiveMenuStart !== visibleWeekStart}
+										{#if menuStartDateTouched && effectiveMenuStart !== defaultMenuStart}
 											<button
 												type="button"
 												class="text-button"
@@ -15852,10 +15980,13 @@
 													target: '#menu-apply-start-date'
 												}}
 												onclick={() => {
-													menuStartDateDraft = visibleWeekStart;
+													menuStartDateDraft = defaultMenuStart;
 													menuStartDateTouched = false;
 													menuApplyError = '';
-												}}>Use visible week</button
+												}}
+												>{defaultMenuStart === visibleWeekStart
+													? 'Use visible week'
+													: 'Use today'}</button
 											>
 										{/if}
 									</div>
@@ -16418,7 +16549,6 @@
 							(voice.busy || voice.retained || Boolean(voice.error))}
 						{voiceSession}
 						{commitInlineEdits}
-						{notify}
 						onAnnounceFilter={announceShoppingFilter}
 						onExportList={exportList}
 						onDictateShopping={dictateShopping}
@@ -18268,13 +18398,14 @@
 					]}
 					onSelect={(next) => {
 						pickerTab = next as 'recipes' | 'menus';
+						menuApplyError = '';
 					}}
 				/>
 			{/if}
 			{#if pickerTab === 'menus' && pickerSavedMenus.length > 0}
 				<div
-					id="picker-panel-menus"
 					class="picker-menus-panel"
+					id="picker-panel-menus"
 					role="tabpanel"
 					aria-labelledby="picker-tab-menus"
 				>
@@ -18289,9 +18420,13 @@
 							value={menuApplyMode}
 							onChange={(next) => {
 								menuApplyMode = next as MenuApplyConflictMode;
+								menuApplyError = '';
 							}}
 						/>
 					</div>
+					{#if menuApplyError}
+						<p class="error" role="alert">{menuApplyError}</p>
+					{/if}
 					<div class="picker-menus-list">
 						{#each pickerSavedMenus as menu (menu.id)}
 							<button
@@ -18789,173 +18924,6 @@
 		min-height: 44px;
 		min-width: 44px;
 	}
-	.pantry-row-actions {
-		display: flex;
-		align-items: center;
-		justify-content: flex-end;
-		gap: 4px;
-	}
-	.pantry-edit-button {
-		padding: 6px 8px;
-		font-size: 14px;
-	}
-	.pantry-remove-button {
-		display: grid;
-		place-items: center;
-		width: 36px;
-		height: 36px;
-	}
-	.pantry-edit-form {
-		display: flex;
-		flex-direction: column;
-		gap: 12px;
-		width: 100%;
-	}
-	.pantry-edit-header {
-		display: flex;
-		align-items: flex-end;
-		justify-content: space-between;
-		gap: 10px;
-		flex-wrap: wrap;
-	}
-	.pantry-edit-name-wrap {
-		display: flex;
-		align-items: flex-end;
-		gap: 12px;
-		flex: 1 1 240px;
-		min-width: 0;
-	}
-	.pantry-name-field {
-		flex: 1 1 180px;
-	}
-	.pantry-name-input {
-		font-weight: 500;
-	}
-	.pantry-edit-actions {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		margin-left: auto;
-	}
-	.pantry-done-button,
-	.pantry-cancel-button {
-		min-height: 38px;
-		padding: 7px 12px;
-		font-size: 14px;
-	}
-	.pantry-edit-fields {
-		display: grid;
-		grid-template-columns: minmax(90px, 0.8fr) minmax(100px, 1fr) minmax(130px, 1.2fr) minmax(
-				140px,
-				1.2fr
-			);
-		gap: 10px;
-	}
-	.pantry-field {
-		display: flex;
-		flex-direction: column;
-		align-items: stretch;
-		gap: 4px;
-		min-width: 0;
-		font-size: 12px;
-		font-weight: 500;
-		color: var(--muted);
-	}
-	.filtered-pantry-empty {
-		padding: 32px 12px;
-	}
-	.shopping-edit-form {
-		display: contents;
-	}
-	.shopping-item-edit {
-		min-width: 100px;
-		flex: 1 1 180px;
-		display: flex;
-		flex-direction: column;
-		gap: 3px;
-	}
-	input.shopping-name {
-		width: 100%;
-		min-width: 0;
-		min-height: 44px;
-		padding: 7px 5px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		font-size: 16px;
-		font-weight: 500;
-	}
-	.shopping-filter-bar {
-		display: flex;
-		align-items: center;
-		flex-wrap: wrap;
-		gap: 8px;
-		margin: 0 0 6px;
-		min-width: 0;
-	}
-	.shopping-scope-controls {
-		display: flex;
-		align-items: center;
-		flex: 1 1 180px;
-		gap: 8px;
-		min-width: 0;
-		max-width: 100%;
-	}
-	.shopping-source-select {
-		flex: 0 1 210px;
-		width: auto;
-		min-height: 44px;
-		min-width: 130px;
-		max-width: 100%;
-		padding: 8px 28px 8px 10px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		color: var(--ink);
-		font-size: 13px;
-		text-overflow: ellipsis;
-	}
-	.shopping-clear-scope {
-		margin-left: auto;
-		min-height: 44px;
-		min-width: 44px;
-		padding: 8px 4px;
-		font-size: 13px;
-		color: var(--muted);
-		white-space: nowrap;
-	}
-	.shopping-clear-scope:hover:not(:disabled),
-	.shopping-clear-scope:focus-visible {
-		color: var(--ink);
-		text-decoration: underline;
-		text-underline-offset: 2px;
-	}
-	.shopping-clear-scope:disabled {
-		opacity: 0.55;
-		cursor: not-allowed;
-	}
-	.shopping-source {
-		padding-left: 5px;
-		color: var(--muted);
-		font-size: 12px;
-		line-height: 1.5;
-		overflow-wrap: anywhere;
-	}
-	.shopping-dish-link {
-		display: inline;
-		padding: 1px 0;
-		border: 0;
-		background: transparent;
-		color: inherit;
-		font: inherit;
-		text-align: left;
-		text-decoration: underline;
-		text-underline-offset: 2px;
-		cursor: pointer;
-		overflow-wrap: anywhere;
-	}
-	.shopping-dish-link:hover,
-	.shopping-dish-link:focus-visible {
-		color: var(--ink);
-	}
 	.calendar-meal-actions {
 		min-height: 34px;
 		display: flex;
@@ -19105,131 +19073,6 @@
 		margin: -12px 0 22px;
 	}
 	@media (max-width: 650px) {
-		.pantry-controls {
-			gap: 8px;
-			margin: 12px 0 6px;
-		}
-		.pantry-filter-bar {
-			flex-direction: column;
-			align-items: stretch;
-			gap: 8px;
-		}
-		.pantry-search {
-			flex: 0 0 auto;
-			max-width: none;
-			width: 100%;
-		}
-		.pantry-sort {
-			width: 100%;
-			justify-content: space-between;
-		}
-		.pantry-sort-select {
-			flex: 1 1 auto;
-			min-height: 44px;
-			min-width: 44px;
-			font-size: 16px;
-		}
-		.pantry-status-bars {
-			flex-direction: column;
-			align-items: stretch;
-			gap: 8px;
-		}
-		.pantry-section-heading :global(.pantry-section-toggle) {
-			min-height: 44px;
-			padding: 10px 8px;
-		}
-		.ingredient-meta {
-			flex-direction: row;
-			flex-wrap: wrap;
-			align-items: center;
-			gap: 3px 7px;
-		}
-		.pantry-amount {
-			font-size: 13px;
-			color: var(--ink);
-			white-space: nowrap;
-		}
-		.pantry-expiry {
-			flex-direction: row;
-			align-items: center;
-			flex-wrap: wrap;
-			gap: 5px;
-		}
-		.pantry-expiry::before {
-			content: '·';
-			color: var(--muted);
-			font-size: 12px;
-		}
-		.use-first,
-		.restock-item {
-			min-height: 44px;
-			min-width: 44px;
-			padding: 6px 4px;
-		}
-		.pantry-row-actions {
-			gap: 2px;
-		}
-		.pantry-edit-button,
-		.pantry-done-button,
-		.pantry-cancel-button {
-			min-width: 44px;
-			min-height: 44px;
-			padding: 8px 10px;
-		}
-		.pantry-remove-button {
-			width: 44px;
-			min-width: 44px;
-			height: 44px;
-			min-height: 44px;
-		}
-		.pantry-edit-header {
-			align-items: stretch;
-		}
-		.pantry-edit-name-wrap {
-			flex-basis: 100%;
-		}
-		.pantry-edit-actions {
-			margin-left: 0;
-			justify-content: flex-end;
-			width: 100%;
-		}
-		.pantry-name-input {
-			min-height: 44px;
-			padding: 8px;
-			font-size: 16px;
-		}
-		.pantry-edit-fields {
-			grid-template-columns: repeat(2, minmax(0, 1fr));
-			gap: 8px 10px;
-		}
-		.shopping-filter-bar {
-			flex-direction: column;
-			align-items: stretch;
-			gap: 8px;
-			margin: 0 0 4px;
-		}
-		.shopping-scope-controls {
-			width: 100%;
-		}
-		.shopping-source-select {
-			flex: 1 1 0;
-			width: 0;
-			min-width: 0;
-			max-width: 100%;
-			min-height: 44px;
-			font-size: 16px;
-		}
-		.shopping-row {
-			flex-wrap: wrap;
-			align-items: center;
-		}
-		.shopping-item-edit {
-			flex-basis: calc(100% - 66px);
-		}
-		.shopping-quantity {
-			flex: 1 1 auto;
-			margin-left: 44px !important;
-		}
 		.cooked-history-row {
 			grid-template-columns: 46px minmax(0, 1fr);
 			gap: 8px 10px;
@@ -19244,43 +19087,6 @@
 		}
 	}
 	@media (pointer: coarse) {
-		.use-first,
-		.restock-item {
-			min-height: 44px;
-			min-width: 44px;
-			padding: 6px 4px;
-		}
-		.pantry-edit-button,
-		.pantry-done-button,
-		.pantry-cancel-button {
-			min-width: 44px;
-			min-height: 44px;
-			padding: 8px 10px;
-		}
-		.pantry-remove-button {
-			width: 44px;
-			min-width: 44px;
-			height: 44px;
-			min-height: 44px;
-		}
-		.pantry-sort-select,
-		.shopping-source-select,
-		.pantry-name-input {
-			min-height: 44px;
-			padding: 8px;
-			font-size: 16px;
-		}
-		.shopping-clear-scope {
-			min-width: 44px;
-			min-height: 44px;
-		}
-		.shopping-dish-link {
-			display: inline-flex;
-			align-items: center;
-			min-width: 44px;
-			min-height: 44px;
-			padding: 6px 2px;
-		}
 		.calendar-meal-actions .text-button {
 			min-width: 44px;
 			min-height: 44px;

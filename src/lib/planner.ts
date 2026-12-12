@@ -35,7 +35,7 @@ import type {
 export { MAX_MENUS, MAX_MENU_ITEMS, MAX_MENU_NAME_LENGTH };
 
 export const MEAL_STORAGE_LIMIT_MESSAGE =
-	'This proposal exceeds the kitchen storage limit. Please make room first.';
+	'Your meal plan reached the kitchen storage limit. Remove some meals to make room first.';
 export const MEAL_PLAN_CHANGED_MESSAGE =
 	'Meal plan changed again. Review the current schedule before editing.';
 export const KITCHEN_CHANGED_MESSAGE =
@@ -1134,7 +1134,15 @@ export function captureWeekAsMenu(input: {
 		return { ok: false, error: 'Plan at least one meal in this week before saving a menu.' };
 	}
 	const truncatedCount = Math.max(0, allItems.length - MAX_MENU_ITEMS);
-	const items = allItems.slice(0, MAX_MENU_ITEMS);
+	const sliced = allItems.slice(0, MAX_MENU_ITEMS);
+	const minDayOffset = sliced.reduce(
+		(min, item) => Math.min(min, item.dayOffset),
+		Number.POSITIVE_INFINITY
+	);
+	const items =
+		Number.isFinite(minDayOffset) && minDayOffset > 0
+			? sliced.map((item) => ({ ...item, dayOffset: item.dayOffset - minDayOffset }))
+			: sliced;
 	const days = Math.max(1, Math.min(7, new Set(items.map((item) => item.dayOffset)).size));
 	return {
 		ok: true,
@@ -1351,6 +1359,7 @@ export function applyMenuToState(
 		};
 	}
 	const recipeIds = new Set(state.recipes.map((recipe) => recipe.id));
+	const validEntries: MenuEntry[] = [];
 	const candidates: Array<{ date: string; entry: MenuEntry }> = [];
 	let skippedMissingRecipes = 0;
 	let skippedPastDates = 0;
@@ -1360,7 +1369,17 @@ export function applyMenuToState(
 			skippedMissingRecipes += 1;
 			continue;
 		}
-		const targetDate = addDaysToCalendarKey(startKey, entry.dayOffset);
+		validEntries.push(entry);
+	}
+
+	const baseOffset = validEntries.reduce(
+		(min, entry) => (Number.isFinite(entry.dayOffset) ? Math.min(min, entry.dayOffset) : min),
+		Number.POSITIVE_INFINITY
+	);
+	const offsetShift = Number.isFinite(baseOffset) && baseOffset > 0 ? baseOffset : 0;
+
+	for (const entry of validEntries) {
+		const targetDate = addDaysToCalendarKey(startKey, entry.dayOffset - offsetShift);
 		if (!targetDate) continue;
 		if (!options.allowPastDates && isPastPlannerDate(targetDate, options.todayKey)) {
 			skippedPastDates += 1;
