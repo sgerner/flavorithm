@@ -23,7 +23,7 @@
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import { formatRecipeQuantity } from '#lib/domain.ts';
 	import { busyAction, focusFirstMatching, focusHandoff, hasLostFocus } from '#lib/focus.ts';
-	import { fieldAria, focusFirstInvalid, validatePantryDraft } from '#lib/form-validation.ts';
+	import { fieldAria, validatePantryDraft } from '#lib/form-validation.ts';
 	import {
 		expiryStatus,
 		filterPantryItems,
@@ -39,19 +39,14 @@
 		type PantryStockFilter
 	} from '#lib/kitchen-workflows.ts';
 	import {
-		adjustPantryItemQuantity,
-		applyPantryDraft,
 		buildPantryCategorySuggestions,
 		buildPantryExpiryOptions,
 		buildPantryStockOptions,
-		createPantryDraft,
 		expiryBadgeLabel,
 		ingredientEmoji,
 		PANTRY_SORT_OPTIONS,
 		pantryFocusSelectors,
-		resolveNextSurvivingRowId,
-		togglePantryItemStock,
-		type PantryFocusKind
+		resolveNextSurvivingRowId
 	} from '#lib/list-editors.ts';
 	import { fadeMotion, motionDuration, revealMotion } from '#lib/motion.ts';
 	import { measureFilterTabsOverflow } from '#lib/recipe-collection.ts';
@@ -79,7 +74,6 @@
 		scanBusy,
 		busy,
 		voiceBusy,
-		commitInlineEdits,
 		onSyncCategoryOverflow,
 		onAnnounceFilter,
 		onAddIngredients,
@@ -88,6 +82,7 @@
 		onDiscardExpired,
 		onRemoveItem,
 		onClearDepleted,
+		onResetFilters,
 		onFreshKitchen,
 		onScanClick,
 		onDictate,
@@ -120,26 +115,26 @@
 		scanBusy: boolean;
 		busy: boolean;
 		voiceBusy: boolean;
-		commitInlineEdits: () => void;
 		onSyncCategoryOverflow?: () => void;
 		onAnnounceFilter?: (debounced?: boolean) => void;
 		onAddIngredients: () => void;
 		onRestock: (selectedIds?: string[]) => void | Promise<void>;
 		onRestockExpired?: (selectedIds?: string[]) => void | Promise<void>;
 		onDiscardExpired?: (selectedIds?: string[]) => void | Promise<void>;
-		onRemoveItem?: (item: AppState['pantry'][number]) => void | Promise<void>;
-		onClearDepleted?: () => void | Promise<void>;
+		onRemoveItem: (item: AppState['pantry'][number]) => void | Promise<void>;
+		onClearDepleted: () => void | Promise<void>;
+		onResetFilters: () => void;
 		onFreshKitchen: () => void;
 		onScanClick: () => void;
 		onDictate: () => void;
 		onCancelScan?: () => void;
 		onUseFirst: (items: AppState['pantry']) => void;
 		onCookFromPantry: () => void;
-		onStartEdit?: (item: AppState['pantry'][number]) => void | Promise<void>;
-		onSaveEdit?: (restoreFocus?: boolean) => boolean | void | Promise<boolean | void>;
-		onCancelEdit?: () => void | Promise<void>;
-		onAdjustQuantity?: (item: AppState['pantry'][number], delta: number) => void | Promise<void>;
-		onToggleStock?: (item: AppState['pantry'][number]) => void | Promise<void>;
+		onStartEdit: (item: AppState['pantry'][number]) => void | Promise<void>;
+		onSaveEdit: (restoreFocus?: boolean) => boolean | void | Promise<boolean | void>;
+		onCancelEdit: () => void | Promise<void>;
+		onAdjustQuantity: (item: AppState['pantry'][number], delta: number) => void | Promise<void>;
+		onToggleStock: (item: AppState['pantry'][number]) => void | Promise<void>;
 	} = $props();
 
 	let pantryEditErrors = $derived(
@@ -327,119 +322,24 @@
 	}
 
 	async function startPantryEdit(item: AppState['pantry'][number]) {
-		if (onStartEdit) {
-			await onStartEdit(item);
-			return;
-		}
-		if (pantryDraft && pantryDraft.id !== item.id) {
-			if (!(await savePantryEdit(false))) return;
-		}
-		const target = pantry.find((entry) => entry.id === item.id) ?? item;
-		pantryEditSubmitted = false;
-		pantryDraft = createPantryDraft(target);
-		await tick();
-		focusFirstMatching(
-			['.pantry-row.editing .pantry-name-input', '.pantry-row.editing input[type="number"]'],
-			activeFocusDoc()
-		);
+		await onStartEdit(item);
 	}
 
 	async function savePantryEdit(restoreFocus = true): Promise<boolean> {
-		if (onSaveEdit) {
-			const result = await onSaveEdit(restoreFocus);
-			return result !== false;
-		}
-		const draft = pantryDraft;
-		if (!draft) return true;
-		pantryEditSubmitted = true;
-		const errors = validatePantryDraft({ ...draft, name: draft.name ?? '' });
-		if (Object.values(errors).some(Boolean)) {
-			await tick();
-			focusFirstInvalid(pantryEditForm);
-			return false;
-		}
-		const editedId = draft.id;
-		const previousIds = visiblePantry.map((entry) => entry.id);
-		const nextPantry = applyPantryDraft(pantry, draft);
-		pantry = nextPantry;
-		pantryDraft = null;
-		pantryEditSubmitted = false;
-		const savedItem = nextPantry.find((entry) => entry.id === editedId);
-		const savedCategoryKey = (savedItem?.category.trim() || 'Pantry').toLowerCase();
-		if (savedCategoryKey && collapsedPantryCategories[savedCategoryKey]) {
-			const next = { ...collapsedPantryCategories };
-			delete next[savedCategoryKey];
-			collapsedPantryCategories = next;
-		}
-		if (!restoreFocus) return true;
-		const survivingIds = computeSurvivingIds(nextPantry);
-		if (!survivingIds.length) onAnnounceFilter?.();
-		const nextRowId = resolveNextSurvivingRowId(previousIds, editedId, survivingIds);
-		await tick();
-		focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'), activeFocusDoc());
-		return true;
+		const result = await onSaveEdit(restoreFocus);
+		return result !== false;
 	}
 
 	async function cancelPantryEdit() {
-		if (onCancelEdit) {
-			await onCancelEdit();
-			return;
-		}
-		const editedId = pantryDraft?.id;
-		pantryDraft = null;
-		pantryEditSubmitted = false;
-		if (editedId) {
-			await tick();
-			focusFirstMatching(pantryFocusSelectors(editedId, 'edit'), activeFocusDoc());
-		}
-	}
-
-	async function applyLocalQuickUpdate(
-		item: AppState['pantry'][number],
-		updater: (items: AppState['pantry']) => AppState['pantry'],
-		focusKind: PantryFocusKind
-	) {
-		if (pantryDraft && pantryDraft.id !== item.id) {
-			if (!(await savePantryEdit(false))) return;
-		} else if (pantryDraft?.id === item.id) {
-			pantryDraft = null;
-			pantryEditSubmitted = false;
-		}
-		const previousIds = visiblePantry.map((entry) => entry.id);
-		const previousItem = pantry.find((entry) => entry.id === item.id);
-		const nextPantry = updater(pantry);
-		const updatedItem = nextPantry.find((entry) => entry.id === item.id);
-		if (updatedItem === previousItem) return;
-		pantry = nextPantry;
-		const survivingIds = computeSurvivingIds(nextPantry);
-		if (!survivingIds.length) onAnnounceFilter?.();
-		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
-		await tick();
-		focusFirstMatching(pantryFocusSelectors(nextRowId, focusKind), activeFocusDoc());
+		await onCancelEdit();
 	}
 
 	async function adjustPantryQuantity(item: AppState['pantry'][number], delta: number) {
-		if (onAdjustQuantity) {
-			await onAdjustQuantity(item, delta);
-			return;
-		}
-		await applyLocalQuickUpdate(
-			item,
-			(items) => adjustPantryItemQuantity(items, item.id, delta, now),
-			delta < 0 ? 'dec' : 'inc'
-		);
+		await onAdjustQuantity(item, delta);
 	}
 
 	async function togglePantryStock(item: AppState['pantry'][number]) {
-		if (onToggleStock) {
-			await onToggleStock(item);
-			return;
-		}
-		await applyLocalQuickUpdate(
-			item,
-			(items) => togglePantryItemStock(items, item.id, now),
-			'stock-toggle'
-		);
+		await onToggleStock(item);
 	}
 
 	function handlePantryInputKeydown(event: KeyboardEvent) {
@@ -454,71 +354,27 @@
 	}
 
 	async function removePantryItem(item: AppState['pantry'][number]) {
-		if (onRemoveItem) {
-			await onRemoveItem(item);
-			const survivingIds = computeSurvivingIds(pantry);
-			const nextRowId = resolveNextSurvivingRowId(
-				visiblePantry.map((entry) => entry.id),
-				item.id,
-				survivingIds
-			);
-			await tick();
-			focusFirstMatching(pantryFocusSelectors(nextRowId, 'remove'), activeFocusDoc());
-			return;
-		}
-		const previousIds = visiblePantry.map((entry) => entry.id);
-		if (pantryDraft?.id === item.id) {
-			pantryDraft = null;
-			pantryEditSubmitted = false;
-		}
-		const nextPantry = pantry.filter((entry) => entry.id !== item.id);
-		pantry = nextPantry;
-		const survivingIds = computeSurvivingIds(nextPantry);
-		if (!survivingIds.length) onAnnounceFilter?.();
-		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
+		await onRemoveItem(item);
+		const survivingIds = computeSurvivingIds(pantry);
+		const nextRowId = resolveNextSurvivingRowId(
+			visiblePantry.map((entry) => entry.id),
+			item.id,
+			survivingIds
+		);
 		await tick();
 		focusFirstMatching(pantryFocusSelectors(nextRowId, 'remove'), activeFocusDoc());
 	}
 
 	async function clearDepletedItems() {
-		if (onClearDepleted) {
-			const previousIds = visiblePantry.map((entry) => entry.id);
-			const firstDepletedId =
-				visiblePantry.find((item) => Number.isFinite(item.quantity) && item.quantity <= 0)?.id ??
-				'';
-			await onClearDepleted();
-			const survivingIds = computeSurvivingIds(pantry);
-			const nextRowId = resolveNextSurvivingRowId(previousIds, firstDepletedId, survivingIds);
-			await tick();
-			const doc = activeFocusDoc();
-			if (hasLostFocus(doc)) focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'), doc);
-			return;
-		}
-		commitInlineEdits();
 		const previousIds = visiblePantry.map((entry) => entry.id);
 		const firstDepletedId =
 			visiblePantry.find((item) => Number.isFinite(item.quantity) && item.quantity <= 0)?.id ?? '';
-		const nextPantry = pantry.filter(
-			(item) => !(Number.isFinite(item.quantity) && item.quantity <= 0)
-		);
-		pantry = nextPantry;
-		onAnnounceFilter?.();
-		const survivingIds = computeSurvivingIds(nextPantry);
+		await onClearDepleted();
+		const survivingIds = computeSurvivingIds(pantry);
 		const nextRowId = resolveNextSurvivingRowId(previousIds, firstDepletedId, survivingIds);
 		await tick();
 		const doc = activeFocusDoc();
-		if (hasLostFocus(doc)) {
-			focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'), doc);
-		}
-	}
-
-	function resetPantryFilters() {
-		pantryQuery = '';
-		pantryCategory = 'all';
-		pantryFilter = 'all';
-		pantryStock = 'all';
-		pantrySort = 'category';
-		collapsedPantryCategories = {};
+		if (hasLostFocus(doc)) focusFirstMatching(pantryFocusSelectors(nextRowId, 'edit'), doc);
 	}
 </script>
 
@@ -1100,7 +956,7 @@
 				fallback: '#kitchen-content'
 			}}
 			onclick={() => {
-				resetPantryFilters();
+				onResetFilters();
 				onAnnounceFilter?.();
 			}}>Reset filters</button
 		>

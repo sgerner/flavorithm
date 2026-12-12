@@ -9,8 +9,7 @@ import {
 	deleteUserAccount,
 	deleteSession,
 	errorResponse,
-	getState,
-	getStateEtag,
+	getStateWithEtag,
 	issueEmailVerification,
 	issuePasswordReset,
 	loginUser,
@@ -95,8 +94,8 @@ export const GET: RequestHandler = async ({ locals, url }) => {
 	const authMode = locals.authMode ?? getAuthMode() ?? 'invalid';
 	const authMetadata = getAuthMetadata(authMode);
 	const hydrate = url?.searchParams.get('hydrate') === '1';
-	const state = hydrate && locals.user ? getState(locals.user) : null;
-	const etag = state && locals.user ? getStateEtag(locals.user) : null;
+	const { state, etag } =
+		hydrate && locals.user ? getStateWithEtag(locals.user) : { state: null, etag: null };
 	return Response.json(
 		{
 			user: locals.user,
@@ -260,8 +259,7 @@ export const POST: RequestHandler = async (event) => {
 				result.expiresAt,
 				requestOriginIsSecure(event.url ?? new URL(event.request.url), event.request)
 			);
-			const state = getState(result.user);
-			const etag = state ? getStateEtag(result.user) : null;
+			const { state, etag } = getStateWithEtag(result.user);
 			return Response.json(
 				{ user: result.user, state, etag },
 				{ status: 201, ...(etag ? { headers: { ETag: etag } } : {}) }
@@ -275,8 +273,7 @@ export const POST: RequestHandler = async (event) => {
 			result.expiresAt,
 			requestOriginIsSecure(event.url ?? new URL(event.request.url), event.request)
 		);
-		const state = getState(result.user);
-		const etag = state ? getStateEtag(result.user) : null;
+		const { state, etag } = getStateWithEtag(result.user);
 		return Response.json(
 			{ user: result.user, state, etag },
 			etag ? { headers: { ETag: etag } } : undefined
