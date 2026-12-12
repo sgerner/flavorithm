@@ -927,15 +927,35 @@ export function resolveNextSurvivingRowId(
 	return null;
 }
 
-export type PantryFocusKind = 'edit' | 'restock' | 'remove' | 'dec' | 'inc' | 'stock-toggle';
+export type PantryFocusKind =
+	'edit' | 'restock' | 'remove' | 'dec' | 'inc' | 'stock-toggle' | 'select';
 
 export function pantryFocusSelectors(
 	nextRowId: string | null,
 	kind: PantryFocusKind = 'edit'
 ): string[] {
-	const fallbacks = ['[data-pantry-reset-filters]', '[data-pantry-add]'];
+	const fallbacks =
+		kind === 'select'
+			? [
+					'.pantry-summary [data-pantry-select-toggle]',
+					'.pantry-summary button',
+					'[data-pantry-reset-filters]',
+					'[data-pantry-add]'
+				]
+			: ['[data-pantry-reset-filters]', '[data-pantry-add]'];
 	if (!nextRowId) return fallbacks;
 	const escaped = escapeSelectorValue(nextRowId);
+	if (kind === 'select') {
+		return [
+			`.pantry-row:not([inert]) [data-pantry-select="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-edit="${escaped}"]`,
+			`.pantry-row:not([inert]) [data-pantry-remove="${escaped}"]`,
+			`[data-pantry-select="${escaped}"]`,
+			`[data-pantry-edit="${escaped}"]`,
+			`[data-pantry-remove="${escaped}"]`,
+			...fallbacks
+		];
+	}
 	if (kind === 'restock') {
 		return [
 			`.pantry-row:not([inert]) [data-pantry-restock="${escaped}"]`,
