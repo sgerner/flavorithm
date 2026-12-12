@@ -9,7 +9,8 @@ import {
 	MAX_RECIPE_SOURCE_URL_LENGTH,
 	MAX_SERVINGS,
 	MIN_SERVINGS,
-	normalizePinnedTags
+	normalizePinnedTags,
+	normalizeSavedRecipeFilters
 } from './recipe-draft.ts';
 import type {
 	AppState,
@@ -690,6 +691,7 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 				.slice(0, 8)
 		: undefined;
 	const pinnedTags = normalizePinnedTags(value.pinnedTags);
+	const savedFilters = normalizeSavedRecipeFilters(value.savedFilters);
 	const onboardingStatus =
 		value.onboardingStatus === 'completed' || value.onboardingStatus === 'skipped'
 			? value.onboardingStatus
@@ -752,6 +754,7 @@ function sanitizePreferences(value: unknown, fallback: Preferences): Preferences
 		complexity,
 		...(cuisines !== undefined ? { cuisines } : {}),
 		...(pinnedTags !== undefined ? { pinnedTags } : {}),
+		...(savedFilters !== undefined ? { savedFilters } : {}),
 		...(onboardingStatus !== undefined ? { onboardingStatus } : {}),
 		theme,
 		dark,
