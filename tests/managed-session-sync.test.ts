@@ -429,6 +429,8 @@ function renderPageSsrHtml(
 		'#lib/components/MobileDrawer.svelte': noopModule,
 		'#lib/components/ToggleButton.svelte': noopModule,
 		'#lib/components/DisclosureButton.svelte': noopModule,
+		'#lib/components/SegmentedRadioGroup.svelte': noopModule,
+		'#lib/components/TabList.svelte': noopModule,
 		'#lib/components/Combobox.svelte': noopModule,
 		'#lib/components/SearchPicker.svelte': noopModule,
 		'#lib/components/StatusRegion.svelte': noopModule,
@@ -923,6 +925,8 @@ async function mountManagedHarness(options: {
 		},
 		'#lib/components/ToggleButton.svelte': { default: noopComponent },
 		'#lib/components/DisclosureButton.svelte': { default: noopComponent },
+		'#lib/components/SegmentedRadioGroup.svelte': { default: noopComponent },
+		'#lib/components/TabList.svelte': { default: noopComponent },
 		'#lib/components/Combobox.svelte': { default: noopComponent },
 		'#lib/components/SearchPicker.svelte': { default: noopComponent }
 	};

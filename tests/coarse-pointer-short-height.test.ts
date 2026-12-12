@@ -487,8 +487,8 @@ test('menus panel docks as mobile bottom sheet and enforces 44px/16px coarse-poi
 
 	for (const selector of [
 		'.menus-apply-btn',
-		'.menus-segmented button',
-		'.picker-mode-tabs button',
+		':global(.menus-segmented button)',
+		':global(.picker-mode-tabs button)',
 		'.picker-menus-list .picker-menu-item'
 	]) {
 		const decls = mergedMediaDeclarations(pageRules, '@media (pointer: coarse)', selector);
