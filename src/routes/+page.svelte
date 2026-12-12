@@ -301,6 +301,8 @@
 		retireCheckedShoppingItems,
 		retireOtherMealPlanScopes,
 		revertShoppingItem,
+		clearDayPlannedMeals,
+		clearWeekPlannedMeals,
 		saveEditedRecipe as upsertEditedRecipe,
 		savePlannedMealChanges,
 		scaleWeekPlannedMeals,
@@ -4207,6 +4209,12 @@
 			meals: kitchen.meals,
 			recipes: recipesById
 		})
+	);
+	let clearableVisibleWeekEntries = $derived(
+		visibleWeekMeals.filter((entry) => !entry.meal.completedAt)
+	);
+	let clearableVisibleWeekDays = $derived(
+		new Set(clearableVisibleWeekEntries.map((entry) => entry.date))
 	);
 	let mealPlanScopeBar = $derived(
 		deriveMealPlanScopeBarState(kitchen.shopping, kitchen.meals, dateKey(new Date()))
@@ -10332,6 +10340,97 @@
 			}
 		);
 	}
+	function formatBulkClearSummary(
+		removedMealCount: number,
+		removedNoteCount: number,
+		retired: number
+	): string {
+		const mealPart =
+			removedMealCount > 0
+				? `${removedMealCount} planned ${removedMealCount === 1 ? 'meal' : 'meals'}`
+				: '';
+		const notePart =
+			removedNoteCount > 0
+				? `${removedNoteCount} ${mealPart ? '' : 'planned '}${removedNoteCount === 1 ? 'note' : 'notes'}`
+				: '';
+		const itemsPart = mealPart && notePart ? `${mealPart} and ${notePart}` : mealPart || notePart;
+		const retiredClause = removedMealCount > 0 ? retiredCustomizedClause(retired) : '';
+		return `Cleared ${itemsPart}${retiredClause}.`;
+	}
+	function clearVisibleWeek(now: Date = new Date()) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const previousKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		const customizedBefore = customizedMealPlanIds(kitchen.shopping);
+		const cleared = clearWeekPlannedMeals(
+			kitchen,
+			{
+				weekStart: visibleWeekStart,
+				weekEnd: visibleWeekEnd
+			},
+			now,
+			{ activeScopes: trackedScopes }
+		);
+		if (cleared.status !== 'cleared') return;
+		kitchen = cleared.state;
+		refreshActiveScopes(
+			affectedMealPlanScopes(previousKitchen.shopping, cleared.mutatedDates, {
+				meals: previousKitchen.meals,
+				now
+			})
+		);
+		syncTrackedScopesWithActiveShopping();
+		pruneEditingShoppingState();
+		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
+		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		notify(
+			formatBulkClearSummary(cleared.removedMealCount, cleared.removedNoteCount, retired),
+			() => {
+				commitInlineEdits();
+				const currentKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+				const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+				if (!reverted) {
+					notify(KITCHEN_CHANGED_MESSAGE);
+					return;
+				}
+				replaceKitchen(reverted);
+			}
+		);
+	}
+	function clearPlannerDay(dayKey: string, now: Date = new Date()) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const previousKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		const customizedBefore = customizedMealPlanIds(kitchen.shopping);
+		const cleared = clearDayPlannedMeals(kitchen, { date: dayKey }, now, {
+			activeScopes: trackedScopes
+		});
+		if (cleared.status !== 'cleared') return;
+		kitchen = cleared.state;
+		refreshActiveScopes(
+			affectedMealPlanScopes(previousKitchen.shopping, cleared.mutatedDates, {
+				meals: previousKitchen.meals,
+				now
+			})
+		);
+		syncTrackedScopesWithActiveShopping();
+		pruneEditingShoppingState();
+		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
+		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		notify(
+			formatBulkClearSummary(cleared.removedMealCount, cleared.removedNoteCount, retired),
+			() => {
+				commitInlineEdits();
+				const currentKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+				const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+				if (!reverted) {
+					notify(KITCHEN_CHANGED_MESSAGE);
+					return;
+				}
+				replaceKitchen(reverted);
+			}
+		);
+	}
 	function closeMenusPanel(restoreFocus = false) {
 		menusPanelOpen = false;
 		menuSaveError = '';
@@ -15878,6 +15977,14 @@
 								onclick={() => toggleMenusPanel()}
 								><BookOpen size={17} aria-hidden="true" /> Menus</button
 							>
+							<button
+								type="button"
+								class="secondary"
+								disabled={!clearableVisibleWeekEntries.length}
+								aria-label={prefixSafeLabel(ACTION_LABELS.clearWeek, undefined, visibleWeekLabel)}
+								onclick={() => clearVisibleWeek()}
+								><Trash size={17} aria-hidden="true" /> {ACTION_LABELS.clearWeek}</button
+							>
 						</span>
 					</div>
 					{#if menusPanelOpen}
@@ -16317,7 +16424,20 @@
 							{#each week as day, dayIndex}{@const dayKey = weekDayKeys[dayIndex]!}
 								<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
 									<div class="day-heading">
-										<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
+										<div class="day-heading-date">
+											<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
+										</div>
+										{#if clearableVisibleWeekDays.has(dayKey)}<button
+												type="button"
+												class="day-clear-button"
+												aria-label={prefixSafeLabel('Clear', day.toDateString())}
+												use:focusHandoff={{
+													within: '.calendar-day',
+													target: '.add-meal',
+													fallback: '.calendar-toolbar button'
+												}}
+												onclick={() => clearPlannerDay(dayKey)}>Clear</button
+											>{/if}
 									</div>
 									{#each MEAL_SLOTS as slot}<div class="meal-slot">
 											<span class="meal-label">{slot}</span

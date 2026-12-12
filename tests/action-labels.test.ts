@@ -7,6 +7,7 @@ import {
 	ADD_INGREDIENTS_LABEL,
 	BASIL_CHAT_LABEL,
 	CHOOSE_ANOTHER_PHOTO_LABEL,
+	CLEAR_WEEK_LABEL,
 	CLOSE_DIALOG_LABEL,
 	DICTATE_INGREDIENTS_LABEL,
 	EDIT_RECIPE_PREFERENCES_LABEL,
@@ -231,7 +232,8 @@ test('action-labels exports canonical labels and state helpers', () => {
 		basilChat: 'Basil kitchen chat',
 		myHousehold: 'My household',
 		shareMealPlan: 'Share meal plan',
-		exportCalendar: 'Export calendar'
+		exportCalendar: 'Export calendar',
+		clearWeek: 'Clear week'
 	});
 
 	assert.equal(scanIngredientsLabel(false), SCAN_INGREDIENTS_LABEL);
@@ -629,6 +631,10 @@ test('+page.svelte centralizes action labels, avatar Settings routing, household
 			);
 			assert.equal(
 				toolbarNames.some((name) => name.startsWith(`${EXPORT_CALENDAR_LABEL}, `)),
+				true
+			);
+			assert.equal(
+				toolbarNames.some((name) => name.startsWith(`${CLEAR_WEEK_LABEL}, `)),
 				true
 			);
 		}

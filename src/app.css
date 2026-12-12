@@ -1817,10 +1817,17 @@ span.cuisine-badge {
 .day-heading {
 	padding: 18px 12px;
 	display: flex;
-	flex-direction: column;
+	align-items: flex-start;
+	justify-content: space-between;
 	gap: 8px;
 	border-bottom: 1px solid var(--line);
 	background: var(--wash);
+}
+.day-heading-date {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	min-width: 0;
 }
 .day-heading span {
 	font-size: 14px;
@@ -1833,8 +1840,28 @@ span.cuisine-badge {
 	font-size: 24px;
 	font-weight: 500;
 }
+.day-clear-button {
+	padding: 2px 4px;
+	margin: -2px -4px 0 0;
+	font-size: 12px;
+	font-weight: 500;
+	line-height: 1.2;
+	color: var(--muted);
+	background: transparent;
+	flex-shrink: 0;
+}
+.day-clear-button:hover:not(:disabled) {
+	color: var(--ink);
+}
 .calendar-day.today .day-heading span {
 	color: inherit;
+}
+.calendar-day.today .day-heading .day-clear-button {
+	color: inherit;
+}
+.calendar-day.today .day-heading .day-clear-button:hover:not(:disabled) {
+	color: inherit;
+	text-decoration: underline;
 }
 .meal-slot {
 	padding: 13px 8px;
@@ -3893,11 +3920,15 @@ textarea[aria-invalid='true'] {
 
 	.day-heading {
 		grid-column: 1 / -1;
-		flex-direction: row;
 		align-items: baseline;
-		justify-content: space-between;
 		gap: 10px;
 		padding: 8px 12px;
+	}
+
+	.day-heading-date {
+		flex-direction: row;
+		align-items: baseline;
+		gap: 10px;
 	}
 
 	.day-heading span {
@@ -6012,11 +6043,19 @@ textarea[aria-invalid='true'] {
 
 	.calendar-day .day-heading {
 		grid-column: 1 / -1;
-		flex-direction: row;
 		align-items: baseline;
-		justify-content: space-between;
 		gap: 10px;
 		padding: 8px 12px;
+	}
+
+	.calendar-day .day-heading-date {
+		flex-direction: row;
+		align-items: baseline;
+		gap: 10px;
+	}
+
+	.calendar-day .day-clear-button {
+		display: none;
 	}
 
 	.calendar-day .day-heading b {
