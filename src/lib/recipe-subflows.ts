@@ -49,6 +49,8 @@ export type EscapeLayerState<
 	shoppingEditActive?: boolean;
 	shoppingNoteEditActive?: boolean;
 	pantryDraft?: TPantryDraft | null;
+	renamingMenuId?: string;
+	menusPanelOpen?: boolean;
 };
 
 export function isRecipeDetailInert(modal: string, editingRecipe: Recipe | null): boolean {
@@ -388,7 +390,9 @@ export function dismissEscapeLayer<TMember = unknown, TPantryDraft = unknown>(
 		| 'shoppingVoice'
 		| 'shoppingEdit'
 		| 'shoppingNoteEdit'
-		| 'pantryDraft';
+		| 'pantryDraft'
+		| 'menuRename'
+		| 'menusPanel';
 	state: EscapeLayerState<TMember, TPantryDraft>;
 } {
 	if (event.key !== 'Escape' || event.defaultPrevented) {
@@ -475,6 +479,24 @@ export function dismissEscapeLayer<TMember = unknown, TPantryDraft = unknown>(
 			state: {
 				...state,
 				pantryDraft: null
+			}
+		};
+	}
+	if (state.renamingMenuId) {
+		return {
+			dismissed: 'menuRename',
+			state: {
+				...state,
+				renamingMenuId: ''
+			}
+		};
+	}
+	if (state.menusPanelOpen) {
+		return {
+			dismissed: 'menusPanel',
+			state: {
+				...state,
+				menusPanelOpen: false
 			}
 		};
 	}
