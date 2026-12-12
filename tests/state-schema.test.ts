@@ -409,3 +409,72 @@ test('shopping store field validates 1..80 trimmed strings, omits blank stores, 
 	};
 	assert.equal(appStateSchema.safeParse(tooLong).success, false);
 });
+
+test('appStateSchema and validateKitchenState accept fractional servings from 0.25 to 10,000 and reject out-of-range values', () => {
+	const base = buildFullNormalizedState();
+	const recipe = {
+		...base.recipes[0],
+		id: 'r-frac',
+		servings: 1.5
+	};
+	const validFractional = {
+		...base,
+		recipes: [recipe],
+		meals: [
+			{
+				id: 'meal-frac',
+				date: '2026-12-10',
+				slot: 'Dinner',
+				recipeId: recipe.id,
+				servings: 0.5,
+				leftoverServings: 0.25
+			}
+		],
+		menus: [
+			{
+				id: 'menu-frac',
+				name: 'Small batch',
+				days: 1,
+				items: [{ dayOffset: 0, slot: 'Dinner', recipeId: recipe.id, servings: 1.5 }]
+			}
+		]
+	};
+
+	const parsed = appStateSchema.safeParse(validFractional);
+	assert.equal(parsed.success, true);
+	if (!parsed.success) return;
+	assert.equal(parsed.data.recipes[0].servings, 1.5);
+	assert.equal(parsed.data.meals[0].servings, 0.5);
+	assert.equal(parsed.data.menus?.[0].items[0].servings, 1.5);
+	assert.equal(isStrictlyNormalizedKitchenState(parsed.data), true);
+	assert.ok(validateKitchenState(parsed.data));
+
+	for (const badServings of [0, -0.5, 0.24, 10_000.5]) {
+		assert.equal(
+			appStateSchema.safeParse({
+				...validFractional,
+				recipes: [{ ...recipe, servings: badServings }]
+			}).success,
+			false
+		);
+		assert.equal(
+			appStateSchema.safeParse({
+				...validFractional,
+				meals: [{ ...validFractional.meals[0], servings: badServings }]
+			}).success,
+			false
+		);
+		assert.equal(
+			appStateSchema.safeParse({
+				...validFractional,
+				menus: [
+					{
+						...validFractional.menus[0],
+						items: [{ dayOffset: 0, slot: 'Dinner', recipeId: recipe.id, servings: badServings }]
+					}
+				]
+			}).success,
+			false
+		);
+	}
+});

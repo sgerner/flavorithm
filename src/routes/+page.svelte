@@ -587,6 +587,7 @@
 		snapshotWorkflowOwner
 	} from '#lib/client-workflows.ts';
 	import {
+		classifyLocalStartupAuthFailure,
 		clearGuestData,
 		clearGuestKitchen,
 		HOUSEHOLD_LOCKED_EDIT_MESSAGE,
@@ -5512,42 +5513,54 @@
 					renewManagedSession(error);
 				} else {
 					const store = safeBrowserStorage('localStorage');
-					const expiredUser = store ? restoreExpiredSessionAccount(store) : null;
-					const cachedUser = store ? readCachedAccount(store) : null;
+					const failureKind = classifyLocalStartupAuthFailure(error);
+					const errorMessage = error instanceof Error ? error.message : '';
 					if (user) {
 						// A transient startup auth failure must not discard an already verified tab identity.
 						// A confirmed 401 has already marked the session expired in request().
-					} else if (expiredUser) {
-						kitchenPersistence?.cancel();
-						clearHouseholdViewState();
-						kitchen = createNewUserState();
-						markKitchenClean();
-						user = expiredUser;
-						syncStatusOwner(true);
-						showStarter = false;
-						kitchenLoaded = true;
-						kitchenSync?.restore(expiredUser);
-						if (online) kitchenSync?.failLoad((error as Error).message);
-						markSessionExpired((error as Error).message, { preserveCoverQueue: true });
-					} else if (cachedUser) {
-						void clearCachedCoversExcept(readCoverUploadQueue(store, cachedUser).ids);
-						kitchenPersistence?.cancel();
-						clearHouseholdViewState();
-						kitchen = createNewUserState();
-						markKitchenClean();
-						user = cachedUser;
-						syncStatusOwner(true);
-						showStarter = false;
-						kitchenLoaded = true;
-						kitchenSync?.restore(cachedUser);
-					} else restoreGuestSession();
+					} else if (failureKind === 'session_expired') {
+						const expiredUser = store ? restoreExpiredSessionAccount(store) : null;
+						if (expiredUser) {
+							kitchenPersistence?.cancel();
+							clearHouseholdViewState();
+							kitchen = createNewUserState();
+							markKitchenClean();
+							user = expiredUser;
+							syncStatusOwner(true);
+							showStarter = false;
+							kitchenLoaded = true;
+							kitchenSync?.restore(expiredUser);
+							if (online) kitchenSync?.failLoad(errorMessage);
+							markSessionExpired(errorMessage || undefined, { preserveCoverQueue: true });
+						} else {
+							restoreGuestSession();
+						}
+					} else {
+						const cachedUser = store ? readCachedAccount(store) : null;
+						if (cachedUser) {
+							void clearCachedCoversExcept(readCoverUploadQueue(store, cachedUser).ids);
+							kitchenPersistence?.cancel();
+							clearHouseholdViewState();
+							kitchen = createNewUserState();
+							markKitchenClean();
+							user = cachedUser;
+							syncStatusOwner(true);
+							showStarter = false;
+							kitchenLoaded = true;
+							hydrateCoverQueueForUser(cachedUser);
+							kitchenSync?.restore(cachedUser);
+							if (online) kitchenSync?.failLoad(errorMessage);
+						} else {
+							restoreGuestSession();
+						}
+					}
 				}
 				syncing = false;
-				notify(
-					managedAuth
-						? 'Your organization session could not be confirmed. Reconnect to continue.'
-						: 'Working locally. Pending edits will retry when you reconnect.'
-				);
+				if (managedAuth) {
+					notify('Your organization session could not be confirmed. Reconnect to continue.');
+				} else if (!sessionExpired) {
+					notify('Working locally. Pending edits will retry when you reconnect.');
+				}
 				if (!managedAuth && !sessionExpired) {
 					resumePendingImportClipAfterHydration(false);
 				}
@@ -17563,8 +17576,8 @@
 							{/if}
 						</div>
 						<p class="backup-replace-warning">
-							Existing recipes, cover photos, pantry items, planned meals, shopping items, and
-							preferences will be overwritten. You can undo right after importing.
+							Existing recipes, cover photos, pantry items, planned meals, shopping items, saved
+							menus, and preferences will be overwritten. You can undo right after importing.
 						</p>
 						<div class="unsynced-exit-actions">
 							<button

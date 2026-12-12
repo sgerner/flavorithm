@@ -18,6 +18,11 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import {
+	discoverTimezoneTestFiles,
+	EXCLUDED_TEST_FILES,
+	NON_UTC_TIMEZONES
+} from '../scripts/run-timezone-tests.mjs';
+import {
 	validateComposePins,
 	validateDockerfilePins,
 	verifyContainerPins
@@ -1962,20 +1967,6 @@ test('verify-github-configs validates live Dependabot and workflow YAML offline 
 	assert.match(automationDoc, /deploy\/skynet\/\*\.sh/);
 });
 
-function collectTestFiles(dir: string, prefix = 'tests'): string[] {
-	const files: string[] = [];
-	for (const entry of readdirSync(dir, { withFileTypes: true })) {
-		const relPath = `${prefix}/${entry.name}`;
-		const fullPath = join(dir, entry.name);
-		if (entry.isDirectory()) {
-			files.push(...collectTestFiles(fullPath, relPath));
-		} else if (entry.isFile() && entry.name.endsWith('.test.ts')) {
-			files.push(relPath);
-		}
-	}
-	return files.sort();
-}
-
 test('CI workflow runs baseline tests in UTC and date-sensitive suites across Pacific/Honolulu, Asia/Tokyo, and Pacific/Kiritimati', () => {
 	const ciDoc = validateWorkflowYaml(
 		readFileSync(ciWorkflowPath, 'utf8'),
@@ -1998,49 +1989,74 @@ test('CI workflow runs baseline tests in UTC and date-sensitive suites across Pa
 		/\bTZ=UTC\s+npm\s+test\b/.test(baselineTestStep.run ?? '');
 	assert.equal(pinsUtc, true, 'Expected baseline npm test step in CI to pin TZ=UTC');
 
-	const nonUtcStep = steps.find(
-		(step) =>
-			(step.run ?? '').includes('npm test --') &&
-			(step.run ?? '').includes('Pacific/Honolulu') &&
-			(step.run ?? '').includes('Asia/Tokyo') &&
-			(step.run ?? '').includes('Pacific/Kiritimati')
-	);
-	assert.ok(
-		nonUtcStep,
-		'Expected CI verify job to run targeted npm test -- step across Pacific/Honolulu, Asia/Tokyo, and Pacific/Kiritimati'
+	const nonUtcStep = steps.find((step) => /\bnpm\s+run\s+test:tz\b/.test(step.run ?? ''));
+	assert.ok(nonUtcStep, 'Expected CI verify job to run npm run test:tz for non-UTC timezones');
+
+	const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as {
+		scripts?: Record<string, string>;
+	};
+	assert.equal(
+		packageJson.scripts?.['test:tz'],
+		'node scripts/run-timezone-tests.mjs',
+		'Expected package.json to wire test:tz to scripts/run-timezone-tests.mjs'
 	);
 
-	const nonUtcRun = nonUtcStep.run ?? '';
-	const dateSensitivePattern =
-		/\b(?:Intl\.DateTimeFormat|toLocaleDateString|expiryStatus|parseCalendarDate)\b/;
-	const metaTestFiles = new Set(['tests/publish-gates.test.ts', 'tests/runner/run-tests.test.ts']);
-	const dateSensitiveSuites = collectTestFiles(resolve('tests')).filter((relPath) => {
-		if (metaTestFiles.has(relPath)) return false;
-		return dateSensitivePattern.test(readFileSync(resolve(relPath), 'utf8'));
-	});
-	assert.ok(
-		dateSensitiveSuites.length > 0,
-		'Expected to discover date-sensitive test suites under tests/'
+	assert.deepEqual(
+		[...NON_UTC_TIMEZONES],
+		['Pacific/Honolulu', 'Asia/Tokyo', 'Pacific/Kiritimati'],
+		'Expected scripts/run-timezone-tests.mjs to test Pacific/Honolulu, Asia/Tokyo, and Pacific/Kiritimati'
 	);
-	for (const suite of dateSensitiveSuites) {
+
+	const discoveredSuites = discoverTimezoneTestFiles();
+	assert.ok(
+		discoveredSuites.length > 0,
+		'Expected dynamic timezone runner to discover date-sensitive test suites under tests/'
+	);
+	for (const excluded of EXCLUDED_TEST_FILES) {
+		assert.equal(
+			discoveredSuites.includes(excluded),
+			false,
+			`Expected dynamic timezone runner to exclude meta-test '${excluded}'`
+		);
+	}
+
+	const requiredDateSensitiveSuites = [
+		'tests/aria-controls.test.ts',
+		'tests/aria-labels.test.ts',
+		'tests/butler-actions.test.ts',
+		'tests/butler.test.ts',
+		'tests/cli-reset-and-exits.test.ts',
+		'tests/client-workflows.test.ts',
+		'tests/domain.test.ts',
+		'tests/form-validation.test.ts',
+		'tests/kitchen-export.test.ts',
+		'tests/kitchen-workflows.test.ts',
+		'tests/pantry-inline-edit.test.ts',
+		'tests/planner.test.ts',
+		'tests/recipe-collection.test.ts',
+		'tests/recipe-detail.test.ts',
+		'tests/recipe-import.test.ts'
+	];
+	for (const suite of requiredDateSensitiveSuites) {
 		assert.ok(
-			nonUtcRun.includes(suite),
-			`Expected non-UTC CI timezone step to cover date-sensitive suite '${suite}'`
+			discoveredSuites.includes(suite),
+			`Expected dynamic timezone runner to discover date-sensitive suite '${suite}'`
 		);
 	}
 
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
-	for (const requiredTz of [
+	for (const requiredToken of [
+		'npm run test:tz',
 		'TZ=UTC',
 		'TZ=Pacific/Honolulu',
 		'TZ=Asia/Tokyo',
 		'TZ=Pacific/Kiritimati'
 	]) {
-		assert.ok(agentsDoc.includes(requiredTz), `Expected AGENTS.md to document ${requiredTz}`);
+		assert.ok(agentsDoc.includes(requiredToken), `Expected AGENTS.md to document ${requiredToken}`);
 		assert.ok(
-			automationDoc.includes(requiredTz),
-			`Expected docs/github-automation.md to document ${requiredTz}`
+			automationDoc.includes(requiredToken),
+			`Expected docs/github-automation.md to document ${requiredToken}`
 		);
 	}
 });
@@ -2162,6 +2178,12 @@ test('Dependabot validator enforces YAML validity, schedule policies, tracked ta
 	);
 	assert.doesNotThrow(() => validateDependabotYaml(validCronAndExtraUpstreamOptions));
 
+	const validCustomNpmGroup = liveDependabot.replace(
+		"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+		"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      dev-patches:\n        dependency-type: development\n        patterns: ['*']\n        exclude-patterns: ['prettier*']\n        update-types: [patch]"
+	);
+	assert.doesNotThrow(() => validateDependabotYaml(validCustomNpmGroup));
+
 	const rejectedDependabotMutations: Array<{
 		label: string;
 		yaml: string;
@@ -2249,9 +2271,49 @@ test('Dependabot validator enforces YAML validity, schedule policies, tracked ta
 			label: 'additional wildcard npm group missing prettier* exclusion',
 			yaml: liveDependabot.replace(
 				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
-				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']"
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']\n        update-types: [minor, patch]"
 			),
 			expectedError: /all-dev.*exclude-patterns/
+		},
+		{
+			label: 'custom npm group omitting update-types',
+			yaml: liveDependabot.replace(
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']\n        exclude-patterns: ['prettier*']"
+			),
+			expectedError: /all-dev.*update-types/
+		},
+		{
+			label: 'custom npm group with empty update-types',
+			yaml: liveDependabot.replace(
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']\n        exclude-patterns: ['prettier*']\n        update-types: []"
+			),
+			expectedError: /all-dev.*update-types/
+		},
+		{
+			label: 'custom npm group with non-array update-types',
+			yaml: liveDependabot.replace(
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']\n        exclude-patterns: ['prettier*']\n        update-types: minor"
+			),
+			expectedError: /all-dev.*update-types/
+		},
+		{
+			label: 'custom npm group with major in update-types',
+			yaml: liveDependabot.replace(
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']\n        exclude-patterns: ['prettier*']\n        update-types: [minor, major]"
+			),
+			expectedError: /all-dev.*update-types/
+		},
+		{
+			label: 'custom npm group with unsupported value in update-types',
+			yaml: liveDependabot.replace(
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']\n        exclude-patterns: ['prettier*']\n        update-types: [minor, security]"
+			),
+			expectedError: /all-dev.*update-types/
 		},
 		{
 			label: 'wildcard pattern added to groups.formatters.patterns',
@@ -2376,6 +2438,26 @@ test('workflow validator enforces YAML validity, repo CI security policies, and 
 		)
 	);
 
+	assert.doesNotThrow(() =>
+		validateWorkflowYaml(
+			liveCi.replace(
+				'        run: npm ci --ignore-scripts',
+				'        run: |\n          # Never run npm install here\n          npm ci \\\n            --ignore-scripts=TRUE \\\n            --foreground-scripts=FALSE # trailing npm install comment'
+			),
+			'.github/workflows/ci.yml'
+		)
+	);
+
+	assert.doesNotThrow(() =>
+		validateWorkflowYaml(
+			liveCi.replace(
+				'        run: npm ci --ignore-scripts',
+				'        run: |\n          echo "$(case "${RUNNER_OS:-Linux}" in Linux) npm ci --ignore-scripts;; esac)"'
+			),
+			'.github/workflows/ci.yml'
+		)
+	);
+
 	const rejectedWorkflowMutations: Array<{
 		label: string;
 		yaml: string;
@@ -2452,6 +2534,164 @@ test('workflow validator enforces YAML validity, repo CI security policies, and 
 			label: 'npm ci without --ignore-scripts',
 			yaml: liveCi.replace('run: npm ci --ignore-scripts', 'run: npm ci'),
 			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'npm ci with --no-ignore-scripts overriding --ignore-scripts',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: npm ci --ignore-scripts --no-ignore-scripts'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'npm ci with --ignore-scripts=FALSE',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: npm ci --ignore-scripts --ignore-scripts=FALSE'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'npm ci with --ignore-scripts=0',
+			yaml: liveCi.replace('run: npm ci --ignore-scripts', 'run: npm ci --ignore-scripts=0'),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'npm ci with --foreground-scripts=true',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: npm ci --ignore-scripts --foreground-scripts=true'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'npm ci with --foreground-scripts=TRUE',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: npm ci --ignore-scripts --foreground-scripts=TRUE'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'npm ci with --ignore-scripts placed after -- terminator',
+			yaml: liveCi.replace('run: npm ci --ignore-scripts', 'run: npm ci -- --ignore-scripts'),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'quoted # in double quotes hiding npm install',
+			yaml: liveCi.replace(
+				'        run: npm ci --ignore-scripts',
+				'        run: |\n          env NOTE="a #b" npm install --ignore-scripts'
+			),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'quoted # in single quotes hiding npm ci without --ignore-scripts',
+			yaml: liveCi.replace(
+				'        run: npm ci --ignore-scripts',
+				"        run: |\n          npm --tag 'a #b' ci"
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'escaped # hiding npm install',
+			yaml: liveCi.replace(
+				'        run: npm ci --ignore-scripts',
+				'        run: |\n          npm --tag \\#tag install'
+			),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'double-quoted command substitution hiding npm install',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(npm install)" && npm ci --ignore-scripts'
+			),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'case pattern inside command substitution hiding npm ci without --ignore-scripts',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in x) npm ci;; esac)"'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'case pattern with optional leading paren and alternation inside command substitution',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in (x|y) npm ci;; esac)"'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'case clause without trailing ;; before esac inside command substitution',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in x) npm ci; esac)"'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'case fallthrough terminator ;& inside command substitution hiding npm install',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in a) echo ok;& b) npm install;; esac)"'
+			),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'nested case statements inside command substitution hiding npm ci',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in x) case "$y" in y) npm ci;; esac;; esac)"'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'backtick command substitution hiding npm install',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "`npm install`" && npm ci --ignore-scripts'
+			),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'mixed-case Actions/Checkout missing persist-credentials: false',
+			yaml: liveCi
+				.replace(
+					'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+					'uses: Actions/Checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1'
+				)
+				.replace('        with:\n          persist-credentials: false\n', ''),
+			expectedError: /persist-credentials: false/
+		},
+		{
+			label: 'mixed-case ACTIONS/SETUP-NODE targeting wrong Node major',
+			yaml: liveCi
+				.replace(
+					'uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0',
+					'uses: ACTIONS/SETUP-NODE@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0'
+				)
+				.replace('node-version: 24', 'node-version: 22'),
+			expectedError: /node-version: 24/
+		},
+		{
+			label: 'mixed-case GitHub/CodeQL-Action with mismatched SHA',
+			yaml: liveSecurity.replace(
+				'uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5',
+				'uses: GitHub/CodeQL-Action/analyze@0000000000000000000000000000000000000000 # v4.39.5'
+			),
+			expectedError: /codeql-action.*same commit SHA/
+		},
+		{
+			label: 'uppercase commit SHA in external action',
+			yaml: liveCi.replace(
+				'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+				'uses: actions/checkout@3D3C42E5AAC5BA805825DA76410C181273BA90B1 # v7.0.1'
+			),
+			expectedError: /40-char lowercase commit SHA/
 		},
 		{
 			label: 'needs referencing nonexistent job',

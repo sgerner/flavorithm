@@ -874,7 +874,7 @@ test('all session teardown and household transition handlers clear memoryCache a
 	});
 });
 
-test('offline reload with only queued covers preserves IndexedDB blobs and drains after re-authentication', async () => {
+test('offline reload with only queued covers stays unlocked, preserves IndexedDB blobs, and drains on reconnect', async () => {
 	const fake = createFakeIndexedDb();
 	const queuedCover = await makeJpegCover('#c94a38');
 	const staleCover = await makeJpegCover('#333333');
@@ -908,6 +908,16 @@ test('offline reload with only queued covers preserves IndexedDB blobs and drain
 				const method = init?.method ?? 'GET';
 				if (!onlineMode) {
 					throw new TypeError('Failed to fetch');
+				}
+				if (url.startsWith('/api/auth') && method === 'GET') {
+					return Response.json({
+						user: signedInUser,
+						state: serverState,
+						etag: '"etag-off-cover-1"',
+						authMode: 'local',
+						loginUrl: null,
+						logoutUrl: null
+					});
 				}
 				if (url === '/api/auth' && method === 'POST') {
 					return Response.json({ user: signedInUser });
@@ -945,7 +955,7 @@ test('offline reload with only queued covers preserves IndexedDB blobs and drain
 		try {
 			await flushAsync(60);
 			assert.equal(harness.api.user?.id, signedInUser.id);
-			assert.equal(harness.api.sessionExpired, true);
+			assert.equal(harness.api.sessionExpired, false);
 			assert.deepEqual(Array.from(harness.api.coverPendingIds), [queuedCover.id]);
 			assert.equal(
 				fake.store.has(queuedCover.id),
@@ -958,10 +968,112 @@ test('offline reload with only queued covers preserves IndexedDB blobs and drain
 				'unqueued stale cover blob should be purged'
 			);
 
-			// Reconnect and re-authenticate -> queued cover drains automatically.
+			// Reconnect online -> queued cover drains automatically without forced re-login.
 			onlineMode = true;
 			harness.navigatorStub.onLine = true;
 			harness.api.online = true;
+			await harness.api.reconnectKitchen();
+			await flushAsync(80);
+
+			assert.equal(harness.api.sessionExpired, false);
+			assert.deepEqual(uploadedIds, [queuedCover.id]);
+			assert.deepEqual(Array.from(harness.api.coverPendingIds), []);
+			assert.equal(fake.store.has(queuedCover.id), false);
+		} finally {
+			harness.cleanup();
+		}
+	});
+});
+
+test('confirmed HTTP 401 startup with only queued covers locks session, preserves IndexedDB blobs, and drains after re-authentication', async () => {
+	const fake = createFakeIndexedDb();
+	const queuedCover = await makeJpegCover('#c94a38');
+	const staleCover = await makeJpegCover('#333333');
+	const signedInUser: User = {
+		id: 'cook-401-startup-cover-only',
+		name: 'Morgan',
+		email: 'morgan-401@example.test',
+		householdId: 'home-401-startup-cover-only'
+	};
+	const serverState = createNewUserState();
+	serverState.recipes = [makeRecipe('r-401-startup-cover', queuedCover.path)];
+
+	const seed = makeStorage({
+		'flavorithm-last-account': JSON.stringify(signedInUser)
+	});
+	enqueueCoverUploadIds(seed.storage, signedInUser, [queuedCover.id]);
+
+	await withFakeIndexedDb(fake, async () => {
+		await putCachedCovers(
+			{ [queuedCover.id]: queuedCover.base64, [staleCover.id]: staleCover.base64 },
+			{ persist: true }
+		);
+		let authenticated = false;
+		const uploadedIds: string[] = [];
+
+		const harness = await mountPageHarness({
+			storageSeed: Object.fromEntries(seed.map.entries()),
+			initialOnline: true,
+			fetchImpl: async (input, init) => {
+				const url = String(input);
+				const method = init?.method ?? 'GET';
+				if (url.startsWith('/api/auth') && method === 'GET' && !authenticated) {
+					return Response.json(
+						{ error: 'Authentication required', code: 'session_expired' },
+						{ status: 401 }
+					);
+				}
+				if (url === '/api/auth' && method === 'POST') {
+					authenticated = true;
+					return Response.json({ user: signedInUser });
+				}
+				if (url === '/api/state' && method === 'GET') {
+					return new Response(
+						JSON.stringify({
+							state: serverState,
+							userId: signedInUser.id,
+							householdId: signedInUser.householdId
+						}),
+						{
+							status: 200,
+							headers: { 'content-type': 'application/json', etag: '"etag-401-cover-1"' }
+						}
+					);
+				}
+				if (url === '/api/recipe-covers/missing' && method === 'POST') {
+					return Response.json({
+						missing: uploadedIds.includes(queuedCover.id) ? [] : [queuedCover.id]
+					});
+				}
+				if (url === '/api/recipe-covers' && method === 'POST') {
+					const coverId = new Headers(init?.headers).get('x-flavorithm-cover-id') ?? '';
+					uploadedIds.push(coverId);
+					return Response.json({ image: `/api/recipe-covers/${coverId}` });
+				}
+				if (url.startsWith('/api/connections') || url.startsWith('/api/models')) {
+					return Response.json({ connected: false, accounts: [], providers: [] });
+				}
+				return Response.json({});
+			}
+		});
+
+		try {
+			await flushAsync(60);
+			assert.equal(harness.api.user?.id, signedInUser.id);
+			assert.equal(harness.api.sessionExpired, true);
+			assert.deepEqual(Array.from(harness.api.coverPendingIds), [queuedCover.id]);
+			assert.equal(
+				fake.store.has(queuedCover.id),
+				true,
+				'queued cover blob must survive 401 startup expiry'
+			);
+			assert.equal(
+				fake.store.has(staleCover.id),
+				false,
+				'unqueued stale cover blob should be purged'
+			);
+
+			// Re-authenticate -> queued cover drains automatically.
 			harness.api.authMode = 'login';
 			harness.api.email = signedInUser.email;
 			harness.api.password = 'valid password 123';
