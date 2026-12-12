@@ -13044,6 +13044,24 @@ test('Clear week and Clear day bulk actions preserve cooked meals, reconcile sho
 		api.runToastAction();
 		assert.equal(api.toast, plannerMod.KITCHEN_CHANGED_MESSAGE);
 		assert.equal(api.kitchen.meals.find((m) => m.id === 'm-tue-bowl')?.servings, 6);
+
+		// 6. Bulk clear composes with jumpToDate (#416) and pickRandomPlannerRecipe (#418)
+		api.jumpToDate(nextMonday, fixedNow);
+		assert.deepEqual(
+			api.clearableVisibleWeekEntries.map((entry) => entry.meal.id),
+			['m-next-mon']
+		);
+		api.openRecipePicker({ date: nextMonday, slot: 'Lunch' });
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.clearableVisibleWeekEntries.length, 2);
+		api.clearVisibleWeek(fixedNow);
+		assert.equal(api.clearableVisibleWeekEntries.length, 0);
+		assert.equal(
+			api.kitchen.meals.some((m) => m.id === 'm-mon-pasta'),
+			true
+		);
+		api.runToastAction();
+		assert.equal(api.clearableVisibleWeekEntries.length, 2);
 	} finally {
 		harness.dispose();
 	}
