@@ -7,6 +7,8 @@ import { COVER_PATH, MAX_RECIPES } from './domain.ts';
 import {
 	isHttpsUrl,
 	MAX_RECIPE_SOURCE_URL_LENGTH,
+	MAX_SERVINGS,
+	MIN_SERVINGS,
 	normalizePinnedTags,
 	normalizeSavedRecipeFilters
 } from './recipe-draft.ts';
@@ -244,6 +246,13 @@ export function isLocalSessionExpiredResponse(options: {
 	);
 }
 
+export type LocalStartupAuthFailure = 'session_expired' | 'recover_cached';
+
+/** Classify startup /api/auth?hydrate=1 failures in local auth mode before locking a cached household. */
+export function classifyLocalStartupAuthFailure(error: unknown): LocalStartupAuthFailure {
+	return isRecord(error) && error.status === 401 ? 'session_expired' : 'recover_cached';
+}
+
 export function shouldScheduleAutoSync(options: {
 	user: User | null;
 	sessionExpired: boolean;
@@ -391,7 +400,8 @@ function sanitizeRecipes(value: unknown, fallback: Recipe[]): Recipe[] {
 			rawCookTime !== undefined ? Math.min(100_000 - (prepTime ?? 0), rawCookTime) : undefined;
 		const combinedSubTimes = (prepTime ?? 0) + (cookTime ?? 0);
 		const time = Math.max(clampNumber(raw.time, 0, 100_000, 0), combinedSubTimes);
-		const servings = Math.round(clampNumber(raw.servings, 1, 10_000, 2));
+		const servings =
+			Math.round(clampNumber(raw.servings, MIN_SERVINGS, MAX_SERVINGS, 2) * 100) / 100;
 		const difficulty = clampString(raw.difficulty, 80);
 		const cuisine = clampString(raw.cuisine, 100);
 		const tags = Array.isArray(raw.tags)
@@ -517,9 +527,9 @@ function sanitizeMeals(value: unknown, fallback: Meal[]): Meal[] {
 		const parsedServings = parseFiniteNumber(raw.servings);
 		const servings =
 			recipeId !== undefined
-				? Math.round(clampNumber(raw.servings, 1, 10_000, 2))
+				? Math.round(clampNumber(raw.servings, MIN_SERVINGS, MAX_SERVINGS, 2) * 100) / 100
 				: parsedServings !== undefined
-					? Math.round(Math.min(10_000, Math.max(1, parsedServings)))
+					? Math.round(Math.min(MAX_SERVINGS, Math.max(MIN_SERVINGS, parsedServings)) * 100) / 100
 					: undefined;
 		const completedAt =
 			recipeId !== undefined && typeof raw.completedAt === 'string' && raw.completedAt.trim()
@@ -823,11 +833,8 @@ function sanitizeMenus(value: unknown): MealMenu[] | undefined {
 					: undefined;
 			const rawServings = parseFiniteNumber(rawItem.servings);
 			const servings =
-				rawServings !== undefined &&
-				Number.isInteger(rawServings) &&
-				rawServings >= 1 &&
-				rawServings <= 10_000
-					? rawServings
+				rawServings !== undefined && rawServings >= MIN_SERVINGS && rawServings <= MAX_SERVINGS
+					? Math.round(rawServings * 100) / 100
 					: undefined;
 			if (recipeId !== undefined) {
 				if (servings === undefined) continue;

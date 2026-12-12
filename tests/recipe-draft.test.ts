@@ -426,8 +426,8 @@ test('invalid nutrition values fail validation and flag nutritionInvalid to open
 	}
 });
 
-test('rejects fractional or out-of-range servings and supports whole yields up to 10,000', () => {
-	for (const invalid of [0, -2, 1.5, 2.25, 10_001, Number.NaN, null as unknown as number]) {
+test('rejects out-of-range servings and supports fractional and whole yields from 0.25 to 10,000', () => {
+	for (const invalid of [0, -2, 0.24, 10_001, Number.NaN, null as unknown as number]) {
 		assert.equal(isValidServings(invalid), false);
 		const draft = sampleDraft({ servings: invalid });
 		const result = validateRecipeDraft(draft, { baseline: createDraftBaseline(sampleDraft()) });
@@ -435,7 +435,7 @@ test('rejects fractional or out-of-range servings and supports whole yields up t
 		if (!result.ok) assert.equal(result.nutritionInvalid, false);
 	}
 
-	for (const valid of [1, 24, 25, 100, MAX_SERVINGS]) {
+	for (const valid of [0.25, 0.5, 1, 1.5, 2.25, 24, 25, 100, MAX_SERVINGS]) {
 		assert.equal(isValidServings(valid), true);
 		const draft = sampleDraft({ servings: valid });
 		const baseline = createDraftBaseline(draft);

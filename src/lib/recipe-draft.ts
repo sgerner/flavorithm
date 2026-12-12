@@ -14,6 +14,7 @@ import {
 } from '#lib/recipe-scraper.ts';
 import type { Recipe, RecipeIngredient } from '#lib/types.ts';
 
+export const MIN_SERVINGS = 0.25;
 export const MAX_SERVINGS = 10_000;
 export const MAX_COOKING_TIME = 100_000;
 export const MIN_INGREDIENT_QUANTITY = 0.000001;
@@ -2098,7 +2099,10 @@ export function createDraftBaseline(recipe: RecipeDraftBaseline): RecipeDraftBas
 
 export function isValidServings(value: unknown): value is number {
 	return (
-		typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_SERVINGS
+		typeof value === 'number' &&
+		Number.isFinite(value) &&
+		value >= MIN_SERVINGS &&
+		value <= MAX_SERVINGS
 	);
 }
 
