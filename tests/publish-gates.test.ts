@@ -995,6 +995,12 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 				step.run
 			)
 	);
+	const browserTestIndex = findStepIndex(
+		(step) => typeof step.run === 'string' && /\bnpm run test:browser\b/.test(step.run)
+	);
+	const voiceBrowserTestIndex = findStepIndex(
+		(step) => typeof step.run === 'string' && /\bnpm run test:voice-browser\b/.test(step.run)
+	);
 
 	assert.notEqual(buildIndex, -1, 'expected npm run build step in ci.yml');
 	assert.equal(
@@ -1024,6 +1030,16 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 	assert.ok(
 		containerOidcIndex > containerSsoIndex,
 		'container OIDC smoke must run after container proxy SSO smoke'
+	);
+	assert.notEqual(browserTestIndex, -1, 'expected npm run test:browser step in ci.yml');
+	assert.notEqual(voiceBrowserTestIndex, -1, 'expected npm run test:voice-browser step in ci.yml');
+	assert.ok(
+		browserTestIndex > containerOidcIndex,
+		'headless browser verification must run after container smoke checks'
+	);
+	assert.ok(
+		voiceBrowserTestIndex > containerOidcIndex,
+		'headless voice browser verification must run after container smoke checks'
 	);
 
 	for (const [label, stepIndex] of [
@@ -1067,6 +1083,12 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 	assert.match(smokeDocLine, /\.github\/workflows\/ci\.yml[\s\S]*before `docker build`/);
 	assert.match(ssoDocLine, /\.github\/workflows\/ci\.yml[\s\S]*before `docker build`/);
 	assert.match(dockerDocLine, /\.github\/workflows\/ci\.yml[\s\S]*`FLAVORITHM_SMOKE_URL`/);
+	assert.match(agentsDoc, /`npm run test:browser`/, 'AGENTS.md must document npm run test:browser');
+	assert.match(
+		agentsDoc,
+		/`npm run test:voice-browser`/,
+		'AGENTS.md must document npm run test:voice-browser'
+	);
 
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
 	const ciAutomationParagraph = automationDoc.split(/\r?\n\r?\n/)[1] ?? '';

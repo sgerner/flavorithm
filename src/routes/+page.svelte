@@ -10474,7 +10474,7 @@
 		renameMenuError = '';
 		if (restoreFocus) menusToggleEl?.focus({ preventScroll: true });
 	}
-	function toggleMenusPanel() {
+	function toggleMenusPanel(now: Date = new Date()) {
 		if (menusPanelOpen) {
 			closeMenusPanel();
 			return;
@@ -10491,7 +10491,10 @@
 		renameMenuDraft = '';
 		renameMenuError = '';
 		if (!menuStartDateTouched) {
-			menuStartDateDraft = visibleWeekStart;
+			menuStartDateDraft = defaultPlannerMealDate({
+				weekStart: visibleWeekStart,
+				todayKey: dateKey(now)
+			});
 		}
 		menusPanelOpen = true;
 	}
@@ -10601,9 +10604,13 @@
 		if (!requireActiveHouseholdSession()) return;
 		const safeNow = options?.now ?? new Date();
 		const todayKey = dateKey(safeNow);
+		const defaultMenuStart = defaultPlannerMealDate({
+			weekStart: visibleWeekStart,
+			todayKey
+		});
 		const targetStart = (
 			options?.startDate ??
-			(menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : visibleWeekStart)
+			(menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : defaultMenuStart)
 		).trim();
 		const mode = options?.mode ?? menuApplyMode;
 		commitInlineEdits();
@@ -10769,6 +10776,7 @@
 		const trigger = activeFocusedElement();
 		resetMealDialogState();
 		pickerTab = 'recipes';
+		menuApplyError = '';
 		cancelNutrition();
 		openRecipeDetail(null);
 		if (slotTarget) {
@@ -15897,7 +15905,6 @@
 						{scanBusy}
 						{busy}
 						{voiceBusy}
-						{commitInlineEdits}
 						now={currentCalendarNow()}
 						onSyncCategoryOverflow={syncPantryCategoryOverflow}
 						onAnnounceFilter={announcePantryFilter}
@@ -15907,6 +15914,7 @@
 						onDiscardExpired={discardExpiredPantryItemsHandler}
 						onRemoveItem={removePantryItem}
 						onClearDepleted={clearDepletedPantryItems}
+						onResetFilters={resetPantryFilters}
 						onFreshKitchen={freshKitchen}
 						onScanClick={openPantryPhotoScan}
 						onDictate={dictate}
@@ -16027,10 +16035,14 @@
 					</div>
 					{#if menusPanelOpen}
 						{@const savedMenus = kitchen.menus ?? []}
+						{@const defaultMenuStart = defaultPlannerMealDate({
+							weekStart: visibleWeekStart,
+							todayKey
+						})}
 						{@const effectiveMenuStart =
-							menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : visibleWeekStart}
+							menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : defaultMenuStart}
 						{@const applyButtonLabel =
-							effectiveMenuStart === visibleWeekStart ? 'Apply to week' : 'Apply menu'}
+							effectiveMenuStart === defaultMenuStart ? 'Apply to week' : 'Apply menu'}
 						<section
 							id="planner-menus-panel"
 							class="menus-panel"
@@ -16123,7 +16135,7 @@
 												menuApplyError = '';
 											}}
 										/>
-										{#if menuStartDateTouched && effectiveMenuStart !== visibleWeekStart}
+										{#if menuStartDateTouched && effectiveMenuStart !== defaultMenuStart}
 											<button
 												type="button"
 												class="text-button"
@@ -16132,10 +16144,13 @@
 													target: '#menu-apply-start-date'
 												}}
 												onclick={() => {
-													menuStartDateDraft = visibleWeekStart;
+													menuStartDateDraft = defaultMenuStart;
 													menuStartDateTouched = false;
 													menuApplyError = '';
-												}}>Use visible week</button
+												}}
+												>{defaultMenuStart === visibleWeekStart
+													? 'Use visible week'
+													: 'Use today'}</button
 											>
 										{/if}
 									</div>
@@ -16692,7 +16707,6 @@
 							(voice.busy || voice.retained || Boolean(voice.error))}
 						{voiceSession}
 						{commitInlineEdits}
-						{notify}
 						onAnnounceFilter={announceShoppingFilter}
 						onExportList={exportList}
 						onDictateShopping={dictateShopping}
@@ -18530,6 +18544,7 @@
 						class:active={pickerTab === 'recipes'}
 						onclick={() => {
 							pickerTab = 'recipes';
+							menuApplyError = '';
 						}}>Recipes</button
 					>
 					<button
@@ -18539,6 +18554,7 @@
 						class:active={pickerTab === 'menus'}
 						onclick={() => {
 							pickerTab = 'menus';
+							menuApplyError = '';
 						}}>Saved menus ({pickerSavedMenus.length})</button
 					>
 				</div>
@@ -18557,6 +18573,7 @@
 								class:active={menuApplyMode === 'keep'}
 								onclick={() => {
 									menuApplyMode = 'keep';
+									menuApplyError = '';
 								}}>Keep existing</button
 							>
 							<button
@@ -18566,10 +18583,14 @@
 								class:active={menuApplyMode === 'replace'}
 								onclick={() => {
 									menuApplyMode = 'replace';
+									menuApplyError = '';
 								}}>Replace slots</button
 							>
 						</div>
 					</div>
+					{#if menuApplyError}
+						<p class="error" role="alert">{menuApplyError}</p>
+					{/if}
 					<div class="picker-menus-list">
 						{#each pickerSavedMenus as menu (menu.id)}
 							<button
@@ -19053,173 +19074,6 @@
 		min-height: 44px;
 		min-width: 44px;
 	}
-	.pantry-row-actions {
-		display: flex;
-		align-items: center;
-		justify-content: flex-end;
-		gap: 4px;
-	}
-	.pantry-edit-button {
-		padding: 6px 8px;
-		font-size: 14px;
-	}
-	.pantry-remove-button {
-		display: grid;
-		place-items: center;
-		width: 36px;
-		height: 36px;
-	}
-	.pantry-edit-form {
-		display: flex;
-		flex-direction: column;
-		gap: 12px;
-		width: 100%;
-	}
-	.pantry-edit-header {
-		display: flex;
-		align-items: flex-end;
-		justify-content: space-between;
-		gap: 10px;
-		flex-wrap: wrap;
-	}
-	.pantry-edit-name-wrap {
-		display: flex;
-		align-items: flex-end;
-		gap: 12px;
-		flex: 1 1 240px;
-		min-width: 0;
-	}
-	.pantry-name-field {
-		flex: 1 1 180px;
-	}
-	.pantry-name-input {
-		font-weight: 500;
-	}
-	.pantry-edit-actions {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		margin-left: auto;
-	}
-	.pantry-done-button,
-	.pantry-cancel-button {
-		min-height: 38px;
-		padding: 7px 12px;
-		font-size: 14px;
-	}
-	.pantry-edit-fields {
-		display: grid;
-		grid-template-columns: minmax(90px, 0.8fr) minmax(100px, 1fr) minmax(130px, 1.2fr) minmax(
-				140px,
-				1.2fr
-			);
-		gap: 10px;
-	}
-	.pantry-field {
-		display: flex;
-		flex-direction: column;
-		align-items: stretch;
-		gap: 4px;
-		min-width: 0;
-		font-size: 12px;
-		font-weight: 500;
-		color: var(--muted);
-	}
-	.filtered-pantry-empty {
-		padding: 32px 12px;
-	}
-	.shopping-edit-form {
-		display: contents;
-	}
-	.shopping-item-edit {
-		min-width: 100px;
-		flex: 1 1 180px;
-		display: flex;
-		flex-direction: column;
-		gap: 3px;
-	}
-	input.shopping-name {
-		width: 100%;
-		min-width: 0;
-		min-height: 44px;
-		padding: 7px 5px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		font-size: 16px;
-		font-weight: 500;
-	}
-	.shopping-filter-bar {
-		display: flex;
-		align-items: center;
-		flex-wrap: wrap;
-		gap: 8px;
-		margin: 0 0 6px;
-		min-width: 0;
-	}
-	.shopping-scope-controls {
-		display: flex;
-		align-items: center;
-		flex: 1 1 180px;
-		gap: 8px;
-		min-width: 0;
-		max-width: 100%;
-	}
-	.shopping-source-select {
-		flex: 0 1 210px;
-		width: auto;
-		min-height: 44px;
-		min-width: 130px;
-		max-width: 100%;
-		padding: 8px 28px 8px 10px;
-		border: 1px solid var(--control-border);
-		background: var(--surface);
-		color: var(--ink);
-		font-size: 13px;
-		text-overflow: ellipsis;
-	}
-	.shopping-clear-scope {
-		margin-left: auto;
-		min-height: 44px;
-		min-width: 44px;
-		padding: 8px 4px;
-		font-size: 13px;
-		color: var(--muted);
-		white-space: nowrap;
-	}
-	.shopping-clear-scope:hover:not(:disabled),
-	.shopping-clear-scope:focus-visible {
-		color: var(--ink);
-		text-decoration: underline;
-		text-underline-offset: 2px;
-	}
-	.shopping-clear-scope:disabled {
-		opacity: 0.55;
-		cursor: not-allowed;
-	}
-	.shopping-source {
-		padding-left: 5px;
-		color: var(--muted);
-		font-size: 12px;
-		line-height: 1.5;
-		overflow-wrap: anywhere;
-	}
-	.shopping-dish-link {
-		display: inline;
-		padding: 1px 0;
-		border: 0;
-		background: transparent;
-		color: inherit;
-		font: inherit;
-		text-align: left;
-		text-decoration: underline;
-		text-underline-offset: 2px;
-		cursor: pointer;
-		overflow-wrap: anywhere;
-	}
-	.shopping-dish-link:hover,
-	.shopping-dish-link:focus-visible {
-		color: var(--ink);
-	}
 	.calendar-meal-actions {
 		min-height: 34px;
 		display: flex;
@@ -19369,131 +19223,6 @@
 		margin: -12px 0 22px;
 	}
 	@media (max-width: 650px) {
-		.pantry-controls {
-			gap: 8px;
-			margin: 12px 0 6px;
-		}
-		.pantry-filter-bar {
-			flex-direction: column;
-			align-items: stretch;
-			gap: 8px;
-		}
-		.pantry-search {
-			flex: 0 0 auto;
-			max-width: none;
-			width: 100%;
-		}
-		.pantry-sort {
-			width: 100%;
-			justify-content: space-between;
-		}
-		.pantry-sort-select {
-			flex: 1 1 auto;
-			min-height: 44px;
-			min-width: 44px;
-			font-size: 16px;
-		}
-		.pantry-status-bars {
-			flex-direction: column;
-			align-items: stretch;
-			gap: 8px;
-		}
-		.pantry-section-heading :global(.pantry-section-toggle) {
-			min-height: 44px;
-			padding: 10px 8px;
-		}
-		.ingredient-meta {
-			flex-direction: row;
-			flex-wrap: wrap;
-			align-items: center;
-			gap: 3px 7px;
-		}
-		.pantry-amount {
-			font-size: 13px;
-			color: var(--ink);
-			white-space: nowrap;
-		}
-		.pantry-expiry {
-			flex-direction: row;
-			align-items: center;
-			flex-wrap: wrap;
-			gap: 5px;
-		}
-		.pantry-expiry::before {
-			content: '·';
-			color: var(--muted);
-			font-size: 12px;
-		}
-		.use-first,
-		.restock-item {
-			min-height: 44px;
-			min-width: 44px;
-			padding: 6px 4px;
-		}
-		.pantry-row-actions {
-			gap: 2px;
-		}
-		.pantry-edit-button,
-		.pantry-done-button,
-		.pantry-cancel-button {
-			min-width: 44px;
-			min-height: 44px;
-			padding: 8px 10px;
-		}
-		.pantry-remove-button {
-			width: 44px;
-			min-width: 44px;
-			height: 44px;
-			min-height: 44px;
-		}
-		.pantry-edit-header {
-			align-items: stretch;
-		}
-		.pantry-edit-name-wrap {
-			flex-basis: 100%;
-		}
-		.pantry-edit-actions {
-			margin-left: 0;
-			justify-content: flex-end;
-			width: 100%;
-		}
-		.pantry-name-input {
-			min-height: 44px;
-			padding: 8px;
-			font-size: 16px;
-		}
-		.pantry-edit-fields {
-			grid-template-columns: repeat(2, minmax(0, 1fr));
-			gap: 8px 10px;
-		}
-		.shopping-filter-bar {
-			flex-direction: column;
-			align-items: stretch;
-			gap: 8px;
-			margin: 0 0 4px;
-		}
-		.shopping-scope-controls {
-			width: 100%;
-		}
-		.shopping-source-select {
-			flex: 1 1 0;
-			width: 0;
-			min-width: 0;
-			max-width: 100%;
-			min-height: 44px;
-			font-size: 16px;
-		}
-		.shopping-row {
-			flex-wrap: wrap;
-			align-items: center;
-		}
-		.shopping-item-edit {
-			flex-basis: calc(100% - 66px);
-		}
-		.shopping-quantity {
-			flex: 1 1 auto;
-			margin-left: 44px !important;
-		}
 		.cooked-history-row {
 			grid-template-columns: 46px minmax(0, 1fr);
 			gap: 8px 10px;
@@ -19508,43 +19237,6 @@
 		}
 	}
 	@media (pointer: coarse) {
-		.use-first,
-		.restock-item {
-			min-height: 44px;
-			min-width: 44px;
-			padding: 6px 4px;
-		}
-		.pantry-edit-button,
-		.pantry-done-button,
-		.pantry-cancel-button {
-			min-width: 44px;
-			min-height: 44px;
-			padding: 8px 10px;
-		}
-		.pantry-remove-button {
-			width: 44px;
-			min-width: 44px;
-			height: 44px;
-			min-height: 44px;
-		}
-		.pantry-sort-select,
-		.shopping-source-select,
-		.pantry-name-input {
-			min-height: 44px;
-			padding: 8px;
-			font-size: 16px;
-		}
-		.shopping-clear-scope {
-			min-width: 44px;
-			min-height: 44px;
-		}
-		.shopping-dish-link {
-			display: inline-flex;
-			align-items: center;
-			min-width: 44px;
-			min-height: 44px;
-			padding: 6px 2px;
-		}
 		.calendar-meal-actions .text-button {
 			min-width: 44px;
 			min-height: 44px;
