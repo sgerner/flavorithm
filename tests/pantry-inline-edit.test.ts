@@ -1293,6 +1293,14 @@ test('pantry stepper and stock toggle run a single location grouping pass and pr
 			'expected stock toggle not to invoke sortPantryItems when grouped by location'
 		);
 
+		// Unit-aware stepping preserves monotonic restock baseline and storage location under location grouping
+		const riceStep = workflowsMod.pantryQuantityStep('cups', 2);
+		assert.equal(riceStep, 0.25);
+		await api.adjustPantryQuantity(api.kitchen.pantry[2]!, -riceStep);
+		assert.equal(api.kitchen.pantry[2]?.quantity, 1.75);
+		assert.equal(api.kitchen.pantry[2]?.restockQuantity, 2);
+		assert.equal(api.kitchen.pantry[2]?.location, 'Pantry');
+
 		// Restore milk and verify focus handoff when stock toggle hides a row under active location + stock filters
 		await api.togglePantryStock(api.kitchen.pantry[0]!);
 		api.pantryLocation = 'Fridge';
@@ -1447,4 +1455,9 @@ test('PantryView reuses parent-provided location derivations without re-sorting 
 	assert.equal(sortCalls, 0);
 	assert.equal(listLocationCalls, 0);
 	assert.equal(sharedBody, standaloneBody);
+	assert.match(
+		standaloneBody,
+		/data-pantry-dec="p-rice"[^>]*aria-label="Decrease Jasmine rice by 0\.25 cups, 2 cups"[^>]*title="Decrease Jasmine rice by 0\.25 cups, 2 cups"/
+	);
+	assert.match(standaloneBody, /<span class="location-badge[^"]*">Pantry<\/span>/);
 });
