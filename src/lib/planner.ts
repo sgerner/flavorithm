@@ -1201,6 +1201,30 @@ export function renameMenuInState(
 	};
 }
 
+export type MenuDeleteUndoSnapshot = {
+	menu: MealMenu;
+	index: number;
+};
+
+export type UndoDeletedMenuResult =
+	| { ok: true; state: AppState; menu: MealMenu }
+	| { ok: false; reason: 'invalid' | 'duplicate' | 'capacity'; error: string };
+
+function cloneMealMenu(menu: MealMenu): MealMenu {
+	return {
+		id: menu.id,
+		name: menu.name,
+		days: menu.days,
+		items: menu.items.map((item) => ({
+			dayOffset: item.dayOffset,
+			slot: item.slot,
+			...(item.recipeId !== undefined ? { recipeId: item.recipeId } : {}),
+			...(item.servings !== undefined ? { servings: item.servings } : {}),
+			...(item.note !== undefined ? { note: item.note } : {})
+		}))
+	};
+}
+
 /** Delete a saved menu from AppState, omitting `menus` when the collection becomes empty. */
 export function deleteMenuFromState(state: AppState, menuId: string): AppState {
 	if (!state.menus?.length) return state;
@@ -1213,6 +1237,62 @@ export function deleteMenuFromState(state: AppState, menuId: string): AppState {
 	return { ...state, menus: nextMenus };
 }
 
+/** Delete a saved menu and capture a reversible snapshot with its original list index. */
+export function deleteMenuWithUndo(
+	state: AppState,
+	menuId: string
+): { state: AppState; undoSnapshot: MenuDeleteUndoSnapshot | null } {
+	const existing = state.menus ?? [];
+	const index = existing.findIndex((menu) => menu.id === menuId);
+	if (index < 0) return { state, undoSnapshot: null };
+	return {
+		state: deleteMenuFromState(state, menuId),
+		undoSnapshot: {
+			menu: cloneMealMenu(existing[index]!),
+			index
+		}
+	};
+}
+
+/** Restore a deleted saved menu at its prior index when capacity allows and its ID is still absent. */
+export function undoDeletedMenu(
+	state: AppState,
+	snapshot: MenuDeleteUndoSnapshot | null | undefined,
+	maxMenus = MAX_MENUS
+): UndoDeletedMenuResult {
+	if (!snapshot || !snapshot.menu || !snapshot.menu.id) {
+		return {
+			ok: false,
+			reason: 'invalid',
+			error: 'Could not restore the deleted menu.'
+		};
+	}
+	const existing = state.menus ?? [];
+	if (existing.some((menu) => menu.id === snapshot.menu.id)) {
+		return {
+			ok: false,
+			reason: 'duplicate',
+			error: `Menu “${snapshot.menu.name}” already exists.`
+		};
+	}
+	if (existing.length >= maxMenus) {
+		return {
+			ok: false,
+			reason: 'capacity',
+			error: `Cannot restore “${snapshot.menu.name}”: you already have ${maxMenus} saved menus.`
+		};
+	}
+	const restoredMenu = cloneMealMenu(snapshot.menu);
+	const insertIndex = Math.max(0, Math.min(snapshot.index, existing.length));
+	const nextMenus = existing.slice();
+	nextMenus.splice(insertIndex, 0, restoredMenu);
+	return {
+		ok: true,
+		state: { ...state, menus: nextMenus },
+		menu: restoredMenu
+	};
+}
+
 /** Restore a deleted saved menu into AppState at its prior index while enforcing MAX_MENUS. */
 export function restoreMenuToState(
 	state: AppState,
@@ -1223,10 +1303,7 @@ export function restoreMenuToState(
 	if (existing.some((item) => item.id === menu.id)) {
 		return { ok: true, state };
 	}
-	const clonedMenu: MealMenu = {
-		...menu,
-		items: menu.items.map((item) => ({ ...item }))
-	};
+	const clonedMenu = cloneMealMenu(menu);
 	const saved = saveMenuToState(state, clonedMenu);
 	if (!saved.ok) return saved;
 	if (index === undefined || !Number.isInteger(index) || index < 0 || index >= existing.length) {
@@ -1242,7 +1319,6 @@ export function restoreMenuToState(
 		}
 	};
 }
-
 /** Check whether applying a menu fits within MAX_MEALS after accounting for any replaced meals. */
 export function hasMenuApplyCapacity(
 	currentMealCount: number,
