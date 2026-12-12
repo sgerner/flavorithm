@@ -500,11 +500,21 @@ function sanitizePantryDeduction(value: unknown): PantryDeduction | null {
 	const pantryId = typeof value.pantryId === 'string' ? value.pantryId.slice(0, 100) : '';
 	const name = typeof value.name === 'string' ? value.name.trim().slice(0, 200) : '';
 	if (!pantryId || !name) return null;
+	const category =
+		typeof value.category === 'string' && value.category.trim()
+			? value.category.trim().slice(0, 100)
+			: undefined;
+	const expires =
+		typeof value.expires === 'string' && value.expires.trim()
+			? value.expires.trim().slice(0, 50)
+			: undefined;
 	return {
 		pantryId,
 		name,
 		quantity: clampNumber(value.quantity, 0, 1_000_000, 0),
-		unit: clampString(value.unit, 40)
+		unit: clampString(value.unit, 40),
+		...(category !== undefined ? { category } : {}),
+		...(expires !== undefined ? { expires } : {})
 	};
 }
 
