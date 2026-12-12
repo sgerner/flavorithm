@@ -12641,6 +12641,41 @@ test('reusable menus capture visible week, apply with keep/replace/guards, and u
 	const deleted = plannerMod.deleteMenuFromState(renamed.state, 'menu-weeknights');
 	assert.equal('menus' in deleted, false);
 
+	// Restore deleted menu preserves original index, idempotency, and MAX_MENUS capacity
+	const secondMenu = { ...captured.menu, id: 'menu-second', name: 'Sunday Prep' };
+	const twoMenusState = plannerMod.saveMenuToState(renamed.state, secondMenu);
+	assert.equal(twoMenusState.ok, true);
+	if (!twoMenusState.ok) return;
+	const afterFirstDeleted = plannerMod.deleteMenuFromState(twoMenusState.state, 'menu-weeknights');
+	assert.deepEqual(
+		afterFirstDeleted.menus?.map((m) => m.id),
+		['menu-second']
+	);
+	const restoredFirst = plannerMod.restoreMenuToState(afterFirstDeleted, renamed.menu, 0);
+	assert.equal(restoredFirst.ok, true);
+	if (!restoredFirst.ok) return;
+	assert.deepEqual(
+		restoredFirst.state.menus?.map((m) => m.id),
+		['menu-weeknights', 'menu-second']
+	);
+	// Idempotent when menu id is already present
+	const restoredAgain = plannerMod.restoreMenuToState(restoredFirst.state, renamed.menu, 0);
+	assert.equal(restoredAgain.ok, true);
+	if (!restoredAgain.ok) return;
+	assert.equal(restoredAgain.state.menus?.length, 2);
+	// Enforces MAX_MENUS if another household member filled capacity before Undo
+	const fullMenus = Array.from({ length: plannerMod.MAX_MENUS }, (_, i) => ({
+		...captured.menu,
+		id: `menu-cap-${i}`,
+		name: `Menu ${i}`
+	}));
+	const atCapacityRestore = plannerMod.restoreMenuToState(
+		{ ...baseState, menus: fullMenus },
+		renamed.menu,
+		0
+	);
+	assert.equal(atCapacityRestore.ok, false);
+
 	// Apply with keep mode vs replace mode and active shopping scope refresh
 	const targetWeekStart = '2026-12-14';
 	const existingMeal = {
