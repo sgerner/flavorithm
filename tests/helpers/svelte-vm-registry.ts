@@ -48,6 +48,10 @@ import * as voiceControllerMod from '../../src/lib/voice-controller.ts';
 
 export const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const nodeRequire = createRequire(import.meta.url);
+const svelteInitOperationsPath = path.resolve(
+	repoRoot,
+	'node_modules/svelte/src/internal/init-operations.js'
+);
 
 export interface SvelteClientRuntime {
 	effect_root: (fn: () => void | (() => void)) => () => void;
@@ -71,7 +75,7 @@ export const svelteClientIndex = nodeRequire(
 ) as typeof import('svelte');
 
 export function initSvelteDomOperations(): void {
-	nodeRequire('svelte/internal/init-operations');
+	nodeRequire(svelteInitOperationsPath);
 }
 
 export type SvelteVmMode = 'server' | 'client-script' | 'client-dom';
@@ -288,7 +292,7 @@ export function evaluateCommonJsModule<TExports extends Record<string, any> = Re
 							id === 'svelte/internal/init-operations' &&
 							!Object.prototype.hasOwnProperty.call(mergedAllowlist, id)
 						) {
-							return nodeRequire('svelte/internal/init-operations');
+							return nodeRequire(svelteInitOperationsPath);
 						}
 						return strictRequire(id);
 					}

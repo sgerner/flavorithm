@@ -1191,6 +1191,9 @@ class MiniDocument extends MiniNode {
 	createDocumentFragment() {
 		return new MiniFragment(this);
 	}
+	importNode<T extends MiniNode>(node: T, deep = false): T {
+		return node.cloneNode(deep) as T;
+	}
 	querySelector(sel: string) {
 		return this.documentElement.querySelector(sel);
 	}
