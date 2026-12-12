@@ -368,6 +368,48 @@ test('menus schema validates optional menus, fast-path parity, duplicate ids, an
 	assert.equal(appStateSchema.safeParse(missingServings).success, false);
 });
 
+test('shopping store field validates 1..80 trimmed strings, omits blank stores, and preserves fast-path parity', () => {
+	const base = buildFullNormalizedState();
+	const withStore: AppState = {
+		...base,
+		shopping: [
+			{
+				...base.shopping[0]!,
+				store: 'Costco'
+			},
+			base.shopping[1]!
+		]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(withStore), true);
+	const fastParsed = appStateSchema.safeParse(withStore);
+	assert.equal(fastParsed.success, true);
+	if (!fastParsed.success) return;
+	assert.equal(fastParsed.data.shopping[0]?.store, 'Costco');
+	assert.equal('store' in (fastParsed.data.shopping[1] ?? {}), false);
+
+	// Trimming and blank-omission on slow Zod path
+	const untrimmed = {
+		...base,
+		shopping: [
+			{ ...base.shopping[0]!, store: "  Trader Joe's  " },
+			{ ...base.shopping[1]!, store: '   ' }
+		]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(untrimmed), false);
+	const normalized = appStateSchema.safeParse(untrimmed);
+	assert.equal(normalized.success, true);
+	if (!normalized.success) return;
+	assert.equal(normalized.data.shopping[0]?.store, "Trader Joe's");
+	assert.equal('store' in (normalized.data.shopping[1] ?? {}), false);
+
+	// > 80 chars rejected
+	const tooLong = {
+		...base,
+		shopping: [{ ...base.shopping[0]!, store: 'S'.repeat(81) }]
+	};
+	assert.equal(appStateSchema.safeParse(tooLong).success, false);
+});
+
 test('savedFilters schema validates, normalizes, enforces fast-path parity, and rejects invalid values or > 20 entries', () => {
 	const base = buildFullNormalizedState();
 	const withSavedFilters: AppState = {

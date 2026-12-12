@@ -897,7 +897,7 @@ test('SHOPPING_SORT_OPTIONS and ShoppingView SSR render search input, sort selec
 		/class="text-button shopping-transfer"[^>]*>Put all 1 purchased item in my pantry/
 	);
 	assert.equal(zeroMatchHtml.includes('shopping-complete'), false);
-	assert.equal(zeroMatchHtml.includes('All '), false);
+	assert.doesNotMatch(zeroMatchHtml, /All \d+ items? purchased/);
 
 	// 2b. Zero-match query combined with additional filters renders both Reset all filters and Clear search
 	const multiFilterEmptyHtml = render(ShoppingViewServer, {
@@ -1142,6 +1142,110 @@ test('adjustPantryItemQuantity and togglePantryItemStock clamp quantities, prese
 	assert.equal(toggledDefault[2]?.sample, undefined);
 });
 
+test('adjustPantryItemQuantity and togglePantryItemStock clear expired dates on 0-to-positive refill while preserving non-expired dates, positive-stock dates, and monotonic restock baselines', () => {
+	const now = new Date(2026, 11, 10, 12, 0, 0);
+	const initial: Ingredient[] = [
+		{
+			id: 'milk-depleted-expired',
+			name: 'Milk',
+			quantity: 0,
+			unit: 'carton',
+			category: 'Dairy & eggs',
+			restockQuantity: 2,
+			expires: '2026-12-05'
+		},
+		{
+			id: 'yogurt-depleted-future',
+			name: 'Yogurt',
+			quantity: 0,
+			unit: 'tub',
+			category: 'Dairy & eggs',
+			restockQuantity: 1,
+			expires: '2026-12-15'
+		},
+		{
+			id: 'cream-depleted-today',
+			name: 'Heavy cream',
+			quantity: 0,
+			unit: 'cup',
+			category: 'Dairy & eggs',
+			restockQuantity: 1,
+			expires: '2026-12-10'
+		},
+		{
+			id: 'cheese-instock-expired',
+			name: 'Cheddar',
+			quantity: 1,
+			unit: 'block',
+			category: 'Dairy & eggs',
+			expires: '2026-12-01'
+		},
+		{
+			id: 'broth-depleted-expired-cup',
+			name: 'Broth',
+			quantity: 0,
+			unit: 'cup',
+			category: 'Soups & stocks',
+			restockQuantity: 2,
+			expires: '2026-12-01'
+		}
+	];
+
+	// 0 -> >0 via plus stepper clears past expires date while preserving monotonic restockQuantity
+	const incExpired = adjustPantryItemQuantity(initial, 'milk-depleted-expired', 1, now);
+	assert.equal(incExpired[0]?.quantity, 1);
+	assert.equal(incExpired[0]?.restockQuantity, 2);
+	assert.equal('expires' in (incExpired[0] ?? {}), false);
+	assert.equal(incExpired[0]?.expires, undefined);
+
+	// 0 -> >0 via unit-aware fractional step (0.25 cup) clears past expires date and preserves baseline
+	const incExpiredCup = adjustPantryItemQuantity(
+		initial,
+		'broth-depleted-expired-cup',
+		workflowsMod.pantryQuantityStep('cup', 0),
+		now
+	);
+	assert.equal(incExpiredCup[4]?.quantity, 0.25);
+	assert.equal(incExpiredCup[4]?.restockQuantity, 2);
+	assert.equal('expires' in (incExpiredCup[4] ?? {}), false);
+	assert.equal(incExpiredCup[4]?.expires, undefined);
+
+	// 0 -> >0 via stock toggle clears past expires date and restores restockQuantity
+	const toggleExpired = togglePantryItemStock(initial, 'milk-depleted-expired', now);
+	assert.equal(toggleExpired[0]?.quantity, 2);
+	assert.equal(toggleExpired[0]?.restockQuantity, 2);
+	assert.equal('expires' in (toggleExpired[0] ?? {}), false);
+	assert.equal(toggleExpired[0]?.expires, undefined);
+
+	// 0 -> >0 with future expires date preserves expires for both helpers
+	const incFuture = adjustPantryItemQuantity(initial, 'yogurt-depleted-future', 1, now);
+	assert.equal(incFuture[1]?.quantity, 1);
+	assert.equal(incFuture[1]?.expires, '2026-12-15');
+
+	const toggleFuture = togglePantryItemStock(initial, 'yogurt-depleted-future', now);
+	assert.equal(toggleFuture[1]?.quantity, 1);
+	assert.equal(toggleFuture[1]?.expires, '2026-12-15');
+
+	// 0 -> >0 with today's expires date (status 'soon', not 'expired') preserves expires
+	const toggleToday = togglePantryItemStock(initial, 'cream-depleted-today', now);
+	assert.equal(toggleToday[2]?.quantity, 1);
+	assert.equal(toggleToday[2]?.expires, '2026-12-10');
+
+	// >0 -> >0 increment on an already in-stock expired item preserves expires
+	const incAlreadyInStock = adjustPantryItemQuantity(initial, 'cheese-instock-expired', 1, now);
+	assert.equal(incAlreadyInStock[3]?.quantity, 2);
+	assert.equal(incAlreadyInStock[3]?.expires, '2026-12-01');
+
+	// >0 -> 0 depletion via stepper and stock toggle preserves expires
+	const decToZero = adjustPantryItemQuantity(initial, 'cheese-instock-expired', -1, now);
+	assert.equal(decToZero[3]?.quantity, 0);
+	assert.equal(decToZero[3]?.expires, '2026-12-01');
+
+	const toggleToZero = togglePantryItemStock(initial, 'cheese-instock-expired', now);
+	assert.equal(toggleToZero[3]?.quantity, 0);
+	assert.equal(toggleToZero[3]?.expires, '2026-12-01');
+});
+
 test('unit-aware inline stepping preserves monotonic baselines across starter staples, bulk items, restock, and explicit edits', () => {
 	let pantry: Ingredient[] = [
 		{ id: 'oil', name: 'olive oil', quantity: 0.5, unit: 'cup', category: 'Oils & condiments' },
@@ -1373,4 +1477,87 @@ test('pantryFocusSelectors supports dec, inc, and stock-toggle and PantryView SS
 		html,
 		/data-pantry-stock-toggle="eggs-out"[^>]*aria-pressed="false"[^>]*aria-label="Out of stock Eggs, 0 dozen"[^>]*>Out of stock<\/button>/
 	);
+});
+
+test('addQuickShoppingItems attaches normalized store and ShoppingView SSR renders store rail, badges, and store-scoped transfer', () => {
+	const shopping: AppState['shopping'] = [];
+	const quickRes = listEditorsMod.addQuickShoppingItems(
+		shopping,
+		'2 bags rolled oats',
+		false,
+		'  Costco  '
+	);
+	assert.equal(quickRes.cleared, true);
+	assert.equal(shopping.length, 1);
+	assert.equal(shopping[0]?.store, 'Costco');
+
+	const switched = listEditorsMod.switchShoppingDraft(shopping, '', null, shopping[0]!);
+	assert.equal(switched.draft.store, 'Costco');
+
+	const ShoppingViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ShoppingView.svelte'),
+			'src/lib/components/ShoppingView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/kitchen-workflows.ts': workflowsMod,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/planner.ts': plannerMod
+		},
+		{},
+		'ShoppingView.svelte'
+	);
+
+	const kitchen = dataMod.createInitialState();
+	kitchen.shopping = [
+		{ id: 'c1', name: 'Olive oil', quantity: 1, unit: 'bottle', checked: false, store: 'Costco' },
+		{ id: 'c2', name: 'Greek yogurt', quantity: 1, unit: 'tub', checked: true, store: 'costco' },
+		{
+			id: 'tj1',
+			name: 'Sourdough',
+			quantity: 1,
+			unit: 'loaf',
+			checked: false,
+			store: "Trader Joe's"
+		},
+		{ id: 'u1', name: 'Lemons', quantity: 3, unit: 'piece', checked: false }
+	];
+
+	const html = render(ShoppingViewServer, {
+		props: {
+			kitchen,
+			shoppingStoreFilter: 'costco',
+			quickAddStore: 'Costco',
+			voiceBusy: false,
+			commitInlineEdits: () => {},
+			onExportList: () => {},
+			onDictateShopping: () => {},
+			onMovePurchasedToPantry: () => {},
+			onBrowseRecipes: () => {},
+			onAddQuickItem: () => {},
+			onRemoveItem: () => {},
+			onStartEdit: () => {},
+			onFinishEdit: () => {},
+			onCancelEdit: () => {},
+			onStartEditNote: () => {},
+			onFinishEditNote: () => {},
+			onClearNote: () => {},
+			onCancelEditNote: () => {}
+		}
+	}).body;
+
+	assert.match(html, /class="shopping-store-rail[^"]*"[^>]*aria-label="Store filters"/);
+	assert.match(html, /data-shopping-store-option="all"[^>]*>[\s\S]*?All stores[\s\S]*?4/);
+	assert.match(html, /aria-current="true"[^>]*data-shopping-store-option="costco"/);
+	assert.match(html, /1 of 2 purchased/);
+	assert.match(html, /data-shopping-store-badge="c1"[^>]*>Costco<\/span>/);
+	assert.equal(html.includes('Sourdough'), false);
+	assert.match(html, /Put 1 purchased item from Costco in my pantry/);
 });

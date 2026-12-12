@@ -16,6 +16,7 @@ import {
 	MIN_SHOPPING_QUANTITY,
 	normalizePantryDraft,
 	normalizeShoppingItem,
+	normalizeShoppingStore,
 	parseMealPlanScope,
 	promoteSampleIngredient,
 	resolvePantryRestockBaseline,
@@ -151,13 +152,15 @@ export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDra
 
 /**
  * Adjust a pantry item's quantity by `delta`, clamping to `[0, MAX_SHOPPING_QUANTITY]`,
- * promoting sample ingredients on change, and preserving a monotonic high-water `restockQuantity`
- * baseline across decrements and partial refills.
+ * promoting sample ingredients on change, preserving a monotonic high-water `restockQuantity`
+ * baseline across decrements and partial refills, and clearing past `expires` dates when
+ * refilling from `<= 0` to a positive quantity.
  */
 export function adjustPantryItemQuantity(
 	pantry: readonly Ingredient[],
 	itemId: string,
-	delta: number
+	delta: number,
+	now: Date = new Date()
 ): Ingredient[] {
 	if (!Number.isFinite(delta) || delta === 0) return [...pantry];
 	return pantry.map((item) => {
@@ -183,6 +186,9 @@ export function adjustPantryItemQuantity(
 			...promoteSampleIngredient(item),
 			quantity: nextQuantity
 		};
+		if (currentQuantity <= 0 && nextQuantity > 0 && expiryStatus(item.expires, now) === 'expired') {
+			delete updated.expires;
+		}
 		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
 		else delete updated.restockQuantity;
 		return updated;
@@ -191,9 +197,14 @@ export function adjustPantryItemQuantity(
 
 /**
  * Toggle a pantry item between in-stock and out-of-stock (`0`), preserving `restockQuantity`
- * when depleting and restoring it (or falling back to `defaultRestockQuantity`) when refilling.
+ * when depleting, restoring it (or falling back to `defaultRestockQuantity`) when refilling,
+ * and clearing past `expires` dates when refilling from `<= 0` to a positive quantity.
  */
-export function togglePantryItemStock(pantry: readonly Ingredient[], itemId: string): Ingredient[] {
+export function togglePantryItemStock(
+	pantry: readonly Ingredient[],
+	itemId: string,
+	now: Date = new Date()
+): Ingredient[] {
 	return pantry.map((item) => {
 		if (item.id !== itemId) return item;
 		const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
@@ -216,10 +227,44 @@ export function togglePantryItemStock(pantry: readonly Ingredient[], itemId: str
 			...promoteSampleIngredient(item),
 			quantity: nextQuantity
 		};
+		if (depleted && nextQuantity > 0 && expiryStatus(item.expires, now) === 'expired') {
+			delete updated.expires;
+		}
 		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
 		else delete updated.restockQuantity;
 		return updated;
 	});
+}
+
+/**
+ * Build an undoable toast message for an inline pantry quantity/stock update when it clears
+ * a past expiry date, retires checked shopping rows, or removes the row from the active filter.
+ */
+export function buildPantryQuickUpdateMessage(
+	previousItem: Ingredient,
+	savedItem: Ingredient,
+	clearedExpiredDate: boolean,
+	retiredCheckedShopping: boolean,
+	removedFromFilter: boolean
+): string {
+	if (!clearedExpiredDate && !retiredCheckedShopping && !removedFromFilter) return '';
+	const wasDepleted = !Number.isFinite(previousItem.quantity) || previousItem.quantity <= 0;
+	const isNowDepleted = !Number.isFinite(savedItem.quantity) || savedItem.quantity <= 0;
+	const { name } = savedItem;
+	if (wasDepleted && !isNowDepleted) {
+		if (clearedExpiredDate && retiredCheckedShopping) {
+			return `Refilled ${name}, cleared expired date, and updated your shopping list.`;
+		}
+		return `Refilled ${name}${
+			clearedExpiredDate
+				? ' and cleared its expired date'
+				: retiredCheckedShopping
+					? ' and updated your shopping list'
+					: ''
+		}.`;
+	}
+	if (!wasDepleted && isNowDepleted) return `Marked ${name} out of stock.`;
+	return `Updated ${name}${retiredCheckedShopping ? ' and your shopping list' : ''}.`;
 }
 
 /**
@@ -713,8 +758,11 @@ export function addQuickShoppingItems(
 	shopping: ShoppingItem[],
 	rawText: string,
 	splitVoiceInput: boolean,
-	selection?: ShoppingQuickAddSelection
+	selectionOrStore?: ShoppingQuickAddSelection | string,
+	store?: string
 ): { cleared: boolean; addedIds: string[]; notice?: string } {
+	const selection = typeof selectionOrStore === 'string' ? undefined : selectionOrStore;
+	const resolvedStore = typeof selectionOrStore === 'string' ? selectionOrStore : store;
 	let additions: ShoppingItem[];
 	if (selection) {
 		const item = createShoppingItemFromSuggestion(selection);
@@ -727,6 +775,10 @@ export function addQuickShoppingItems(
 		if (parsed.error) return { cleared: false, addedIds: [], notice: parsed.error };
 		additions = parsed.items;
 		if (!additions.length) return { cleared: false, addedIds: [] };
+	}
+	const normalizedStore = normalizeShoppingStore(resolvedStore);
+	if (normalizedStore) {
+		additions = additions.map((item) => ({ ...item, store: normalizedStore }));
 	}
 	if (shopping.length >= 1_000) {
 		return {
@@ -758,6 +810,7 @@ export function formatPinnedQuickAddNotice(
 	options?: {
 		query?: string;
 		sourceLabel?: string;
+		storeLabel?: string;
 		capped?: boolean;
 	}
 ): string {
@@ -765,15 +818,18 @@ export function formatPinnedQuickAddNotice(
 	const subject = count === 1 ? addedItems[0]?.name.trim() || 'item' : `${count} items`;
 	const trimmedQuery = options?.query?.trim() ?? '';
 	const sourceLabel = options?.sourceLabel?.trim() ?? '';
+	const storeLabel = options?.storeLabel?.trim() ?? '';
+	const scopeLabel =
+		storeLabel && sourceLabel ? `${storeLabel} · ${sourceLabel}` : storeLabel || sourceLabel;
 	const capNote = options?.capped ? ' (1,000-item limit reached)' : '';
-	if (trimmedQuery && sourceLabel) {
-		return `Added ${subject}${capNote} — pinned while filtering by "${trimmedQuery}" in ${sourceLabel}.`;
+	if (trimmedQuery && scopeLabel) {
+		return `Added ${subject}${capNote} — pinned while filtering by "${trimmedQuery}" in ${scopeLabel}.`;
 	}
 	if (trimmedQuery) {
 		return `Added ${subject}${capNote} — pinned while filtering by "${trimmedQuery}".`;
 	}
-	if (sourceLabel) {
-		return `Added ${subject}${capNote} — pinned while viewing ${sourceLabel}.`;
+	if (scopeLabel) {
+		return `Added ${subject}${capNote} — pinned while viewing ${scopeLabel}.`;
 	}
 	return `Added ${subject}${capNote} — pinned while filters are active.`;
 }
@@ -838,7 +894,8 @@ export function switchShoppingDraft(
 			id: nextItem.id,
 			name: nextItem.name,
 			quantity: nextItem.quantity,
-			unit: nextItem.unit
+			unit: nextItem.unit,
+			store: nextItem.store ?? ''
 		}
 	};
 }

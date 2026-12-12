@@ -49,6 +49,8 @@ const hookedPageSource = injectScriptHook(
 		set pantryCategory(value: string) { pantryCategory = value; },
 		get pantryStock() { return pantryStock; },
 		set pantryStock(value: PantryStockFilter) { pantryStock = value; },
+		get shoppingStoreFilter() { return shoppingStoreFilter; },
+		set shoppingStoreFilter(value: string) { shoppingStoreFilter = value; },
 		get pantryCategories() { return pantryCategories; },
 		get pantryDraft() { return pantryDraft; },
 		set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
@@ -102,6 +104,7 @@ type PantryTestApi = {
 	pantryQuery: string;
 	pantryCategory: string;
 	pantryStock: PantryStockFilter;
+	shoppingStoreFilter: string;
 	readonly pantryCategories: Array<{ key: string; label: string; count: number }>;
 	pantryDraft: PantryDraft | null;
 	readonly pantryCategoryOverflow: { left: boolean; right: boolean };
@@ -988,7 +991,7 @@ test('inline pantry steppers and stock toggle commit active drafts, sync shoppin
 	}
 });
 
-test('stepping or toggling an expired pantry item to zero removes it from expired-in-stock actions until refilled', async () => {
+test('stepping or toggling an expired pantry item to zero removes it from expired-in-stock actions and refilling clears the stale date with undo', async () => {
 	const harness = createPantryHarness();
 	try {
 		const { api } = harness;
@@ -1011,15 +1014,25 @@ test('stepping or toggling an expired pantry item to zero removes it from expire
 					category: 'Produce',
 					expires: '2020-01-02'
 				}
+			],
+			shopping: [
+				{
+					id: 'shop-yogurt',
+					name: 'Greek yogurt',
+					quantity: 1,
+					unit: 'tub',
+					checked: true
+				}
 			]
 		};
 		api.page = 'pantry';
 
-		// Step Greek yogurt down to 0: preserves restockQuantity and excludes it from bulk expired discard
+		// Step Greek yogurt down to 0: preserves restockQuantity and expires, and excludes it from bulk expired discard
 		await api.adjustPantryQuantity(api.kitchen.pantry[0]!, -1);
 		const depletedYogurt = api.kitchen.pantry.find((item) => item.id === 'exp-yogurt');
 		assert.equal(depletedYogurt?.quantity, 0);
 		assert.equal(depletedYogurt?.restockQuantity, 1);
+		assert.equal(depletedYogurt?.expires, '2020-01-01');
 
 		await api.discardExpiredPantryItemsHandler();
 		assert.deepEqual(
@@ -1027,15 +1040,31 @@ test('stepping or toggling an expired pantry item to zero removes it from expire
 			['exp-yogurt']
 		);
 
-		// Toggle Greek yogurt back in stock: restores quantity 1 and allows expired restock again without retiring shopping rows prematurely
+		// Toggle Greek yogurt back in stock: restores quantity 1, clears stale expired date, retires checked shopping row, and excludes it from expired restock
 		await api.togglePantryStock(api.kitchen.pantry[0]!);
 		assert.equal(api.kitchen.pantry[0]?.quantity, 1);
-		await api.restockExpiredPantryItemsHandler(['exp-yogurt']);
-		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.kitchen.pantry[0]?.expires, undefined);
 		assert.equal(
-			api.kitchen.shopping.some((item) => item.name === 'Greek yogurt' && item.quantity === 1),
+			api.kitchen.shopping.some((item) => item.id === 'shop-yogurt'),
+			false
+		);
+		assert.equal(api.availablePantryNames.has('greek yogurt'), true);
+		assert.ok(api.toast?.undo, 'expected undoable toast when refilling clears an expired date');
+
+		await api.restockExpiredPantryItemsHandler(['exp-yogurt']);
+		assert.equal(api.kitchen.pantry.length, 1);
+		assert.equal(api.kitchen.pantry[0]?.id, 'exp-yogurt');
+
+		// Undo restores the depleted item, its prior expired date, and the checked shopping item
+		api.toast?.undo?.();
+		const undoneYogurt = api.kitchen.pantry.find((item) => item.id === 'exp-yogurt');
+		assert.equal(undoneYogurt?.quantity, 0);
+		assert.equal(undoneYogurt?.expires, '2020-01-01');
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 'shop-yogurt' && item.checked),
 			true
 		);
+		assert.equal(api.availablePantryNames.has('greek yogurt'), false);
 	} finally {
 		harness.dispose();
 	}
@@ -1047,6 +1076,24 @@ test('pantry batch handlers restock, recategorize, toggle stock, delete with und
 		const { api, focusedSelectors } = harness;
 		api.kitchen = {
 			...dataMod.createNewUserState(),
+			shopping: [
+				{
+					id: 'whole-foods-chickpeas',
+					name: 'chickpeas',
+					quantity: 1,
+					unit: 'can',
+					checked: false,
+					store: 'Whole Foods'
+				},
+				{
+					id: 'costco-coffee',
+					name: 'coffee',
+					quantity: 1,
+					unit: 'bag',
+					checked: false,
+					store: 'Costco'
+				}
+			],
 			pantry: [
 				{
 					id: 'p-chickpeas',
@@ -1072,6 +1119,7 @@ test('pantry batch handlers restock, recategorize, toggle stock, delete with und
 				}
 			]
 		};
+		api.shoppingStoreFilter = 'costco';
 		api.page = 'pantry';
 		api.selectingPantry = true;
 		api.selectedPantryIds = { 'p-chickpeas': true, 'p-yogurt': true };
@@ -1084,10 +1132,57 @@ test('pantry batch handlers restock, recategorize, toggle stock, delete with und
 		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-rice')?.quantity, 2);
 		// Selected in-stock items stay in pantry and are added to shopping list
 		assert.equal(api.kitchen.pantry.length, 3);
-		assert.equal(api.kitchen.shopping.length, 2);
+		assert.equal(api.kitchen.shopping.length, 4);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.id === 'whole-foods-chickpeas')?.store,
+			'Whole Foods'
+		);
+		assert.deepEqual(
+			api.kitchen.shopping.filter((item) => item.name === 'chickpeas').map((item) => item.store),
+			['Whole Foods', 'Costco']
+		);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.name === 'Greek yogurt')?.store,
+			'Costco'
+		);
+		assert.deepEqual(
+			workflowsMod
+				.filterShoppingItems(api.kitchen.shopping, 'all', 'all', { storeFilter: 'costco' })
+				.map((item) => item.name)
+				.sort(),
+			['chickpeas', 'coffee', 'Greek yogurt'].sort()
+		);
+		const unassignedRestock = workflowsMod.restockSelectedPantryItems(
+			[{ id: 'p-milk', name: 'milk', quantity: 1, unit: 'l', category: '' }],
+			[
+				{
+					id: 'milk-costco',
+					name: 'milk',
+					quantity: 1,
+					unit: 'l',
+					checked: false,
+					store: 'Costco'
+				}
+			],
+			['p-milk'],
+			() => 'milk-unassigned',
+			new Date('2026-12-08T12:00:00Z'),
+			workflowsMod.UNASSIGNED_SHOPPING_STORE
+		);
+		assert.equal(unassignedRestock.addedCount, 1);
+		assert.equal(
+			unassignedRestock.shopping.find((item) => item.id === 'milk-unassigned')?.store,
+			undefined
+		);
+		assert.equal(
+			workflowsMod.filterShoppingItems(unassignedRestock.shopping, 'all', 'all', {
+				storeFilter: workflowsMod.UNASSIGNED_SHOPPING_STORE
+			}).length,
+			1
+		);
 		assert.match(api.toast?.message ?? '', /Added 2 pantry items to your shopping list/);
 		api.toast?.undo?.();
-		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(api.kitchen.shopping.length, 2);
 
 		// Batch recategorize with undo
 		await api.batchRecategorizePantryItems(['p-chickpeas', 'p-yogurt'], '  Staples  ');
