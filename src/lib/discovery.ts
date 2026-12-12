@@ -3678,6 +3678,19 @@ export function evaluateRecipeConflicts(
 	return evaluateRecipeConflictsWithCompiled(recipe, compileConflictPreferences(preferences));
 }
 
+/** Evaluate conflicts for a collection of recipes while compiling dietary preferences once. */
+export function evaluateRecipeConflictsMap(
+	recipes: ReadonlyArray<Recipe>,
+	preferences: Pick<Preferences, 'diet' | 'allergies'>
+): Map<string, RecipeConflictReport> {
+	const compiledPrefs = compileConflictPreferences(preferences);
+	const reports = new Map<string, RecipeConflictReport>();
+	for (const recipe of recipes) {
+		reports.set(recipe.id, evaluateRecipeConflictsWithCompiled(recipe, compiledPrefs));
+	}
+	return reports;
+}
+
 const CUISINE_SUFFIX_TOKENS = new Set([
 	'inspired',
 	'style',
@@ -4201,6 +4214,7 @@ export function rankRecipes(
 	options?: {
 		includeConflicts?: boolean;
 		pantryIndex?: PantryLotIndex;
+		conflictReports?: ReadonlyMap<string, RecipeConflictReport>;
 		pantryMatches?: ReadonlyMap<string, RecipePantryMatch>;
 	}
 ): Recipe[] {
@@ -4208,10 +4222,16 @@ export function rankRecipes(
 	const includeConflicts = Boolean(options?.includeConflicts);
 	let rated: RatedSignalIndex | undefined;
 	const pantryIndex = options?.pantryIndex ?? indexUsablePantry(pantry, safeNow);
-	const compiledPrefs = compileConflictPreferences(preferences);
+	const providedReports = options?.conflictReports;
+	let compiledPrefs: CompiledConflictPreferences | undefined;
 	return recipes
 		.flatMap((recipe, index) => {
-			const report = evaluateRecipeConflictsWithCompiled(recipe, compiledPrefs);
+			const report =
+				providedReports?.get(recipe.id) ??
+				evaluateRecipeConflictsWithCompiled(
+					recipe,
+					(compiledPrefs ??= compileConflictPreferences(preferences))
+				);
 			if (!includeConflicts && report.hasConflict) return [];
 			rated ??= ratedSignals(recipes, preferences);
 			return [

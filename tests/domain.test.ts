@@ -9,6 +9,7 @@ import {
 import {
 	cuisineMatchWeight,
 	evaluateRecipeConflicts,
+	evaluateRecipeConflictsMap,
 	formatSavedPreferencesSummary,
 	hasActiveDietaryRestrictions,
 	normalizeDiet,
@@ -3037,6 +3038,50 @@ test('parseIngredientLine handles shared prep lexicons, adverbs, cut attributes,
 		assert.equal(parsed.quantity, expected.quantity, `quantity mismatch for "${line}"`);
 		assert.equal(parsed.unit, expected.unit, `unit mismatch for "${line}"`);
 	}
+});
+
+test('evaluateRecipeConflictsMap matches evaluateRecipeConflicts and integrates with rankRecipes conflictReports', () => {
+	const state = createInitialState();
+	const preferences = {
+		...state.preferences,
+		diet: 'Vegetarian',
+		allergies: 'peanuts, shellfish'
+	};
+	const now = new Date('2026-12-10T12:00:00Z');
+	const reports = evaluateRecipeConflictsMap(seedRecipes, preferences);
+	assert.equal(reports.size, seedRecipes.length);
+	for (const recipe of seedRecipes) {
+		assert.deepEqual(reports.get(recipe.id), evaluateRecipeConflicts(recipe, preferences));
+	}
+
+	const pantryIndex = indexUsablePantry(seedPantry, now);
+	const baselineWithConflicts = rankRecipes(seedRecipes, seedPantry, preferences, now, {
+		includeConflicts: true,
+		pantryIndex
+	});
+	const cachedWithConflicts = rankRecipes(seedRecipes, seedPantry, preferences, now, {
+		includeConflicts: true,
+		pantryIndex,
+		conflictReports: reports
+	});
+	assert.deepEqual(
+		cachedWithConflicts.map((recipe) => recipe.id),
+		baselineWithConflicts.map((recipe) => recipe.id)
+	);
+
+	const baselineExcludingConflicts = rankRecipes(seedRecipes, seedPantry, preferences, now, {
+		includeConflicts: false,
+		pantryIndex
+	});
+	const cachedExcludingConflicts = rankRecipes(seedRecipes, seedPantry, preferences, now, {
+		includeConflicts: false,
+		pantryIndex,
+		conflictReports: reports
+	});
+	assert.deepEqual(
+		cachedExcludingConflicts.map((recipe) => recipe.id),
+		baselineExcludingConflicts.map((recipe) => recipe.id)
+	);
 });
 
 test('matchRecipePantry reports accurate totalRequired, coveredCount, and missingCount across split and partial ingredients', () => {
