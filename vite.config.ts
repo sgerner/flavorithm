@@ -130,23 +130,26 @@ export default defineConfig(({ command }) => ({
 		}),
 		failOnBundlerWarnings(command)
 	],
-	build: {
-		chunkSizeWarningLimit: 600,
-		rolldownOptions: {
-			output: {
-				codeSplitting: {
-					groups: [
-						{
-							name: 'shopping-view',
-							test: /src[\\/]lib[\\/]components[\\/]ShoppingView\.svelte/,
-							priority: 10
-						},
-						{
-							name: 'pantry-view',
-							test: /[\\/]src[\\/]lib[\\/]components[\\/]PantryView\.svelte$/,
-							priority: 10
+	build: { chunkSizeWarningLimit: 600 },
+	environments: {
+		client: {
+			build: {
+				rolldownOptions: {
+					output: {
+						codeSplitting: {
+							groups: [
+								{
+									name: 'pantry-view',
+									test: /[\\/]src[\\/]lib[\\/]components[\\/]PantryView\.svelte$/
+								},
+								{
+									name: 'shopping-view',
+									test: /src[\\/]lib[\\/]components[\\/]ShoppingView\.svelte/,
+									priority: 10
+								}
+							]
 						}
-					]
+					}
 				}
 			}
 		}
