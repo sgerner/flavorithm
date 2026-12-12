@@ -3938,7 +3938,10 @@
 		if (savedItem) {
 			const added = addedNonExpiredPantryItem(previousItem, savedItem, now);
 			if (added) {
-				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now);
+				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now, {
+					meals: kitchen.meals,
+					recipes: kitchen.recipes
+				});
 			}
 		}
 		const savedCategoryKey = (savedItem?.category.trim() || 'Pantry').toLowerCase();
@@ -3982,7 +3985,10 @@
 		if (savedItem) {
 			const added = addedNonExpiredPantryItem(previousItem, savedItem, now);
 			if (added) {
-				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now);
+				kitchen.shopping = retireCheckedShoppingItems(kitchen.shopping, [added], now, {
+					meals: kitchen.meals,
+					recipes: kitchen.recipes
+				});
 			}
 		}
 		const retired = refreshActiveScopes(preEditMealScopes, preEditRecipeIds);
