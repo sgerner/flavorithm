@@ -425,11 +425,19 @@ test('ShoppingView compiles with zero warnings, renders accessible combobox attr
 			kitchen,
 			voiceBusy: false,
 			commitInlineEdits: () => {},
-			notify: () => {},
 			onExportList: () => {},
 			onDictateShopping: () => {},
 			onMovePurchasedToPantry: () => {},
-			onBrowseRecipes: () => {}
+			onBrowseRecipes: () => {},
+			onAddQuickItem: () => {},
+			onRemoveItem: () => {},
+			onStartEdit: () => {},
+			onFinishEdit: () => {},
+			onCancelEdit: () => {},
+			onStartEditNote: () => {},
+			onFinishEditNote: () => {},
+			onClearNote: () => {},
+			onCancelEditNote: () => {}
 		}
 	}).body;
 
