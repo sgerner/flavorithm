@@ -10,6 +10,7 @@ export type Ingredient = {
 	expires?: string;
 	sample?: boolean;
 	restockQuantity?: number;
+	minQuantity?: number;
 };
 export type RecipeIngredient = {
 	name: string;
@@ -59,7 +60,9 @@ export type PantryDeduction = {
 	quantity: number;
 	unit: string;
 	category?: string;
+	location?: string;
 	expires?: string;
+	minQuantity?: number;
 };
 export type Meal = {
 	id: string;

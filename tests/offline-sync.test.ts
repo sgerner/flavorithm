@@ -4693,7 +4693,14 @@ test('mergeKitchenStates and composePendingKitchenJournalForSync reconcile signe
 	};
 	initial.recipes = [pasta];
 	initial.pantry = [
-		{ id: 'lot-rigatoni', name: 'rigatoni', quantity: 1_000, unit: 'g', category: 'Grains' }
+		{
+			id: 'lot-rigatoni',
+			name: 'rigatoni',
+			quantity: 1_000,
+			unit: 'g',
+			category: 'Grains',
+			location: 'Pantry shelf'
+		}
 	];
 	initial.meals = [
 		{ id: 'm-pasta', date: '2026-12-05', slot: 'Dinner', recipeId: pasta.id, servings: 2 }
@@ -4702,6 +4709,15 @@ test('mergeKitchenStates and composePendingKitchenJournalForSync reconcile signe
 	// Base state: meal was already cooked at 2 servings (500 g deducted -> 500 g remaining)
 	const base = completeMeal(initial, 'm-pasta', { deductPantry: true, leftoverServings: 0 }, t0);
 	assert.equal(base.pantry[0]?.quantity, 500);
+	assert.equal(base.meals[0]?.pantryDeductions?.[0]?.location, 'Pantry shelf');
+
+	// Reopen after the source lot was cleared: sync deltas carry the saved location into the restored lot.
+	const clearedBase = { ...base, pantry: [] };
+	const reopenedAfterClear = reopenMeal(clearedBase, 'm-pasta', t1);
+	assert.equal(reopenedAfterClear.pantry[0]?.location, 'Pantry shelf');
+	const mergedAfterClear = mergeKitchenStates(clearedBase, reopenedAfterClear, clearedBase);
+	assert.equal(mergedAfterClear.conflicts.length, 0);
+	assert.equal(mergedAfterClear.state.pantry[0]?.location, 'Pantry shelf');
 
 	// Remote branch: partner buys +400 g more rigatoni (500 -> 900 g)
 	const remoteIncreased = structuredClone(base);
@@ -4723,7 +4739,14 @@ test('mergeKitchenStates and composePendingKitchenJournalForSync reconcile signe
 	assert.equal(mergedUpscale.conflicts.length, 0);
 	assert.equal(mergedUpscale.state.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity, 650);
 	assert.deepEqual(mergedUpscale.state.meals.find((m) => m.id === 'm-pasta')?.pantryDeductions, [
-		{ pantryId: 'lot-rigatoni', name: 'rigatoni', quantity: 750, unit: 'g', category: 'Grains' }
+		{
+			pantryId: 'lot-rigatoni',
+			name: 'rigatoni',
+			quantity: 750,
+			unit: 'g',
+			category: 'Grains',
+			location: 'Pantry shelf'
+		}
 	]);
 
 	// 2. Local reopen + downscale recook (2 -> 1 serving = 250 g, delta = -250 g -> 900 + 250 = 1,150 g)
@@ -4739,7 +4762,14 @@ test('mergeKitchenStates and composePendingKitchenJournalForSync reconcile signe
 	assert.equal(mergedDownscale.conflicts.length, 0);
 	assert.equal(mergedDownscale.state.pantry.find((p) => p.id === 'lot-rigatoni')?.quantity, 1_150);
 	assert.deepEqual(mergedDownscale.state.meals.find((m) => m.id === 'm-pasta')?.pantryDeductions, [
-		{ pantryId: 'lot-rigatoni', name: 'rigatoni', quantity: 250, unit: 'g', category: 'Grains' }
+		{
+			pantryId: 'lot-rigatoni',
+			name: 'rigatoni',
+			quantity: 250,
+			unit: 'g',
+			category: 'Grains',
+			location: 'Pantry shelf'
+		}
 	]);
 
 	// 3. Local reopen + same-servings recook (2 -> 2 servings = 500 g, delta = 0 -> 900 g)
@@ -4978,6 +5008,31 @@ test('mergeKitchenStates cleanly merges concurrent household menu additions from
 	const merged = mergeKitchenStates(base, local, remote);
 	assert.equal(merged.conflicts.length, 0);
 	assert.deepEqual(merged.state.menus?.map((m) => m.id).sort(), ['menu-local', 'menu-remote']);
+	assert.ok(validateKitchenState(merged.state));
+});
+
+test('mergeKitchenStates preserves pantry minQuantity alongside concurrent quantity updates', () => {
+	const base = createNewUserState();
+	base.pantry = [
+		{
+			id: 'oil-1',
+			name: 'Olive oil',
+			quantity: 500,
+			unit: 'ml',
+			category: 'Oils & condiments'
+		}
+	];
+
+	const local = structuredClone(base);
+	local.pantry[0]!.minQuantity = 500;
+
+	const remote = structuredClone(base);
+	remote.pantry[0]!.quantity = 200;
+
+	const merged = mergeKitchenStates(base, local, remote);
+	assert.equal(merged.conflicts.length, 0);
+	assert.equal(merged.state.pantry[0]?.quantity, 200);
+	assert.equal(merged.state.pantry[0]?.minQuantity, 500);
 	assert.ok(validateKitchenState(merged.state));
 });
 

@@ -532,7 +532,7 @@ export function clearScopeDismissals(
 }
 
 export type PantrySort = 'category' | 'location' | 'expires' | 'name' | 'added';
-export type PantryStockFilter = 'all' | 'in-stock' | 'out-of-stock';
+export type PantryStockFilter = 'all' | 'in-stock' | 'low-stock' | 'out-of-stock';
 
 export const UNASSIGNED_PANTRY_LOCATION_KEY = 'unassigned';
 export const UNASSIGNED_PANTRY_LOCATION_LABEL = 'Unassigned';
@@ -542,6 +542,7 @@ export type PantryDraft = {
 	name?: string;
 	fallbackQuantity?: number;
 	quantity: number | string | null;
+	minQuantity?: number | string | null;
 	unit: string;
 	category: string;
 	location?: string;
@@ -582,46 +583,75 @@ export type PantryLocationGroup = {
 export type PantryStockSummary = {
 	total: number;
 	inStock: number;
+	lowStock: number;
 	depleted: number;
 };
+
+export function isPantryItemLowStock(item: Ingredient, now: Date = new Date()): boolean {
+	if (!Number.isFinite(item.quantity) || item.quantity <= 0) return false;
+	if (
+		item.minQuantity === undefined ||
+		!Number.isFinite(item.minQuantity) ||
+		item.minQuantity <= 0
+	) {
+		return false;
+	}
+	if (expiryStatus(item.expires, now) === 'expired') return false;
+	return item.quantity < item.minQuantity;
+}
 
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name: string;
 		location?: string | null;
 		fallbackQuantity?: number;
+		minQuantity?: number | string | null;
 	},
 	fallback?: PantryDraftFallback | string
-): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'location' | 'expires'>;
+): Pick<
+	Ingredient,
+	'name' | 'quantity' | 'unit' | 'category' | 'location' | 'expires' | 'minQuantity'
+>;
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
 		location?: string | null;
 		fallbackQuantity?: number;
+		minQuantity?: number | string | null;
 	},
 	fallback: string | { name: string; quantity?: number }
-): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'location' | 'expires'>;
+): Pick<
+	Ingredient,
+	'name' | 'quantity' | 'unit' | 'category' | 'location' | 'expires' | 'minQuantity'
+>;
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		location?: string | null;
+		minQuantity?: number | string | null;
 	}
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'location' | 'expires'>;
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'location' | 'expires' | 'minQuantity'>;
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
 		location?: string | null;
 		fallbackQuantity?: number;
+		minQuantity?: number | string | null;
 	},
 	fallback?: PantryDraftFallback | string
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'location' | 'expires'> & { name?: string };
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'location' | 'expires' | 'minQuantity'> & {
+	name?: string;
+};
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
 		location?: string | null;
 		fallbackQuantity?: number;
+		minQuantity?: number | string | null;
 	},
 	fallback?: PantryDraftFallback | string
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'location' | 'expires'> & { name?: string } {
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'location' | 'expires' | 'minQuantity'> & {
+	name?: string;
+} {
 	const fallbackObj: PantryDraftFallback | undefined =
 		typeof fallback === 'string' ? { name: fallback } : fallback;
 	const rawFallbackQuantity = fallbackObj?.quantity ?? draft.fallbackQuantity;
@@ -640,6 +670,16 @@ export function normalizePantryDraft(
 		? Math.max(0, Math.min(parsedQuantity, 1_000_000))
 		: defaultQuantity;
 	const quantity = Object.is(clampedQuantity, -0) ? 0 : clampedQuantity;
+	const parsedMinQuantity =
+		draft.minQuantity === null ||
+		draft.minQuantity === undefined ||
+		(typeof draft.minQuantity === 'string' && draft.minQuantity.trim() === '')
+			? Number.NaN
+			: Number(draft.minQuantity);
+	const minQuantity =
+		Number.isFinite(parsedMinQuantity) && parsedMinQuantity > 0
+			? Math.min(parsedMinQuantity, 1_000_000)
+			: undefined;
 	const unit = (draft.unit ?? '').trim().slice(0, 40) || 'piece';
 	const category = (draft.category ?? '').trim().slice(0, 100) || 'Pantry';
 	const location =
@@ -656,18 +696,27 @@ export function normalizePantryDraft(
 		unit,
 		category,
 		...(location ? { location } : {}),
-		...(expires ? { expires } : {})
+		...(expires ? { expires } : {}),
+		...(minQuantity !== undefined ? { minQuantity } : {})
 	};
 }
 
-export function summarizePantryStock(pantry: Ingredient[]): PantryStockSummary {
+export function summarizePantryStock(
+	pantry: Ingredient[],
+	now: Date = new Date()
+): PantryStockSummary {
 	let inStock = 0;
+	let lowStock = 0;
 	let depleted = 0;
 	for (const item of pantry) {
-		if (Number.isFinite(item.quantity) && item.quantity > 0) inStock += 1;
-		else depleted += 1;
+		if (Number.isFinite(item.quantity) && item.quantity > 0) {
+			inStock += 1;
+			if (isPantryItemLowStock(item, now)) lowStock += 1;
+		} else {
+			depleted += 1;
+		}
 	}
-	return { total: pantry.length, inStock, depleted };
+	return { total: pantry.length, inStock, lowStock, depleted };
 }
 
 export function listPantryCategories(
@@ -768,6 +817,9 @@ export function filterPantryItems(
 		const itemLocation = item.location?.trim() || '';
 		const isInStock = Number.isFinite(item.quantity) && item.quantity > 0;
 		if (selectedStock === 'in-stock' && !isInStock) {
+			return false;
+		}
+		if (selectedStock === 'low-stock' && !isPantryItemLowStock(item, now)) {
 			return false;
 		}
 		if ((selectedStock === 'out-of-stock' || selectedStock === 'depleted') && isInStock) {
@@ -4737,12 +4789,26 @@ function restockPantryLots(
 	selectedIds?: Iterable<string>,
 	createId: () => string = () => globalThis.crypto.randomUUID(),
 	now: Date = new Date(),
-	keepMatchedInPantry = false,
-	targetStore?: string
-): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
+	options?: {
+		keepMatchedLots?: boolean;
+		skipStockedBuckets?: boolean;
+		raiseUnscopedQuantity?: boolean;
+		resolveQuantity?: (item: Ingredient, lotUnit: UnitInfo) => number;
+		targetStore?: string;
+	}
+): {
+	pantry: Ingredient[];
+	shopping: ShoppingItem[];
+	restockedCount: number;
+	addedCount: number;
+	updatedCount: number;
+} {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const keepMatchedLots = options?.keepMatchedLots ?? false;
+	const skipStockedBuckets = options?.skipStockedBuckets ?? true;
+	const raiseUnscopedQuantity = options?.raiseUnscopedQuantity ?? false;
 	const selection = selectedIds ? new Set(selectedIds) : undefined;
-	const storeFilter = targetStore?.trim();
+	const storeFilter = options?.targetStore?.trim();
 	const filterByStore = Boolean(storeFilter && storeFilter !== 'all');
 	const targetStoreKey =
 		storeFilter === UNASSIGNED_SHOPPING_STORE ? '' : normalizeShoppingStoreKey(storeFilter);
@@ -4759,11 +4825,14 @@ function restockPantryLots(
 	const stockedBuckets = new Set<string>();
 	const checkedBuckets = new Set<string>();
 	if (!selection) {
-		for (const lot of pantry) {
-			if (!lot.name.trim() || !Number.isFinite(lot.quantity) || !(lot.quantity > 0)) continue;
-			const status = expiryStatus(lot.expires, safeNow);
-			if (status === 'expired' || (Boolean(lot.expires?.trim()) && status === 'unknown')) continue;
-			stockedBuckets.add(bucketKey(lot.name, lot.unit.trim() || 'piece'));
+		if (skipStockedBuckets) {
+			for (const lot of pantry) {
+				if (!lot.name.trim() || !Number.isFinite(lot.quantity) || !(lot.quantity > 0)) continue;
+				const status = expiryStatus(lot.expires, safeNow);
+				if (status === 'expired' || (Boolean(lot.expires?.trim()) && status === 'unknown'))
+					continue;
+				stockedBuckets.add(bucketKey(lot.name, lot.unit.trim() || 'piece'));
+			}
 		}
 		for (const entry of checkedShopping) {
 			if (!entry.name.trim() || !Number.isFinite(entry.quantity) || !(entry.quantity > 0)) continue;
@@ -4777,6 +4846,7 @@ function restockPantryLots(
 
 	let restockedCount = 0;
 	let addedCount = 0;
+	let updatedCount = 0;
 	for (const item of pantry) {
 		const isSelected = !selection || selection.has(item.id);
 		const name = item.name.trim().slice(0, 200);
@@ -4784,7 +4854,7 @@ function restockPantryLots(
 			nextPantry.push({ ...item });
 			continue;
 		}
-		if (keepMatchedInPantry) {
+		if (keepMatchedLots) {
 			nextPantry.push({ ...item });
 		}
 
@@ -4814,18 +4884,24 @@ function restockPantryLots(
 			}
 		}
 
-		const rawQuantity =
-			item.restockQuantity !== undefined &&
-			Number.isFinite(item.restockQuantity) &&
-			item.restockQuantity > 0
-				? item.restockQuantity
-				: Number.isFinite(item.quantity) && item.quantity > 0
-					? item.quantity
-					: undefined;
-		const quantity =
-			rawQuantity !== undefined
-				? roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, rawQuantity))
-				: defaultRestockQuantity(lotUnit);
+		const quantity = options?.resolveQuantity
+			? options.resolveQuantity(item, lotUnit)
+			: (() => {
+					const rawQuantity =
+						item.restockQuantity !== undefined &&
+						Number.isFinite(item.restockQuantity) &&
+						item.restockQuantity > 0
+							? item.restockQuantity
+							: Number.isFinite(item.quantity) && item.quantity > 0
+								? item.quantity
+								: undefined;
+					return rawQuantity !== undefined
+						? roundShoppingQuantity(Math.min(MAX_SHOPPING_QUANTITY, rawQuantity))
+						: defaultRestockQuantity(lotUnit);
+				})();
+		if (!Number.isFinite(quantity) || !(quantity > 0)) {
+			continue;
+		}
 		const category = specificCategory(item.category);
 		const isSample = Boolean(item.sample);
 
@@ -4853,6 +4929,17 @@ function restockPantryLots(
 		const existingUnscopedEntry = unscopedUncheckedByBucket.get(key);
 		if (existingUnscopedEntry) {
 			const existingUnscoped = existingUnscopedEntry.item;
+			if (raiseUnscopedQuantity) {
+				const incomingBase = quantity * lotUnit.factor;
+				const targetUnit = existingUnscopedEntry.unitInfo;
+				const incomingInTargetUnit = roundShoppingQuantity(
+					Math.min(MAX_SHOPPING_QUANTITY, incomingBase / targetUnit.factor)
+				);
+				if (incomingInTargetUnit > existingUnscoped.quantity) {
+					existingUnscoped.quantity = incomingInTargetUnit;
+					updatedCount++;
+				}
+			}
 			if (!specificCategory(existingUnscoped.category) && category) {
 				existingUnscoped.category = category;
 			}
@@ -4889,6 +4976,7 @@ function restockPantryLots(
 			);
 			if (floorInScopedUnit > existingScoped.quantity) {
 				existingScoped.quantity = floorInScopedUnit;
+				updatedCount++;
 			}
 			if (!specificCategory(existingScoped.category) && category) {
 				existingScoped.category = category;
@@ -4907,7 +4995,7 @@ function restockPantryLots(
 			uncheckedShopping.length + checkedShopping.length + addedShopping.length >=
 			MAX_SHOPPING_ITEMS
 		) {
-			if (!keepMatchedInPantry) {
+			if (!keepMatchedLots) {
 				nextPantry.push({ ...item });
 			}
 			continue;
@@ -4939,7 +5027,8 @@ function restockPantryLots(
 		pantry: nextPantry,
 		shopping: [...uncheckedShopping, ...addedShopping, ...checkedShopping],
 		restockedCount,
-		addedCount
+		addedCount,
+		updatedCount
 	};
 }
 
@@ -4951,7 +5040,12 @@ export function restockDepletedPantryItems(
 	createId: () => string = () => globalThis.crypto.randomUUID(),
 	now: Date = new Date()
 ): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
-	return restockPantryLots(
+	const {
+		pantry: nextPantry,
+		shopping: nextShopping,
+		restockedCount,
+		addedCount
+	} = restockPantryLots(
 		pantry,
 		shopping,
 		(item) => Number.isFinite(item.quantity) && item.quantity <= 0,
@@ -4959,6 +5053,7 @@ export function restockDepletedPantryItems(
 		createId,
 		now
 	);
+	return { pantry: nextPantry, shopping: nextShopping, restockedCount, addedCount };
 }
 
 /** Move selected or all expired in-stock pantry items into the shopping list without duplicating compatible unchecked entries. */
@@ -4969,7 +5064,12 @@ export function restockExpiredPantryItems(
 	createId: () => string = () => globalThis.crypto.randomUUID(),
 	now: Date = new Date()
 ): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
-	return restockPantryLots(
+	const {
+		pantry: nextPantry,
+		shopping: nextShopping,
+		restockedCount,
+		addedCount
+	} = restockPantryLots(
 		pantry,
 		shopping,
 		(item, safeNow) =>
@@ -4979,6 +5079,40 @@ export function restockExpiredPantryItems(
 		selectedIds,
 		createId,
 		now
+	);
+	return { pantry: nextPantry, shopping: nextShopping, restockedCount, addedCount };
+}
+
+/** Add shortages for selected or all low-stock in-stock pantry items to the shopping list while leaving pantry lots intact. */
+export function restockLowStockPantryItems(
+	pantry: Ingredient[],
+	shopping: ShoppingItem[],
+	selectedIds?: Iterable<string>,
+	createId: () => string = () => globalThis.crypto.randomUUID(),
+	now: Date = new Date()
+): {
+	pantry: Ingredient[];
+	shopping: ShoppingItem[];
+	restockedCount: number;
+	addedCount: number;
+	updatedCount: number;
+} {
+	return restockPantryLots(
+		pantry,
+		shopping,
+		(item, safeNow) => isPantryItemLowStock(item, safeNow),
+		selectedIds,
+		createId,
+		now,
+		{
+			keepMatchedLots: true,
+			skipStockedBuckets: false,
+			raiseUnscopedQuantity: true,
+			resolveQuantity: (item) =>
+				roundShoppingQuantity(
+					Math.min(MAX_SHOPPING_QUANTITY, (item.minQuantity ?? 0) - item.quantity)
+				)
+		}
 	);
 }
 
@@ -5025,16 +5159,16 @@ export function restockSelectedPantryItems(
 			addedCount: 0
 		};
 	}
-	return restockPantryLots(
-		pantry,
-		shopping,
-		() => true,
-		selection,
-		createId,
-		now,
-		true,
+	const {
+		pantry: nextPantry,
+		shopping: nextShopping,
+		restockedCount,
+		addedCount
+	} = restockPantryLots(pantry, shopping, () => true, selection, createId, now, {
+		keepMatchedLots: true,
 		targetStore
-	);
+	});
+	return { pantry: nextPantry, shopping: nextShopping, restockedCount, addedCount };
 }
 
 /** Move selected pantry items to a normalized category (trimmed, max 100 chars). */
@@ -5160,6 +5294,7 @@ function consumePantryDetailed(
 		const deducted = roundPantryQuantity(before.quantity - after.quantity);
 		if (Number.isFinite(deducted) && deducted > 0) {
 			const category = before.category.trim().slice(0, 100);
+			const location = canonicalizePantryLocation(before.location);
 			const expires = before.expires?.trim().slice(0, 50);
 			deductions.push({
 				pantryId: before.id,
@@ -5167,7 +5302,9 @@ function consumePantryDetailed(
 				quantity: deducted,
 				unit: before.unit,
 				...(category ? { category } : {}),
-				...(expires ? { expires } : {})
+				...(location ? { location } : {}),
+				...(expires ? { expires } : {}),
+				...(before.minQuantity !== undefined ? { minQuantity: before.minQuantity } : {})
 			});
 		}
 	}
@@ -6014,6 +6151,7 @@ export function creditPantryDeductions(
 		const clampedQty = roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, deduction.quantity));
 		if (!(clampedQty > 0)) continue;
 		const deductionCategory = deduction.category?.trim().slice(0, 100) || undefined;
+		const deductionLocation = canonicalizePantryLocation(deduction.location);
 		const deductionExpires = deduction.expires?.trim().slice(0, 50) || undefined;
 
 		const directLot = nextPantry.find((lot) => lot.id === deduction.pantryId);
@@ -6038,7 +6176,13 @@ export function creditPantryDeductions(
 						name: trimmedName,
 						unit: trimmedUnit
 					}),
+				...(deductionLocation !== undefined ? { location: deductionLocation } : {}),
 				...(deductionExpires !== undefined ? { expires: deductionExpires } : {}),
+				...(deduction.minQuantity !== undefined &&
+				Number.isFinite(deduction.minQuantity) &&
+				deduction.minQuantity > 0
+					? { minQuantity: Math.min(1_000_000, deduction.minQuantity) }
+					: {}),
 				restockQuantity: clampedQty
 			});
 			changed = true;
@@ -6069,7 +6213,13 @@ export function creditPantryDeductions(
 						name: trimmedName,
 						unit: trimmedUnit
 					}),
+				...(deductionLocation !== undefined ? { location: deductionLocation } : {}),
 				...(deductionExpires !== undefined ? { expires: deductionExpires } : {}),
+				...(deduction.minQuantity !== undefined &&
+				Number.isFinite(deduction.minQuantity) &&
+				deduction.minQuantity > 0
+					? { minQuantity: Math.min(1_000_000, deduction.minQuantity) }
+					: {}),
 				restockQuantity: clampedQty
 			});
 			changed = true;

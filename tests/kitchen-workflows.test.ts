@@ -71,6 +71,7 @@ import {
 	hasSampleData,
 	inferIngredientCategory,
 	isClearableShoppingScope,
+	isPantryItemLowStock,
 	listPantryCategories,
 	listPantryLocations,
 	listShoppingSourceScopes,
@@ -99,6 +100,7 @@ import {
 	resolveShoppingSourceFilter,
 	restockDepletedPantryItems,
 	restockExpiredPantryItems,
+	restockLowStockPantryItems,
 	restoreShoppingItem,
 	retireCheckedShoppingItems,
 	revertShoppingItem,
@@ -4804,6 +4806,7 @@ test('filterPantryItems stock filter and summarizePantryStock separate active an
 	assert.deepEqual(summarizePantryStock(items), {
 		total: 4,
 		inStock: 2,
+		lowStock: 0,
 		depleted: 2
 	});
 	assert.deepEqual(
@@ -13541,6 +13544,174 @@ test('storage location helpers canonicalize, filter, search, list, group, and so
 	);
 });
 
+test('isPantryItemLowStock, summarizePantryStock, and filterPantryItems classify only non-expired in-stock items below minQuantity', () => {
+	const now = new Date(2026, 10, 21, 12, 0);
+	const items: Ingredient[] = [
+		{
+			id: 'oil-low',
+			name: 'Olive oil',
+			quantity: 200,
+			minQuantity: 500,
+			unit: 'ml',
+			category: 'Oils & condiments'
+		},
+		{
+			id: 'beans-low-soon',
+			name: 'Chickpeas',
+			quantity: 1,
+			minQuantity: 3,
+			unit: 'can',
+			category: 'Canned goods',
+			expires: '2026-11-23'
+		},
+		{
+			id: 'rice-ok',
+			name: 'Jasmine rice',
+			quantity: 500,
+			minQuantity: 500,
+			unit: 'g',
+			category: 'Grains'
+		},
+		{
+			id: 'milk-expired',
+			name: 'Whole milk',
+			quantity: 200,
+			minQuantity: 1000,
+			unit: 'ml',
+			category: 'Dairy & eggs',
+			expires: '2026-11-18'
+		},
+		{
+			id: 'flour-depleted',
+			name: 'Flour',
+			quantity: 0,
+			minQuantity: 500,
+			unit: 'g',
+			category: 'Baking'
+		},
+		{
+			id: 'salt-no-min',
+			name: 'Sea salt',
+			quantity: 1,
+			unit: 'jar',
+			category: 'Spices'
+		}
+	];
+
+	assert.equal(isPantryItemLowStock(items[0]!, now), true);
+	assert.equal(isPantryItemLowStock(items[1]!, now), true);
+	assert.equal(isPantryItemLowStock(items[2]!, now), false);
+	assert.equal(isPantryItemLowStock(items[3]!, now), false);
+	assert.equal(isPantryItemLowStock(items[4]!, now), false);
+	assert.equal(isPantryItemLowStock(items[5]!, now), false);
+
+	assert.deepEqual(summarizePantryStock(items, now), {
+		total: 6,
+		inStock: 5,
+		lowStock: 2,
+		depleted: 1
+	});
+	assert.deepEqual(
+		filterPantryItems(
+			items,
+			{ query: '', category: 'all', expiry: 'all', stock: 'low-stock' },
+			now
+		).map((item) => item.id),
+		['oil-low', 'beans-low-soon']
+	);
+});
+
+test('restockLowStockPantryItems adds exact shortages, keeps pantry lots intact, and raises compatible unchecked shopping entries without duplicating', () => {
+	const now = new Date(2026, 10, 21, 12, 0);
+	let nextId = 1;
+	const createId = () => `shop-${nextId++}`;
+	const pantry: Ingredient[] = [
+		{
+			id: 'oil',
+			name: 'Olive oil',
+			quantity: 200,
+			minQuantity: 500,
+			unit: 'ml',
+			category: 'Oils & condiments'
+		},
+		{
+			id: 'oats',
+			name: 'Rolled oats',
+			quantity: 100,
+			minQuantity: 500,
+			unit: 'g',
+			category: 'Grains'
+		},
+		{
+			id: 'beans',
+			name: 'Chickpeas',
+			quantity: 1,
+			minQuantity: 3,
+			unit: 'can',
+			category: 'Canned goods'
+		},
+		{
+			id: 'milk-expired',
+			name: 'Whole milk',
+			quantity: 200,
+			minQuantity: 1000,
+			unit: 'ml',
+			category: 'Dairy & eggs',
+			expires: '2026-11-18'
+		}
+	];
+	const shopping: ShoppingItem[] = [
+		{
+			id: 'existing-oats',
+			name: 'Rolled oats',
+			quantity: 0.2,
+			unit: 'kg',
+			checked: false
+		},
+		{
+			id: 'existing-beans',
+			name: 'Chickpeas',
+			quantity: 1,
+			unit: 'can',
+			checked: false,
+			sourceKey: 'recipe:stew'
+		}
+	];
+
+	const bulk = restockLowStockPantryItems(pantry, shopping, undefined, createId, now);
+	assert.equal(bulk.restockedCount, 3);
+	assert.equal(bulk.addedCount, 1);
+	assert.equal(bulk.updatedCount, 2);
+	// Pantry lots remain completely intact (quantities and minQuantity untouched)
+	assert.deepEqual(bulk.pantry, pantry);
+	// Olive oil added with exact shortage 500 - 200 = 300 ml
+	const addedOil = bulk.shopping.find((item) => item.name === 'Olive oil');
+	assert.ok(addedOil);
+	assert.equal(addedOil.quantity, 300);
+	assert.equal(addedOil.unit, 'ml');
+	// Rolled oats unscoped entry raised from 0.2 kg (200g) to 0.4 kg (400g shortage) without duplicating
+	const oatsEntries = bulk.shopping.filter((item) => item.name === 'Rolled oats');
+	assert.equal(oatsEntries.length, 1);
+	assert.equal(oatsEntries[0]?.quantity, 0.4);
+	assert.equal(oatsEntries[0]?.unit, 'kg');
+	// Chickpeas scoped entry raised from 1 can to 2 can shortage with restock floor attached
+	const beansEntries = bulk.shopping.filter((item) => item.name === 'Chickpeas');
+	assert.equal(beansEntries.length, 1);
+	assert.equal(beansEntries[0]?.quantity, 2);
+	assert.equal(beansEntries[0]?.restockQuantity, 2);
+	// Expired milk was excluded
+	assert.equal(
+		bulk.shopping.some((item) => item.name === 'Whole milk'),
+		false
+	);
+
+	// Re-running when shopping already covers the shortage does not duplicate or lower quantities
+	const rerun = restockLowStockPantryItems(pantry, bulk.shopping, ['oil'], createId, now);
+	assert.equal(rerun.addedCount, 0);
+	assert.equal(rerun.updatedCount, 0);
+	assert.equal(rerun.shopping.filter((item) => item.name === 'Olive oil').length, 1);
+});
+
 test('rankPantryRecipes deduplicates pantryScores when matchIndex === pantryIndex and reuses cached lookup maps with bit-for-bit parity', () => {
 	const now = new Date('2026-10-22T12:00:00Z');
 	const prefs = preferences({
@@ -14129,7 +14300,7 @@ test('retireCheckedShoppingItems allocates dated lots against dated meal require
 	assert.ok(Math.abs((afterCrossDim[0]?.requirementQuantity ?? 0) - 10 * cupBase) < 1e-6);
 });
 
-test('reopenMeal and note conversion restore cleared dated lots with expires and category without merging into undated lots', () => {
+test('reopenMeal and note conversion restore cleared dated lots with expires, category, and minQuantity', () => {
 	const now = new Date('2026-12-08T12:00:00Z');
 	const weekScope = 'week:2026-12-07';
 	const roastChicken = recipe({
@@ -14145,8 +14316,10 @@ test('reopenMeal and note conversion restore cleared dated lots with expires and
 				quantity: 500,
 				unit: 'g',
 				category: 'Meat',
+				location: 'Freezer',
 				expires: '2026-12-09',
-				restockQuantity: 500
+				restockQuantity: 500,
+				minQuantity: 750
 			}
 		],
 		recipes: [roastChicken],
@@ -14183,7 +14356,9 @@ test('reopenMeal and note conversion restore cleared dated lots with expires and
 			quantity: 500,
 			unit: 'g',
 			category: 'Meat',
-			expires: '2026-12-09'
+			location: 'Freezer',
+			expires: '2026-12-09',
+			minQuantity: 750
 		}
 	]);
 
@@ -14194,7 +14369,9 @@ test('reopenMeal and note conversion restore cleared dated lots with expires and
 	assert.ok(restoredLot);
 	assert.equal(restoredLot.expires, '2026-12-09');
 	assert.equal(restoredLot.category, 'Meat');
+	assert.equal(restoredLot.location, 'Freezer');
 	assert.equal(restoredLot.quantity, 500);
+	assert.equal(restoredLot.minQuantity, 750);
 	// Saturday's 2026-12-12 meal cannot use the 2026-12-09 lot, so the 500 g deficit remains intact
 	const uncheckedChicken = reopened.shopping.filter(
 		(item) => !item.checked && item.name.toLowerCase() === 'chicken'
@@ -14212,6 +14389,8 @@ test('reopenMeal and note conversion restore cleared dated lots with expires and
 	assert.ok(restoredFromNote);
 	assert.equal(restoredFromNote.expires, '2026-12-09');
 	assert.equal(restoredFromNote.category, 'Meat');
+	assert.equal(restoredFromNote.location, 'Freezer');
+	assert.equal(restoredFromNote.minQuantity, 750);
 
 	// Dated deductions falling back past directLot never merge into an undated lot
 	const undatedOnly: Ingredient[] = [

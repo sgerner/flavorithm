@@ -476,6 +476,57 @@ test('pantry item location validates optional trimmed strings up to 100 chars wi
 	assert.equal(appStateSchema.safeParse(tooLong).success, false);
 });
 
+test('pantry minQuantity schema validates positive bounded values, preserves them on fast-path clone, and rejects invalid thresholds', () => {
+	const base = buildFullNormalizedState();
+	const withMinQuantity = {
+		...base,
+		pantry: [
+			{
+				id: 'oil-1',
+				name: 'Olive oil',
+				quantity: 200,
+				unit: 'ml',
+				category: 'Oils & condiments',
+				minQuantity: 500
+			},
+			{
+				id: 'salt-1',
+				name: 'Sea salt',
+				quantity: 1,
+				unit: 'jar',
+				category: 'Spices'
+			}
+		]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(withMinQuantity), true);
+	const parsed = appStateSchema.safeParse(withMinQuantity);
+	assert.equal(parsed.success, true);
+	if (parsed.success) {
+		assert.equal(parsed.data.pantry[0]?.minQuantity, 500);
+		assert.equal('minQuantity' in (parsed.data.pantry[1] ?? {}), false);
+		assert.equal(isCanonicallyEqual(parsed.data, withMinQuantity), true);
+	}
+
+	// Zero, negative, over-limit, and non-numeric minQuantity rejected
+	for (const badMin of [0, -10, 1_000_001, Number.NaN, '500']) {
+		const invalid = {
+			...base,
+			pantry: [
+				{
+					id: 'oil-bad',
+					name: 'Olive oil',
+					quantity: 200,
+					unit: 'ml',
+					category: 'Oils & condiments',
+					minQuantity: badMin
+				}
+			]
+		};
+		assert.equal(appStateSchema.safeParse(invalid).success, false);
+		assert.equal(isStrictlyNormalizedKitchenState(invalid), false);
+	}
+});
+
 test('savedFilters schema validates, normalizes, enforces fast-path parity, and rejects invalid values or > 20 entries', () => {
 	const base = buildFullNormalizedState();
 	const withSavedFilters: AppState = {
@@ -640,15 +691,15 @@ test('savedFilters schema validates, normalizes, enforces fast-path parity, and 
 	assert.equal(isStrictlyNormalizedKitchenState(blankId), false);
 });
 
-test('PantryDeduction accepts legacy fixtures and preserves optional category and expires across schema and guest-storage', async () => {
+test('PantryDeduction preserves optional category, location, expires, and minQuantity across schema and guest storage', async () => {
 	const { sanitizeKitchenState } = await import('../src/lib/guest-storage.ts');
 	const base = buildFullNormalizedState();
 
-	// 1. Legacy fixture without category/expires remains strictly normalized
+	// Legacy deductions without optional metadata remain strictly normalized
 	assert.equal(isStrictlyNormalizedKitchenState(base), true);
 	assert.equal(appStateSchema.safeParse(base).success, true);
 
-	// 2. Updated fixture with category and expires validates on both fast path and Zod path
+	// Updated fixture with metadata validates on both fast path and Zod path
 	const withMeta: AppState = {
 		...base,
 		meals: [
@@ -661,7 +712,9 @@ test('PantryDeduction accepts legacy fixtures and preserves optional category an
 						quantity: 500,
 						unit: 'g',
 						category: 'Meat',
-						expires: '2026-12-09'
+						location: 'Freezer',
+						expires: '2026-12-09',
+						minQuantity: 750
 					}
 				]
 			}
@@ -672,7 +725,7 @@ test('PantryDeduction accepts legacy fixtures and preserves optional category an
 	assert.equal(parsed.success, true);
 	assert.deepEqual(parsed.data?.meals[0]?.pantryDeductions, withMeta.meals[0]?.pantryDeductions);
 
-	// 3. Whitespace-padded category/expires trim cleanly and blank values are omitted
+	// Whitespace-padded optional text is trimmed, minQuantity persists, and blank values are omitted
 	const padded = {
 		...base,
 		meals: [
@@ -685,7 +738,9 @@ test('PantryDeduction accepts legacy fixtures and preserves optional category an
 						quantity: 500,
 						unit: 'g',
 						category: '  Meat  ',
-						expires: '  2026-12-09  '
+						location: '  Freezer  ',
+						expires: '  2026-12-09  ',
+						minQuantity: 750
 					},
 					{
 						pantryId: 'p-2',
@@ -709,7 +764,9 @@ test('PantryDeduction accepts legacy fixtures and preserves optional category an
 			quantity: 500,
 			unit: 'g',
 			category: 'Meat',
-			expires: '2026-12-09'
+			location: 'Freezer',
+			expires: '2026-12-09',
+			minQuantity: 750
 		},
 		{
 			pantryId: 'p-2',
@@ -719,12 +776,23 @@ test('PantryDeduction accepts legacy fixtures and preserves optional category an
 		}
 	]);
 
-	// 4. guest-storage sanitizer preserves category and expires
+	// Guest-storage sanitizer preserves all deduction metadata
 	const sanitized = sanitizeKitchenState(padded);
 	assert.deepEqual(
 		sanitized.meals[0]?.pantryDeductions,
 		validatedPadded.meals[0]?.pantryDeductions
 	);
+
+	for (const badMinQuantity of [0, -1, 1_000_001, '750']) {
+		const invalid = structuredClone(withMeta);
+		invalid.meals[0]!.pantryDeductions![0]!.minQuantity = badMinQuantity as number;
+		assert.equal(appStateSchema.safeParse(invalid).success, false);
+		assert.equal(isStrictlyNormalizedKitchenState(invalid), false);
+	}
+	const tooLongLocation = structuredClone(withMeta);
+	tooLongLocation.meals[0]!.pantryDeductions![0]!.location = 'x'.repeat(101);
+	assert.equal(appStateSchema.safeParse(tooLongLocation).success, false);
+	assert.equal(isStrictlyNormalizedKitchenState(tooLongLocation), false);
 });
 
 test('appStateSchema and validateKitchenState accept fractional servings from 0.25 to 10,000 and reject out-of-range values', () => {

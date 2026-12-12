@@ -314,7 +314,8 @@ const rawPantryItemSchema = z.object({
 	location: z.string().max(100).optional(),
 	expires: z.string().max(50).optional(),
 	sample: z.boolean().optional(),
-	restockQuantity: z.number().positive().max(1_000_000).optional()
+	restockQuantity: z.number().positive().max(1_000_000).optional(),
+	minQuantity: z.number().positive().max(1_000_000).optional()
 });
 
 const rawPantryDeductionSchema = z.object({
@@ -323,7 +324,9 @@ const rawPantryDeductionSchema = z.object({
 	quantity: z.number().min(0).max(1_000_000),
 	unit: z.string().max(40),
 	category: z.string().max(100).optional(),
-	expires: z.string().max(50).optional()
+	location: z.string().max(100).optional(),
+	expires: z.string().max(50).optional(),
+	minQuantity: z.number().positive().max(1_000_000).optional()
 });
 
 const rawShoppingItemSchema = z.object({
@@ -487,6 +490,8 @@ export const appStateSchema = z
 			const expires = item.expires?.trim() || undefined;
 			const restockQuantity =
 				item.restockQuantity !== undefined ? normalizeZero(item.restockQuantity) : undefined;
+			const minQuantity =
+				item.minQuantity !== undefined ? normalizeZero(item.minQuantity) : undefined;
 			return {
 				id: item.id,
 				name: item.name,
@@ -496,7 +501,8 @@ export const appStateSchema = z
 				...(location !== undefined ? { location } : {}),
 				...(expires !== undefined ? { expires } : {}),
 				...(item.sample !== undefined ? { sample: item.sample } : {}),
-				...(restockQuantity !== undefined ? { restockQuantity } : {})
+				...(restockQuantity !== undefined ? { restockQuantity } : {}),
+				...(minQuantity !== undefined ? { minQuantity } : {})
 			};
 		});
 
@@ -542,14 +548,19 @@ export const appStateSchema = z
 				completedAt !== undefined && meal.pantryDeductions?.length
 					? meal.pantryDeductions.map((ded) => {
 							const category = ded.category?.trim() || undefined;
+							const location = ded.location?.trim() || undefined;
 							const expires = ded.expires?.trim() || undefined;
+							const minQuantity =
+								ded.minQuantity !== undefined ? normalizeZero(ded.minQuantity) : undefined;
 							return {
 								pantryId: ded.pantryId,
 								name: ded.name.trim(),
 								quantity: normalizeZero(ded.quantity),
 								unit: ded.unit,
 								...(category !== undefined ? { category } : {}),
-								...(expires !== undefined ? { expires } : {})
+								...(location !== undefined ? { location } : {}),
+								...(expires !== undefined ? { expires } : {}),
+								...(minQuantity !== undefined ? { minQuantity } : {})
 							};
 						})
 					: undefined;
@@ -763,7 +774,7 @@ const MENU_REQ = ['id', 'name', 'days', 'items'] as const;
 const MENU_ITEM_REQ = ['dayOffset', 'slot'] as const;
 const MENU_ITEM_OPT = ['recipeId', 'servings', 'note'] as const;
 const PANTRY_REQ = ['id', 'name', 'quantity', 'unit', 'category'] as const;
-const PANTRY_OPT = ['location', 'expires', 'sample', 'restockQuantity'] as const;
+const PANTRY_OPT = ['location', 'expires', 'sample', 'restockQuantity', 'minQuantity'] as const;
 const RECIPE_REQ = [
 	'id',
 	'title',
@@ -816,7 +827,7 @@ const MEAL_OPT = [
 	'sample'
 ] as const;
 const DED_REQ = ['pantryId', 'name', 'quantity', 'unit'] as const;
-const DED_OPT = ['category', 'expires'] as const;
+const DED_OPT = ['category', 'location', 'expires', 'minQuantity'] as const;
 const SHOPPING_REQ = ['id', 'name', 'quantity', 'unit', 'checked'] as const;
 const SHOPPING_OPT = [
 	'note',
@@ -982,7 +993,9 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			(item.expires !== undefined && !isAlreadyTrimmedString(item.expires, 1, 50)) ||
 			(item.sample !== undefined && typeof item.sample !== 'boolean') ||
 			(item.restockQuantity !== undefined &&
-				!(isCanonicalNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0))
+				!(isCanonicalNumber(item.restockQuantity, 0, 1_000_000) && item.restockQuantity > 0)) ||
+			(item.minQuantity !== undefined &&
+				!(isCanonicalNumber(item.minQuantity, 0, 1_000_000) && item.minQuantity > 0))
 		) {
 			return false;
 		}
@@ -1129,7 +1142,10 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 					!isCanonicalNumber(ded.quantity, 0, 1_000_000) ||
 					!isBoundedString(ded.unit, 0, 40) ||
 					(ded.category !== undefined && !isAlreadyTrimmedString(ded.category, 1, 100)) ||
-					(ded.expires !== undefined && !isAlreadyTrimmedString(ded.expires, 1, 50))
+					(ded.location !== undefined && !isAlreadyTrimmedString(ded.location, 1, 100)) ||
+					(ded.expires !== undefined && !isAlreadyTrimmedString(ded.expires, 1, 50)) ||
+					(ded.minQuantity !== undefined &&
+						!(isCanonicalNumber(ded.minQuantity, 0, 1_000_000) && ded.minQuantity > 0))
 				) {
 					return false;
 				}
@@ -1415,7 +1431,8 @@ function cloneNormalizedState(state: AppState): AppState {
 			...(item.location !== undefined ? { location: item.location } : {}),
 			...(item.expires !== undefined ? { expires: item.expires } : {}),
 			...(item.sample !== undefined ? { sample: item.sample } : {}),
-			...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {})
+			...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {}),
+			...(item.minQuantity !== undefined ? { minQuantity: item.minQuantity } : {})
 		})),
 		recipes: state.recipes.map((recipe) => ({
 			id: recipe.id,
@@ -1475,7 +1492,9 @@ function cloneNormalizedState(state: AppState): AppState {
 							quantity: ded.quantity,
 							unit: ded.unit,
 							...(ded.category !== undefined ? { category: ded.category } : {}),
-							...(ded.expires !== undefined ? { expires: ded.expires } : {})
+							...(ded.location !== undefined ? { location: ded.location } : {}),
+							...(ded.expires !== undefined ? { expires: ded.expires } : {}),
+							...(ded.minQuantity !== undefined ? { minQuantity: ded.minQuantity } : {})
 						}))
 					}
 				: {}),
