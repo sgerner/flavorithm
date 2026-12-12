@@ -7867,8 +7867,32 @@
 		);
 	}
 	function dismissCookingSession(match: ActiveCookingBarMatch) {
+		const previousSession = cloneCookingSession(cookingSessions[match.key]);
+		const previousSteps = cookingSteps[match.key] ? [...cookingSteps[match.key]] : undefined;
 		removeCookingSessionEntry(match.key);
 		delete cookingSteps[match.key];
+		if (!previousSession && !previousSteps) return;
+		const recipeId = match.recipe.id;
+		const recipeLabel = match.recipe.title.trim() || 'recipe';
+		notify(`Dismissed cooking session for ${recipeLabel}.`, () => {
+			if (
+				sessionKeyForRecipe(recipeId) !== match.key ||
+				!recipesById.has(recipeId) ||
+				selectedId === recipeId ||
+				cookingSessions[match.key] !== undefined ||
+				cookingSteps[match.key] !== undefined
+			) {
+				return;
+			}
+			if (previousSession) {
+				setCookingSessionEntry(match.key, cloneCookingSession(previousSession)!);
+			}
+			if (previousSteps) {
+				cookingSteps[match.key] = [...previousSteps];
+			} else {
+				delete cookingSteps[match.key];
+			}
+		});
 	}
 	function reconcileCookingSessionSteps(
 		recipeId: string,
