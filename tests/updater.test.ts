@@ -2994,12 +2994,27 @@ test('treats timeout exit codes 124 and 143 as transient, falls back to rollback
 		const candidateSha = h.commitAndPush({ 'version.txt': 'v2-timeout-cases\n' }, 'Timeout cases');
 		h.passWorkflowGates(candidateSha);
 
-		// Part A: GNU (124) and BusyBox (143) timeout exit codes with empty stderr are transient
-		for (const timeoutExitCode of [124, 143] as const) {
+		// Part A: GNU (124) and BusyBox (143) timeout exit codes are transient even when prior stderr mentions unauthorized/forbidden
+		const timeoutCases = [
+			{ exitCode: 124 as const, stderr: '', label: 'GNU timeout 124 with empty stderr' },
+			{ exitCode: 143 as const, stderr: '', label: 'BusyBox timeout 143 with empty stderr' },
+			{
+				exitCode: 124 as const,
+				stderr: 'WARN: prior build step logged unauthorized token hint before hanging\n',
+				label: 'GNU timeout 124 with unauthorized in stderr'
+			},
+			{
+				exitCode: 143 as const,
+				stderr: 'WARN: prior build step logged forbidden route check before SIGTERM\n',
+				label: 'BusyBox timeout 143 with forbidden in stderr'
+			}
+		] as const;
+
+		for (const timeoutCase of timeoutCases) {
 			h.writeDockerState({
 				failBuild: true,
-				failBuildStderr: '',
-				failBuildExitCode: timeoutExitCode,
+				failBuildStderr: timeoutCase.stderr,
+				failBuildExitCode: timeoutCase.exitCode,
 				containerStatus: 'running',
 				containerHealth: 'healthy'
 			});
@@ -3011,8 +3026,8 @@ test('treats timeout exit codes 124 and 143 as transient, falls back to rollback
 					FLAVORITHM_UPDATE_BUILD_RETRY_BASE_DELAY_SECONDS: '0'
 				}
 			});
-			assert.equal(res.code, 0, res.stderr);
-			assert.match(res.stdout, new RegExp(`exit ${timeoutExitCode}`));
+			assert.equal(res.code, 0, `${timeoutCase.label}: ${res.stderr}`);
+			assert.match(res.stdout, new RegExp(`exit ${timeoutCase.exitCode}`));
 			assert.equal(git(h.appDir, ['rev-parse', 'HEAD']), initialSha);
 			assert.equal(existsSync(join(h.stateDir, 'failed-sha')), false);
 			assert.equal(existsSync(join(h.stateDir, 'rollback-pending')), false);
@@ -3022,12 +3037,12 @@ test('treats timeout exit codes 124 and 143 as transient, falls back to rollback
 			assert.equal(
 				entries.filter((e) => e.args[0] === 'compose' && e.args.includes('build')).length,
 				2,
-				`Expected retry on timeout exit ${timeoutExitCode}`
+				`Expected retry on ${timeoutCase.label}`
 			);
 			assert.equal(
 				entries.filter((e) => e.args[0] === 'compose' && e.args.includes('up')).length,
 				0,
-				`Expected no container recreation when healthy on timeout exit ${timeoutExitCode}`
+				`Expected no container recreation when healthy on ${timeoutCase.label}`
 			);
 		}
 
@@ -3118,6 +3133,10 @@ test('records failed-sha immediately without retrying on deterministic build err
 		{
 			label: 'compiler line:col containing 404 and tuple (403, 4)',
 			stderr: 'ERROR: src/routes/+page.svelte:404:4 and (403, 4) failed in 401 ms\n'
+		},
+		{
+			label: 'deterministic error containing eof_marker identifier',
+			stderr: 'ERROR: parser failed at token: eof_marker in src/lib/parser.ts\n'
 		}
 	] as const;
 
@@ -3197,6 +3216,27 @@ test('retries real HTTP 500/502/503/504/429 registry and gateway errors and norm
 			label: 'transient 503 alongside unrelated line:col 404 tuple',
 			stderr:
 				'WARN: check src/routes/+page.svelte:404:4 (403, 4) 401 ms\nERROR: failed to solve: received unexpected HTTP status: 503\n'
+		},
+		{
+			label: 'Docker/BuildKit unexpected EOF',
+			stderr: 'ERROR: failed to copy: httpReadSeeker: failed open: unexpected EOF\n'
+		},
+		{
+			label: 'Go io.EOF registry drop',
+			stderr:
+				'ERROR: failed to do request: Head "https://registry-1.docker.io/v2/library/node/manifests/24": EOF\n'
+		},
+		{
+			label: 'BuildKit context canceled',
+			stderr: 'ERROR: failed to solve: Canceled: context canceled\n'
+		},
+		{
+			label: 'npm FETCH_ERROR',
+			stderr: 'npm error code FETCH_ERROR\nnpm error errno FETCH_ERROR\n'
+		},
+		{
+			label: 'npm Unexpected end of JSON input',
+			stderr: 'npm error Unexpected end of JSON input while parsing near "...truncated"\n'
 		}
 	] as const;
 
