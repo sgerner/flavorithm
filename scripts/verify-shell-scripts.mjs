@@ -594,6 +594,7 @@ function scanShellSource(source, ctx) {
 	const scanCommands = (stopAtCloseParen) => {
 		let cmdPos = true;
 		let inSetCommand = false;
+		let inCommandWrapper = false;
 		/** @type {'[' | 'test' | null} */
 		let testCommandKind = null;
 		let expectRedirectTarget = false;
@@ -606,6 +607,15 @@ function scanShellSource(source, ctx) {
 		 * @returns {CaseParseState | undefined}
 		 */
 		const currentCaseState = () => caseStack[caseStack.length - 1];
+
+		const resetCommandState = () => {
+			cmdPos = true;
+			inSetCommand = false;
+			inCommandWrapper = false;
+			testCommandKind = null;
+			expectRedirectTarget = false;
+			prevWordWasOptionO = false;
+		};
 
 		while (i < len) {
 			const ch = source[i] ?? '';
@@ -621,11 +631,7 @@ function scanShellSource(source, ctx) {
 				i += 1;
 				line += 1;
 				consumePendingHeredocs();
-				cmdPos = true;
-				inSetCommand = false;
-				testCommandKind = null;
-				expectRedirectTarget = false;
-				prevWordWasOptionO = false;
+				resetCommandState();
 				continue;
 			}
 
@@ -641,28 +647,16 @@ function scanShellSource(source, ctx) {
 				const caseState = currentCaseState();
 				if (caseState === 'patternStart' || caseState === 'pattern') {
 					caseStack[caseStack.length - 1] = 'body';
-					cmdPos = true;
-					inSetCommand = false;
-					testCommandKind = null;
-					expectRedirectTarget = false;
-					prevWordWasOptionO = false;
+					resetCommandState();
 					continue;
 				}
 				if (subshellDepth > 0) {
 					subshellDepth -= 1;
-					cmdPos = true;
-					inSetCommand = false;
-					testCommandKind = null;
-					expectRedirectTarget = false;
-					prevWordWasOptionO = false;
+					resetCommandState();
 					continue;
 				}
 				if (stopAtCloseParen) return;
-				cmdPos = true;
-				inSetCommand = false;
-				testCommandKind = null;
-				expectRedirectTarget = false;
-				prevWordWasOptionO = false;
+				resetCommandState();
 				continue;
 			}
 
@@ -679,20 +673,12 @@ function scanShellSource(source, ctx) {
 					}
 					i += 2;
 					subshellDepth += 2;
-					cmdPos = true;
-					inSetCommand = false;
-					testCommandKind = null;
-					expectRedirectTarget = false;
-					prevWordWasOptionO = false;
+					resetCommandState();
 					continue;
 				}
 				i += 1;
 				subshellDepth += 1;
-				cmdPos = true;
-				inSetCommand = false;
-				testCommandKind = null;
-				expectRedirectTarget = false;
-				prevWordWasOptionO = false;
+				resetCommandState();
 				continue;
 			}
 
@@ -703,11 +689,7 @@ function scanShellSource(source, ctx) {
 				if (isDoubleSemi && currentCaseState() === 'body') {
 					caseStack[caseStack.length - 1] = 'patternStart';
 				}
-				cmdPos = true;
-				inSetCommand = false;
-				testCommandKind = null;
-				expectRedirectTarget = false;
-				prevWordWasOptionO = false;
+				resetCommandState();
 				continue;
 			}
 
@@ -728,11 +710,7 @@ function scanShellSource(source, ctx) {
 					caseStack[caseStack.length - 1] = 'pattern';
 					continue;
 				}
-				cmdPos = true;
-				inSetCommand = false;
-				testCommandKind = null;
-				expectRedirectTarget = false;
-				prevWordWasOptionO = false;
+				resetCommandState();
 				continue;
 			}
 
@@ -748,11 +726,7 @@ function scanShellSource(source, ctx) {
 					continue;
 				}
 				i += source[i + 1] === '&' ? 2 : 1;
-				cmdPos = true;
-				inSetCommand = false;
-				testCommandKind = null;
-				expectRedirectTarget = false;
-				prevWordWasOptionO = false;
+				resetCommandState();
 				continue;
 			}
 
@@ -925,11 +899,29 @@ function scanShellSource(source, ctx) {
 					failPosix("extended test '[[' is not POSIX", wordStartLine);
 				}
 				cmdPos = false;
+				inCommandWrapper = false;
 				prevWordWasOptionO = false;
 				continue;
 			}
 
 			if (cmdPos) {
+				if (inCommandWrapper) {
+					if (isPlain && /^-p+$/.test(plainWord)) {
+						prevWordWasOptionO = false;
+						continue;
+					}
+					if (isPlain && plainWord === '--') {
+						inCommandWrapper = false;
+						prevWordWasOptionO = false;
+						continue;
+					}
+					inCommandWrapper = false;
+					if (isPlain && plainWord.length > 1 && plainWord[0] === '-') {
+						cmdPos = false;
+						prevWordWasOptionO = false;
+						continue;
+					}
+				}
 				if (isPlain) {
 					if (plainWord === 'case') {
 						caseStack.push('word');
@@ -945,6 +937,12 @@ function scanShellSource(source, ctx) {
 					}
 					if (ctx.isPosix && POSIX_DISALLOWED_KEYWORDS.has(plainWord) && source[i] !== ')') {
 						failPosix(`'${plainWord}' is not POSIX in command position`, wordStartLine);
+					}
+					if (plainWord === 'command') {
+						inCommandWrapper = true;
+						cmdPos = true;
+						prevWordWasOptionO = false;
+						continue;
 					}
 					if (plainWord === 'set') {
 						inSetCommand = true;

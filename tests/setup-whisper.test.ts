@@ -535,6 +535,9 @@ test('verify-shell-scripts validates live hooks and POSIX scripts, rejects Bashi
 				'if [ "$fallback" = "default" ] && test "$fallback" = "default" && [ "$fallback" != "==" ]; then',
 				'  printf "%s\\n" ok',
 				'fi',
+				'if command test "$fallback" = "default" && command [ "$fallback" = "default" ] && command -p test "$fallback" = "default" && command -p -- [ "$fallback" != "==" ]; then',
+				'  command -v test >/dev/null && command -v local >/dev/null || true',
+				'fi',
 				'case_out="$(case "$fallback" in (a|b) printf "%s" ab ;; esac)"',
 				'subshell_out="$( (printf "%s" sub); printf "%s" "$case_out" )"',
 				'bt_out=`printf "%s" "$subshell_out"`',
@@ -657,6 +660,26 @@ test('verify-shell-scripts validates live hooks and POSIX scripts, rejects Bashi
 		{
 			label: 'test command equality operator ==',
 			script: '#!/bin/sh\nif test "$a" == "$b"; then echo ok; fi\n',
+			expectedError: /test equality operator '==' is not POSIX/
+		},
+		{
+			label: 'command-wrapped test equality operator ==',
+			script: '#!/bin/sh\nif command test "$a" == "$b"; then echo ok; fi\n',
+			expectedError: /test equality operator '==' is not POSIX/
+		},
+		{
+			label: 'command-wrapped bracket test equality operator ==',
+			script: '#!/bin/sh\nif command [ "$a" == "$b" ]; then echo ok; fi\n',
+			expectedError: /test equality operator '==' is not POSIX/
+		},
+		{
+			label: 'command -p wrapped test equality operator ==',
+			script: '#!/bin/sh\nif command -p test "$a" == "$b"; then echo ok; fi\n',
+			expectedError: /test equality operator '==' is not POSIX/
+		},
+		{
+			label: 'command -p -- wrapped bracket test equality operator ==',
+			script: '#!/bin/sh\nif command -p -- [ "$a" == "$b" ]; then echo ok; fi\n',
 			expectedError: /test equality operator '==' is not POSIX/
 		},
 		{
