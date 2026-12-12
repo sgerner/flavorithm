@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import { createInitialState, createNewUserState, defaultPreferences } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
-import { writePendingJournal } from '../src/lib/offline-sync.ts';
+import {
+	enqueueCoverUploadIds,
+	readPendingJournal,
+	writePendingJournal
+} from '../src/lib/offline-sync.ts';
 import {
 	classifyLocalStartupAuthFailure,
 	clearGuestData,
@@ -264,6 +268,22 @@ test('classifyLocalStartupAuthFailure treats only confirmed HTTP 401 errors as s
 	assert.equal(classifyLocalStartupAuthFailure(undefined), 'recover_cached');
 	assert.equal(classifyLocalStartupAuthFailure('401'), 'recover_cached');
 	assert.equal(classifyLocalStartupAuthFailure([401]), 'recover_cached');
+});
+
+test('restoreExpiredSessionAccount restores cached account when pending journal is empty and cover upload queue has queued IDs', () => {
+	const user: User = {
+		id: 'user-cover-only',
+		householdId: 'home-cover-only',
+		name: 'Ada',
+		email: 'ada-covers@example.test'
+	};
+	const values = new Map<string, string>([['flavorithm-last-account', JSON.stringify(user)]]);
+	const storage = memoryStorage(values);
+	assert.equal(restoreExpiredSessionAccount(storage), null);
+
+	enqueueCoverUploadIds(storage, user, ['a'.repeat(64)]);
+	assert.equal(readPendingJournal(storage, user).records.length, 0);
+	assert.deepEqual(restoreExpiredSessionAccount(storage), user);
 });
 
 test('clearGuestKitchen and clearGuestData remove only guest keys and tolerate storage errors', () => {
