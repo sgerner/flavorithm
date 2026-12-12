@@ -330,6 +330,7 @@
 		formatPinnedQuickAddNotice,
 		pantryFocusSelectors,
 		resolveNextSurvivingRowId,
+		createShoppingItemFromSuggestion,
 		shoppingFocusSelectors,
 		shoppingSourceLabel as formatShoppingSourceLabel,
 		switchShoppingDraft,
@@ -337,7 +338,8 @@
 		togglePantryItemStock,
 		type PantryFocusKind,
 		type ShoppingDraftWithId,
-		type ShoppingNoteDraft
+		type ShoppingNoteDraft,
+		type ShoppingQuickAddSelection
 	} from '#lib/list-editors.ts';
 	import {
 		COMPLEXITY_VALUES,
@@ -587,6 +589,7 @@
 		snapshotWorkflowOwner
 	} from '#lib/client-workflows.ts';
 	import {
+		classifyLocalStartupAuthFailure,
 		clearGuestData,
 		clearGuestKitchen,
 		HOUSEHOLD_LOCKED_EDIT_MESSAGE,
@@ -2668,10 +2671,19 @@
 			? validateLeftoverServings(leftoverServings, effectiveCookMaxServings)
 			: ''
 	);
+	function validateStagedScanExpiry(expires?: string): string {
+		const trimmed = (expires ?? '').trim();
+		return trimmed && !normalizePantryExpiryDate(trimmed) ? 'Enter a valid best-before date.' : '';
+	}
 	let stagedScanErrors = $derived(
 		formSubmitted && modal === 'pantry'
 			? new Map(stagedScanItems.map((item) => [item.id, validateStagedScanItem(item)]))
 			: new Map<string, ReturnType<typeof validateStagedScanItem>>()
+	);
+	let stagedScanExpiryErrors = $derived(
+		formSubmitted && modal === 'pantry'
+			? new Map(stagedScanItems.map((item) => [item.id, validateStagedScanExpiry(item.expires)]))
+			: new Map<string, string>()
 	);
 	let pantryFieldError = $derived(
 		formSubmitted &&
@@ -2683,6 +2695,7 @@
 	let pantryExpiresError = $derived(
 		formSubmitted &&
 			modal === 'pantry' &&
+			(stagedScanItems.length === 0 || Boolean(pantryInput.trim())) &&
 			Boolean(pantryExpires.trim()) &&
 			!normalizePantryExpiryDate(pantryExpires)
 			? 'Enter a valid best-before date.'
@@ -5522,42 +5535,54 @@
 					renewManagedSession(error);
 				} else {
 					const store = safeBrowserStorage('localStorage');
-					const expiredUser = store ? restoreExpiredSessionAccount(store) : null;
-					const cachedUser = store ? readCachedAccount(store) : null;
+					const failureKind = classifyLocalStartupAuthFailure(error);
+					const errorMessage = error instanceof Error ? error.message : '';
 					if (user) {
 						// A transient startup auth failure must not discard an already verified tab identity.
 						// A confirmed 401 has already marked the session expired in request().
-					} else if (expiredUser) {
-						kitchenPersistence?.cancel();
-						clearHouseholdViewState();
-						kitchen = createNewUserState();
-						markKitchenClean();
-						user = expiredUser;
-						syncStatusOwner(true);
-						showStarter = false;
-						kitchenLoaded = true;
-						kitchenSync?.restore(expiredUser);
-						if (online) kitchenSync?.failLoad((error as Error).message);
-						markSessionExpired((error as Error).message, { preserveCoverQueue: true });
-					} else if (cachedUser) {
-						void clearCachedCoversExcept(readCoverUploadQueue(store, cachedUser).ids);
-						kitchenPersistence?.cancel();
-						clearHouseholdViewState();
-						kitchen = createNewUserState();
-						markKitchenClean();
-						user = cachedUser;
-						syncStatusOwner(true);
-						showStarter = false;
-						kitchenLoaded = true;
-						kitchenSync?.restore(cachedUser);
-					} else restoreGuestSession();
+					} else if (failureKind === 'session_expired') {
+						const expiredUser = store ? restoreExpiredSessionAccount(store) : null;
+						if (expiredUser) {
+							kitchenPersistence?.cancel();
+							clearHouseholdViewState();
+							kitchen = createNewUserState();
+							markKitchenClean();
+							user = expiredUser;
+							syncStatusOwner(true);
+							showStarter = false;
+							kitchenLoaded = true;
+							kitchenSync?.restore(expiredUser);
+							if (online) kitchenSync?.failLoad(errorMessage);
+							markSessionExpired(errorMessage || undefined, { preserveCoverQueue: true });
+						} else {
+							restoreGuestSession();
+						}
+					} else {
+						const cachedUser = store ? readCachedAccount(store) : null;
+						if (cachedUser) {
+							void clearCachedCoversExcept(readCoverUploadQueue(store, cachedUser).ids);
+							kitchenPersistence?.cancel();
+							clearHouseholdViewState();
+							kitchen = createNewUserState();
+							markKitchenClean();
+							user = cachedUser;
+							syncStatusOwner(true);
+							showStarter = false;
+							kitchenLoaded = true;
+							hydrateCoverQueueForUser(cachedUser);
+							kitchenSync?.restore(cachedUser);
+							if (online) kitchenSync?.failLoad(errorMessage);
+						} else {
+							restoreGuestSession();
+						}
+					}
 				}
 				syncing = false;
-				notify(
-					managedAuth
-						? 'Your organization session could not be confirmed. Reconnect to continue.'
-						: 'Working locally. Pending edits will retry when you reconnect.'
-				);
+				if (managedAuth) {
+					notify('Your organization session could not be confirmed. Reconnect to continue.');
+				} else if (!sessionExpired) {
+					notify('Working locally. Pending edits will retry when you reconnect.');
+				}
 				if (!managedAuth && !sessionExpired) {
 					resumePendingImportClipAfterHydration(false);
 				}
@@ -6130,13 +6155,14 @@
 		}
 		const boundedInput = pantryInput.slice(0, 20_000);
 		const hasManualInput = Boolean(pantryInput.trim());
-		const trimmedBatchExpires = pantryExpires.trim();
+		const validatesBatchExpires = stagedScanItems.length === 0 || hasManualInput;
+		const trimmedBatchExpires = validatesBatchExpires ? pantryExpires.trim() : '';
 		const batchExpires = normalizePantryExpiryDate(trimmedBatchExpires);
 		const { items: parsedManual, rejectedCount: rejectedManual } =
 			parseIngredientBatch(boundedInput);
 		const hasInvalidStagedScanItem = stagedScanItems.some((item) => {
 			const rowError = validateStagedScanItem(item);
-			return Boolean(rowError.name || rowError.quantity);
+			return Boolean(rowError.name || rowError.quantity || validateStagedScanExpiry(item.expires));
 		});
 		const hasInvalidManualInput =
 			(stagedScanItems.length === 0 || hasManualInput) &&
@@ -7895,8 +7921,32 @@
 		);
 	}
 	function dismissCookingSession(match: ActiveCookingBarMatch) {
+		const previousSession = cloneCookingSession(cookingSessions[match.key]);
+		const previousSteps = cookingSteps[match.key] ? [...cookingSteps[match.key]] : undefined;
 		removeCookingSessionEntry(match.key);
 		delete cookingSteps[match.key];
+		if (!previousSession && !previousSteps) return;
+		const recipeId = match.recipe.id;
+		const recipeLabel = match.recipe.title.trim() || 'recipe';
+		notify(`Dismissed cooking session for ${recipeLabel}.`, () => {
+			if (
+				sessionKeyForRecipe(recipeId) !== match.key ||
+				!recipesById.has(recipeId) ||
+				selectedId === recipeId ||
+				cookingSessions[match.key] !== undefined ||
+				cookingSteps[match.key] !== undefined
+			) {
+				return;
+			}
+			if (previousSession) {
+				setCookingSessionEntry(match.key, cloneCookingSession(previousSession)!);
+			}
+			if (previousSteps) {
+				cookingSteps[match.key] = [...previousSteps];
+			} else {
+				delete cookingSteps[match.key];
+			}
+		});
 	}
 	function reconcileCookingSessionSteps(
 		recipeId: string,
@@ -9186,7 +9236,9 @@
 				return { status: 'conflict', conflicts: result.conflicts };
 			}
 			const returnTarget = editorReturnFocus;
-			kitchen = upsertEditedRecipe(kitchen, { ...result.recipe, saved: true });
+			kitchen = upsertEditedRecipe(kitchen, { ...result.recipe, saved: true }, undefined, {
+				preserveNutritionStale: true
+			});
 			if (previous) {
 				reconcileCookingSessionSteps(result.recipe.id, previous.steps, result.recipe.steps);
 			}
@@ -9807,18 +9859,26 @@
 			clearEditingShoppingNoteState();
 		}
 	}
-	function addShoppingQuickItem() {
+	function addShoppingQuickItem(selection?: ShoppingQuickAddSelection) {
 		if (!requireActiveHouseholdSession()) return;
-		const raw = shoppingText.trim();
-		if (!raw) return;
-		voiceController.stopForInteraction();
-		const parsed = voiceController.parseShoppingQuickAdd(raw);
-		if (parsed.error) {
-			notify(parsed.error);
-			return;
+		let additions: AppState['shopping'];
+		if (selection) {
+			voiceController.stopForInteraction();
+			const item = createShoppingItemFromSuggestion(selection);
+			if (!item) return;
+			additions = [item];
+		} else {
+			const raw = shoppingText.trim();
+			if (!raw) return;
+			voiceController.stopForInteraction();
+			const parsed = voiceController.parseShoppingQuickAdd(raw);
+			if (parsed.error) {
+				notify(parsed.error);
+				return;
+			}
+			additions = parsed.items;
+			if (!additions.length) return;
 		}
-		const additions = parsed.items;
-		if (!additions.length) return;
 		if (kitchen.shopping.length >= 1_000) {
 			notify('Your shopping list can hold up to 1,000 items.');
 			return;
@@ -16589,56 +16649,91 @@
 								}}>Clear scanned</button
 							>
 						</div>
+						<div class="staged-scan-columns" aria-hidden="true">
+							<span>Ingredient</span>
+							<span>Qty</span>
+							<span>Unit</span>
+							<span>Category</span>
+							<span>Best before</span>
+							<span></span>
+						</div>
 						<div class="staged-scan-list">
 							{#each stagedScanItems as item, i (item.id)}{@const rowError = stagedScanErrors.get(
 									item.id
-								)}{@const nameAria = fieldAria(`staged-scan-${i}-name`, {
-									error: rowError?.name
-								})}{@const qtyAria = fieldAria(`staged-scan-${i}-quantity`, {
+								)}{@const expiresError =
+									stagedScanExpiryErrors.get(item.id) ?? ''}{@const nameAria = fieldAria(
+									`staged-scan-${i}-name`,
+									{
+										error: rowError?.name
+									}
+								)}{@const qtyAria = fieldAria(`staged-scan-${i}-quantity`, {
 									error: rowError?.quantity
+								})}{@const expiresAria = fieldAria(`staged-scan-${i}-expires`, {
+									error: expiresError
 								})}
 								<div class="staged-scan-row">
-									<input
-										class="staged-scan-name"
-										aria-label="Scanned ingredient name"
-										bind:value={item.name}
-										maxlength="100"
-										onblur={() => normalizeStagedScanItem(item)}
-										{...nameAria.props}
-									/><input
-										class="staged-scan-qty"
-										aria-label={`Quantity of ${item.name || 'ingredient'}`}
-										type="number"
-										min="0.01"
-										max="1000000"
-										step="any"
-										bind:value={item.quantity}
-										onblur={() => normalizeStagedScanItem(item)}
-										{...qtyAria.props}
-									/><input
-										class="staged-scan-unit"
-										aria-label={`Unit for ${item.name || 'ingredient'}`}
-										bind:value={item.unit}
-										maxlength="40"
-										onblur={() => normalizeStagedScanItem(item)}
-									/><input
-										class="staged-scan-category"
-										aria-label={`Category for ${item.name || 'ingredient'}`}
-										bind:value={item.category}
-										maxlength="60"
-										onblur={() => normalizeStagedScanItem(item)}
-									/><input
-										class="staged-scan-expires"
-										type="date"
-										aria-label={`Best before for ${item.name || 'ingredient'}`}
-										bind:value={
-											() => item.expires ?? '',
-											(value) => {
-												item.expires = value;
+									<div class="staged-scan-field staged-scan-field-name">
+										<span class="staged-scan-field-label" aria-hidden="true">Ingredient</span>
+										<input
+											class="staged-scan-name"
+											aria-label="Scanned ingredient name"
+											bind:value={item.name}
+											maxlength="100"
+											onblur={() => normalizeStagedScanItem(item)}
+											{...nameAria.props}
+										/>
+									</div>
+									<div class="staged-scan-field">
+										<span class="staged-scan-field-label" aria-hidden="true">Qty</span>
+										<input
+											class="staged-scan-qty"
+											aria-label={`Quantity of ${item.name || 'ingredient'}`}
+											type="number"
+											min="0.01"
+											max="1000000"
+											step="any"
+											bind:value={item.quantity}
+											onblur={() => normalizeStagedScanItem(item)}
+											{...qtyAria.props}
+										/>
+									</div>
+									<div class="staged-scan-field">
+										<span class="staged-scan-field-label" aria-hidden="true">Unit</span>
+										<input
+											class="staged-scan-unit"
+											aria-label={`Unit for ${item.name || 'ingredient'}`}
+											bind:value={item.unit}
+											maxlength="40"
+											onblur={() => normalizeStagedScanItem(item)}
+										/>
+									</div>
+									<div class="staged-scan-field staged-scan-field-category">
+										<span class="staged-scan-field-label" aria-hidden="true">Category</span>
+										<input
+											class="staged-scan-category"
+											aria-label={`Category for ${item.name || 'ingredient'}`}
+											bind:value={item.category}
+											maxlength="60"
+											onblur={() => normalizeStagedScanItem(item)}
+										/>
+									</div>
+									<div class="staged-scan-field staged-scan-field-expires">
+										<span class="staged-scan-field-label" aria-hidden="true">Best before</span>
+										<input
+											class="staged-scan-expires"
+											type="date"
+											aria-label={`Best before for ${item.name || 'ingredient'}`}
+											bind:value={
+												() => item.expires ?? '',
+												(value) => {
+													item.expires = value;
+												}
 											}
-										}
-										onblur={() => normalizeStagedScanItem(item)}
-									/><button
+											onblur={() => normalizeStagedScanItem(item)}
+											{...expiresAria.props}
+										/>
+									</div>
+									<button
 										type="button"
 										class="icon-button"
 										aria-label={stagedScanLabels.get(item.id) ??
@@ -16657,6 +16752,12 @@
 											role="alert"
 										>
 											{rowError.quantity}
+										</p>{/if}{#if expiresError}<p
+											class="error field-error"
+											id={expiresAria.errorId}
+											role="alert"
+										>
+											{expiresError}
 										</p>{/if}
 								</div>{/each}
 						</div>
@@ -16678,19 +16779,21 @@
 							{...field}></textarea>
 					{/snippet}
 				</FormField>
-				<FormField
-					id="pantry-expires"
-					label="Best before (optional)"
-					help={stagedScanItems.length > 0
-						? 'Applies to additional ingredients entered above.'
-						: 'Applies this best-before date to all ingredients added in this batch.'}
-					error={pantryExpiresError}
-					alert
-				>
-					{#snippet children(field)}
-						<input type="date" bind:value={pantryExpires} {...field} />
-					{/snippet}
-				</FormField>
+				{#if stagedScanItems.length === 0 || Boolean(pantryInput.trim())}
+					<FormField
+						id="pantry-expires"
+						label="Best before (optional)"
+						help={stagedScanItems.length > 0
+							? 'Applies to additional ingredients entered above.'
+							: 'Applies this best-before date to all ingredients added in this batch.'}
+						error={pantryExpiresError}
+						alert
+					>
+						{#snippet children(field)}
+							<input type="date" bind:value={pantryExpires} {...field} />
+						{/snippet}
+					</FormField>
+				{/if}
 				{#if stagedScanFile}<div class="staged-scan" role="status">
 						<div class="staged-scan-preview">
 							{#if stagedScanPreview}<img
@@ -17506,8 +17609,8 @@
 							{/if}
 						</div>
 						<p class="backup-replace-warning">
-							Existing recipes, cover photos, pantry items, planned meals, shopping items, and
-							preferences will be overwritten. You can undo right after importing.
+							Existing recipes, cover photos, pantry items, planned meals, shopping items, saved
+							menus, and preferences will be overwritten. You can undo right after importing.
 						</p>
 						<div class="unsynced-exit-actions">
 							<button
@@ -18349,7 +18452,7 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 10px;
-		flex-wrap: nowrap;
+		flex-wrap: wrap;
 		padding: 8px 12px;
 		margin: 0 0 12px;
 		background: var(--wash);
@@ -18362,14 +18465,12 @@
 		flex-direction: column;
 		gap: 1px;
 		min-width: 0;
-		flex: 1 1 auto;
+		flex: 1 1 160px;
 	}
 	.cooking-resume-title {
 		display: block;
 		min-width: 0;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		overflow-wrap: anywhere;
 		color: var(--ink);
 		font-size: 13px;
 		line-height: 1.3;
@@ -18377,9 +18478,7 @@
 	.cooking-resume-meta {
 		display: block;
 		min-width: 0;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		overflow-wrap: anywhere;
 		color: var(--muted);
 		font-size: 12px;
 		line-height: 1.3;
@@ -18387,8 +18486,10 @@
 	.cooking-resume-actions {
 		display: inline-flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: 6px;
 		flex-shrink: 0;
+		max-width: 100%;
 	}
 	.cooking-resume-button,
 	.cooking-dismiss-button {
@@ -19106,6 +19207,16 @@
 		font-size: 14px;
 		font-weight: 600;
 	}
+	.staged-scan-columns {
+		display: grid;
+		grid-template-columns: minmax(0, 1.5fr) 66px 76px minmax(0, 1fr) minmax(134px, 1.1fr) 44px;
+		gap: 8px;
+		margin-bottom: 4px;
+		font-size: 11px;
+		font-weight: 600;
+		color: var(--muted);
+		letter-spacing: 0.02em;
+	}
 	.staged-scan-list {
 		display: flex;
 		flex-direction: column;
@@ -19117,7 +19228,21 @@
 		align-items: center;
 		gap: 8px;
 	}
+	.staged-scan-field {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		min-width: 0;
+	}
+	.staged-scan-field-label {
+		display: none;
+		font-size: 11px;
+		font-weight: 600;
+		color: var(--muted);
+		letter-spacing: 0.02em;
+	}
 	.staged-scan-row input {
+		width: 100%;
 		min-width: 0;
 		padding: 8px 10px;
 		background: var(--paper);
@@ -19132,17 +19257,24 @@
 		margin: 0;
 	}
 	@media (max-width: 650px) {
+		.staged-scan-columns {
+			display: none;
+		}
+		.staged-scan-field-label {
+			display: block;
+		}
 		.staged-scan-row {
 			grid-template-columns: 72px 76px minmax(0, 1fr) 44px;
+			align-items: end;
 		}
-		.staged-scan-name {
+		.staged-scan-field-name {
 			grid-column: 1 / -1;
 		}
-		.staged-scan-category {
+		.staged-scan-field-category {
 			grid-column: 3 / -1;
 			min-width: 0;
 		}
-		.staged-scan-expires {
+		.staged-scan-field-expires {
 			grid-column: 1 / -2;
 		}
 	}
@@ -19729,6 +19861,7 @@
 	.menus-save-zone {
 		display: grid;
 		gap: 10px;
+		min-width: 0;
 		padding-right: 24px;
 		border-right: 1px solid var(--line);
 	}
@@ -19748,14 +19881,16 @@
 	.menus-save-controls {
 		display: flex;
 		align-items: stretch;
+		flex-wrap: wrap;
 		gap: 8px;
 	}
 	.menus-save-controls input {
-		flex: 1 1 auto;
+		flex: 1 1 150px;
 		min-width: 0;
 	}
 	.menus-save-controls .primary {
 		flex: 0 0 auto;
+		max-width: 100%;
 		white-space: nowrap;
 	}
 	.menus-zone-caption {
@@ -19782,6 +19917,8 @@
 	}
 	.menus-segmented {
 		display: inline-flex;
+		flex-wrap: wrap;
+		max-width: 100%;
 		padding: 2px;
 		border: 1px solid var(--control-border);
 		background: var(--wash);
@@ -19815,6 +19952,7 @@
 	}
 	.menus-start-date-row input[type='date'] {
 		width: auto;
+		max-width: 100%;
 		min-height: 34px;
 		padding: 4px 8px;
 		font-size: 13px;
@@ -19827,18 +19965,20 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 12px;
+		flex-wrap: wrap;
+		gap: 8px 12px;
 		padding: 8px 12px;
 		border: 1px solid var(--line);
 		background: var(--wash);
 		min-width: 0;
 	}
 	.menus-saved-info {
+		flex: 1 1 110px;
 		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		white-space: normal;
+		overflow-wrap: anywhere;
 		font-size: 13px;
+		line-height: 1.35;
 		color: var(--ink);
 	}
 	.menus-saved-name {
@@ -19850,8 +19990,10 @@
 	.menus-saved-actions {
 		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: 4px;
 		flex: 0 0 auto;
+		max-width: 100%;
 	}
 	.menus-apply-btn {
 		padding: 6px 10px;
@@ -19947,9 +20089,9 @@
 		background: var(--wash);
 		border-color: var(--control-border);
 	}
-	@media (max-width: 820px) {
+	@media (max-width: 900px) {
 		.menus-panel-grid {
-			grid-template-columns: 1fr;
+			grid-template-columns: minmax(0, 1fr);
 		}
 		.menus-save-zone {
 			padding-right: 0;
@@ -19959,6 +20101,26 @@
 		}
 	}
 	@media (max-width: 650px) {
+		.menus-panel {
+			padding: 14px;
+		}
+		.menus-save-controls input,
+		.menus-save-controls .primary,
+		.menus-segmented button,
+		.menus-panel .text-button,
+		.menus-start-date-row input[type='date'],
+		.menus-apply-btn {
+			min-height: 44px;
+		}
+		.menus-panel .text-button {
+			min-width: 44px;
+		}
+		.menus-icon-btn {
+			width: 44px;
+			height: 44px;
+			min-width: 44px;
+			min-height: 44px;
+		}
 		:global(.main-content:has(.week-servings-panel)) {
 			padding-bottom: max(
 				calc(15.5rem + env(safe-area-inset-bottom)),
