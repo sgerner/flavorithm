@@ -4606,6 +4606,7 @@ function restockPantryLots(
 		skipStockedBuckets?: boolean;
 		raiseUnscopedQuantity?: boolean;
 		resolveQuantity?: (item: Ingredient, lotUnit: UnitInfo) => number;
+		targetStore?: string;
 	}
 ): {
 	pantry: Ingredient[];
@@ -4619,6 +4620,14 @@ function restockPantryLots(
 	const skipStockedBuckets = options?.skipStockedBuckets ?? true;
 	const raiseUnscopedQuantity = options?.raiseUnscopedQuantity ?? false;
 	const selection = selectedIds ? new Set(selectedIds) : undefined;
+	const storeFilter = options?.targetStore?.trim();
+	const filterByStore = Boolean(storeFilter && storeFilter !== 'all');
+	const targetStoreKey =
+		storeFilter === UNASSIGNED_SHOPPING_STORE ? '' : normalizeShoppingStoreKey(storeFilter);
+	const normalizedTargetStore =
+		filterByStore && storeFilter !== UNASSIGNED_SHOPPING_STORE
+			? normalizeShoppingStore(storeFilter)
+			: undefined;
 	const nextPantry: Ingredient[] = [];
 	const uncheckedShopping = shopping.filter((item) => !item.checked).map((item) => ({ ...item }));
 	const checkedShopping = shopping.filter((item) => item.checked).map((item) => ({ ...item }));
@@ -4675,6 +4684,9 @@ function restockPantryLots(
 			scopedUncheckedByBucket = new Map();
 			for (const entry of uncheckedShopping) {
 				if (!entry.name.trim()) continue;
+				if (filterByStore && normalizeShoppingStoreKey(entry.store) !== targetStoreKey) {
+					continue;
+				}
 				const targetMap = entry.sourceKey ? scopedUncheckedByBucket : unscopedUncheckedByBucket;
 				const entryUnit = unitInfo(entry.unit.trim() || 'piece');
 				const entryKey = bucketKeyForUnit(entry.name, entryUnit);
@@ -4811,6 +4823,7 @@ function restockPantryLots(
 			quantity,
 			unit,
 			checked: false,
+			...(normalizedTargetStore ? { store: normalizedTargetStore } : {}),
 			...(category ? { category } : {}),
 			...(isSample ? { sample: true } : {})
 		};
@@ -4938,6 +4951,133 @@ export function discardExpiredPantryItems(
 		nextPantry.push({ ...item });
 	}
 	return { pantry: nextPantry, discardedCount };
+}
+
+/** Add arbitrary selected pantry items to the shopping list without duplicating compatible unchecked entries, keeping selected items in the pantry. */
+export function restockSelectedPantryItems(
+	pantry: Ingredient[],
+	shopping: ShoppingItem[],
+	selectedIds: Iterable<string>,
+	createId: () => string = () => globalThis.crypto.randomUUID(),
+	now: Date = new Date(),
+	targetStore?: string
+): { pantry: Ingredient[]; shopping: ShoppingItem[]; restockedCount: number; addedCount: number } {
+	const selection = new Set(selectedIds);
+	if (selection.size === 0) {
+		return {
+			pantry: pantry.map((item) => ({ ...item })),
+			shopping: shopping.map((item) => ({ ...item })),
+			restockedCount: 0,
+			addedCount: 0
+		};
+	}
+	const {
+		pantry: nextPantry,
+		shopping: nextShopping,
+		restockedCount,
+		addedCount
+	} = restockPantryLots(pantry, shopping, () => true, selection, createId, now, {
+		keepMatchedLots: true,
+		targetStore
+	});
+	return { pantry: nextPantry, shopping: nextShopping, restockedCount, addedCount };
+}
+
+/** Move selected pantry items to a normalized category (trimmed, max 100 chars). */
+export function recategorizePantryItems(
+	pantry: Ingredient[],
+	selectedIds: Iterable<string>,
+	category: string
+): { pantry: Ingredient[]; updatedCount: number } {
+	const normalizedCategory = category.trim().slice(0, 100);
+	const selection = new Set(selectedIds);
+	if (!normalizedCategory || selection.size === 0) {
+		return { pantry: pantry.map((item) => ({ ...item })), updatedCount: 0 };
+	}
+	let updatedCount = 0;
+	const nextPantry = pantry.map((item) => {
+		if (!selection.has(item.id)) return { ...item };
+		const currentCategory = item.category.trim();
+		if (currentCategory === normalizedCategory && item.category === normalizedCategory) {
+			return { ...item };
+		}
+		updatedCount++;
+		return {
+			...promoteSampleIngredient(item),
+			category: normalizedCategory
+		};
+	});
+	return { pantry: nextPantry, updatedCount };
+}
+
+/** Mark selected pantry items in stock or out of stock while preserving restockQuantity baselines. */
+export function setPantryItemsStock(
+	pantry: Ingredient[],
+	selectedIds: Iterable<string>,
+	inStock: boolean,
+	now: Date = new Date()
+): { pantry: Ingredient[]; updatedCount: number } {
+	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
+	const selection = new Set(selectedIds);
+	if (selection.size === 0) {
+		return { pantry: pantry.map((item) => ({ ...item })), updatedCount: 0 };
+	}
+	let updatedCount = 0;
+	const nextPantry = pantry.map((item) => {
+		if (!selection.has(item.id)) return { ...item };
+		const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
+		if (inStock ? !depleted : depleted) {
+			return { ...item };
+		}
+		const nextQuantity = inStock
+			? (resolvePantryRestockBaseline(
+					{
+						name: item.name,
+						quantity: 0,
+						unit: item.unit,
+						restockQuantity: item.restockQuantity
+					},
+					item
+				) ?? defaultRestockQuantity(item.unit))
+			: 0;
+		const restockQuantity = resolvePantryRestockBaseline(
+			{ name: item.name, quantity: nextQuantity, unit: item.unit },
+			item
+		);
+		const updated: Ingredient = {
+			...promoteSampleIngredient(item),
+			quantity: nextQuantity
+		};
+		if (inStock && nextQuantity > 0 && expiryStatus(item.expires, safeNow) === 'expired') {
+			delete updated.expires;
+		}
+		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
+		else delete updated.restockQuantity;
+		updatedCount++;
+		return updated;
+	});
+	return { pantry: nextPantry, updatedCount };
+}
+
+/** Delete arbitrary selected pantry items. */
+export function deletePantryItems(
+	pantry: Ingredient[],
+	selectedIds: Iterable<string>
+): { pantry: Ingredient[]; deletedCount: number } {
+	const selection = new Set(selectedIds);
+	if (selection.size === 0) {
+		return { pantry: pantry.map((item) => ({ ...item })), deletedCount: 0 };
+	}
+	const nextPantry: Ingredient[] = [];
+	let deletedCount = 0;
+	for (const item of pantry) {
+		if (selection.has(item.id)) {
+			deletedCount++;
+			continue;
+		}
+		nextPantry.push({ ...item });
+	}
+	return { pantry: nextPantry, deletedCount };
 }
 
 function recipeForMeal(state: AppState, meal: Meal): Recipe | undefined {
