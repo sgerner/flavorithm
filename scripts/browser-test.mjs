@@ -468,6 +468,13 @@ try {
 		await session.send('Page.addScriptToEvaluateOnNewDocument', {
 			source: `(() => {
 				window.__stateHydratedCount = 0;
+				window.__flavorithmOnlineListenerReady = false;
+				const originalWindowAddEventListener = window.addEventListener.bind(window);
+				window.addEventListener = (type, listener, options) => {
+					const result = originalWindowAddEventListener(type, listener, options);
+					if (type === 'online') window.__flavorithmOnlineListenerReady = true;
+					return result;
+				};
 				window.__suppressStateWrites = false;
 				window.__capturedAiPayloads = [];
 				if ('serviceWorker' in navigator) {
@@ -538,6 +545,11 @@ try {
 			await session.waitFor(
 				`window.location.pathname === '/' && Boolean(document.querySelector('nav button'))`,
 				'initial SPA shell',
+				8000
+			);
+			await session.waitFor(
+				'window.__flavorithmOnlineListenerReady === true',
+				'hydrated app connectivity listener',
 				8000
 			);
 			return { session, proc };
