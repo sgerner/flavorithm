@@ -23,6 +23,7 @@ import {
 	deductRecipeFromPantry,
 	formatRecipeQuantity,
 	indexUsablePantry,
+	matchesPantryReadiness,
 	matchRecipePantry,
 	msUntilNextLocalMidnight,
 	normalizeName,
@@ -629,7 +630,10 @@ test('normalizes regular plurals, parentheticals, clauses, and prep modifiers wh
 	assert.deepEqual(matchRecipePantry(pluralRecipe, pantryStock, now), {
 		matchedCount: 5,
 		available: 1,
-		expiring: 0
+		expiring: 0,
+		totalRequired: 5,
+		coveredCount: 5,
+		missingCount: 0
 	});
 });
 
@@ -710,12 +714,18 @@ test('preserves can (14 oz) and can (28 oz) as distinct units across shared matc
 	assert.deepEqual(matchRecipePantry(recipeNeeding28Oz, lone14OzCan, now), {
 		matchedCount: 0,
 		available: 0,
-		expiring: 0
+		expiring: 0,
+		totalRequired: 1,
+		coveredCount: 0,
+		missingCount: 1
 	});
 	assert.deepEqual(matchRecipePantry(recipeNeeding14Oz, lone14OzCan, now), {
 		matchedCount: 1,
 		available: 1,
-		expiring: 0
+		expiring: 0,
+		totalRequired: 1,
+		coveredCount: 1,
+		missingCount: 0
 	});
 
 	// 2. Pantry deduction: cooking the 28 oz recipe leaves the lone 14 oz can untouched and reports full uncovered demand.
@@ -3072,4 +3082,134 @@ test('evaluateRecipeConflictsMap matches evaluateRecipeConflicts and integrates 
 		cachedExcludingConflicts.map((recipe) => recipe.id),
 		baselineExcludingConflicts.map((recipe) => recipe.id)
 	);
+});
+
+test('matchRecipePantry reports accurate totalRequired, coveredCount, and missingCount across split and partial ingredients', () => {
+	const now = new Date(2026, 9, 22, 12);
+	const splitRecipe = recipe({
+		id: 'split-lines-recipe',
+		servings: 2,
+		ingredients: [
+			{ name: 'olive oil', quantity: 2, unit: 'tbsp' },
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' },
+			{ name: 'pasta', quantity: 8, unit: 'oz' },
+			{ name: 'parmesan', quantity: 0.5, unit: 'cup' }
+		]
+	});
+
+	// Partial oil (2 tbsp vs 3 tbsp total across 2 lines) counts as 1 uncovered bucket out of 4 unique buckets
+	const partialStock: Ingredient[] = [
+		pantry('olive oil', 2, 'tbsp'),
+		pantry('garlic', 4, 'clove'),
+		pantry('pasta', 8, 'oz')
+	];
+	const partialMatch = matchRecipePantry(splitRecipe, partialStock, now);
+	assert.equal(partialMatch.totalRequired, 4);
+	assert.equal(partialMatch.coveredCount, 2);
+	assert.equal(partialMatch.missingCount, 2);
+	assert.equal(matchesPantryReadiness(partialMatch, 'ready'), false);
+	assert.equal(matchesPantryReadiness(partialMatch, 'almost'), true);
+	assert.equal(matchesPantryReadiness(partialMatch, 'any'), true);
+
+	// Full stock covers all 4 buckets even with split olive oil lines
+	const fullStock: Ingredient[] = [
+		pantry('olive oil', 3, 'tbsp'),
+		pantry('garlic', 2, 'clove'),
+		pantry('pasta', 8, 'oz'),
+		pantry('parmesan', 0.5, 'cup')
+	];
+	const fullMatch = matchRecipePantry(splitRecipe, fullStock, now);
+	assert.equal(fullMatch.totalRequired, 4);
+	assert.equal(fullMatch.coveredCount, 4);
+	assert.equal(fullMatch.missingCount, 0);
+	assert.equal(fullMatch.available, 1);
+	assert.equal(matchesPantryReadiness(fullMatch, 'ready'), true);
+	assert.equal(matchesPantryReadiness(fullMatch, 'almost'), false);
+	assert.equal(matchesPantryReadiness(fullMatch, 'any'), true);
+
+	// Empty recipe has zero required ingredients and is never ready
+	const emptyRecipe = recipe({ id: 'empty-recipe', servings: 2, ingredients: [] });
+	const emptyMatch = matchRecipePantry(emptyRecipe, fullStock, now);
+	assert.equal(emptyMatch.totalRequired, 0);
+	assert.equal(emptyMatch.coveredCount, 0);
+	assert.equal(emptyMatch.missingCount, 0);
+	assert.equal(matchesPantryReadiness(emptyMatch, 'ready'), false);
+	assert.equal(matchesPantryReadiness(emptyMatch, 'almost'), false);
+	assert.equal(matchesPantryReadiness(emptyMatch, 'any'), false);
+});
+
+test('matchesPantryReadiness excludes ready recipes from Missing 1-2 and requires pantry availability', () => {
+	const now = new Date(2026, 9, 22, 12);
+	const testRecipe = recipe({
+		id: 'readiness-regression-recipe',
+		servings: 2,
+		ingredients: [
+			{ name: 'pasta', quantity: 8, unit: 'oz' },
+			{ name: 'olive oil', quantity: 2, unit: 'tbsp' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' },
+			{ name: 'parmesan', quantity: 0.5, unit: 'cup' }
+		]
+	});
+
+	// 0 missing (ready): matches 'ready' and 'any', NOT 'almost'
+	const readyMatch = matchRecipePantry(
+		testRecipe,
+		[
+			pantry('pasta', 8, 'oz'),
+			pantry('olive oil', 2, 'tbsp'),
+			pantry('garlic', 2, 'clove'),
+			pantry('parmesan', 0.5, 'cup')
+		],
+		now
+	);
+	assert.equal(readyMatch.missingCount, 0);
+	assert.equal(matchesPantryReadiness(readyMatch, 'ready'), true);
+	assert.equal(matchesPantryReadiness(readyMatch, 'almost'), false);
+	assert.equal(matchesPantryReadiness(readyMatch, 'any'), true);
+
+	// 1 missing with available > 0: matches 'almost' and 'any', NOT 'ready'
+	const oneMissingMatch = matchRecipePantry(
+		testRecipe,
+		[pantry('pasta', 8, 'oz'), pantry('olive oil', 2, 'tbsp'), pantry('garlic', 2, 'clove')],
+		now
+	);
+	assert.equal(oneMissingMatch.missingCount, 1);
+	assert.equal(matchesPantryReadiness(oneMissingMatch, 'ready'), false);
+	assert.equal(matchesPantryReadiness(oneMissingMatch, 'almost'), true);
+	assert.equal(matchesPantryReadiness(oneMissingMatch, 'any'), true);
+
+	// 2 missing with available > 0: matches 'almost' and 'any', NOT 'ready'
+	const twoMissingMatch = matchRecipePantry(
+		testRecipe,
+		[pantry('pasta', 8, 'oz'), pantry('olive oil', 2, 'tbsp')],
+		now
+	);
+	assert.equal(twoMissingMatch.missingCount, 2);
+	assert.equal(matchesPantryReadiness(twoMissingMatch, 'ready'), false);
+	assert.equal(matchesPantryReadiness(twoMissingMatch, 'almost'), true);
+	assert.equal(matchesPantryReadiness(twoMissingMatch, 'any'), true);
+
+	// 3 missing with available > 0: matches 'any' only
+	const threeMissingMatch = matchRecipePantry(testRecipe, [pantry('pasta', 8, 'oz')], now);
+	assert.equal(threeMissingMatch.missingCount, 3);
+	assert.equal(matchesPantryReadiness(threeMissingMatch, 'ready'), false);
+	assert.equal(matchesPantryReadiness(threeMissingMatch, 'almost'), false);
+	assert.equal(matchesPantryReadiness(threeMissingMatch, 'any'), true);
+
+	// 2 missing with available === 0 (no pantry match at all): matches none
+	const twoIngredientRecipe = recipe({
+		id: 'two-ingredient-no-match',
+		servings: 2,
+		ingredients: [
+			{ name: 'orzo', quantity: 1, unit: 'cup' },
+			{ name: 'feta', quantity: 0.5, unit: 'cup' }
+		]
+	});
+	const unavailableMatch = matchRecipePantry(twoIngredientRecipe, [pantry('pasta', 8, 'oz')], now);
+	assert.equal(unavailableMatch.missingCount, 2);
+	assert.equal(unavailableMatch.available, 0);
+	assert.equal(matchesPantryReadiness(unavailableMatch, 'ready'), false);
+	assert.equal(matchesPantryReadiness(unavailableMatch, 'almost'), false);
+	assert.equal(matchesPantryReadiness(unavailableMatch, 'any'), false);
 });
