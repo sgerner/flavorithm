@@ -3,10 +3,13 @@ import { seedRecipes } from './data.ts';
 
 import {
 	indexUsablePantry,
+	matchesPantryReadiness,
 	matchRecipePantry,
 	normalizeName,
 	singularizeWord,
-	type PantryLotIndex
+	type PantryLotIndex,
+	type PantryReadinessFilter,
+	type RecipePantryMatch
 } from './domain.ts';
 import { recipeHandsOnTime } from './recipe-draft.ts';
 
@@ -3962,7 +3965,8 @@ function scoreRecipe(
 	preferences: Preferences,
 	rated: RatedSignalIndex,
 	report: RecipeConflictReport,
-	now?: Date
+	now?: Date,
+	precomputedPantryMatch?: RecipePantryMatch
 ): number {
 	let score = 0;
 	const rating = recipeRating(recipe, preferences);
@@ -4022,7 +4026,7 @@ function scoreRecipe(
 		score -= 20;
 	}
 
-	const pantryMatch = pantryScores(recipe, pantryItems, now);
+	const pantryMatch = precomputedPantryMatch ?? pantryScores(recipe, pantryItems, now);
 	score += pantryMatch.available * 9;
 	score += pantryMatch.expiring * 4;
 	return score;
@@ -4147,6 +4151,9 @@ export function rankPantryRecipes(
 	options?: {
 		pantryIndex?: PantryLotIndex;
 		matchIndex?: PantryLotIndex;
+		pantryReadiness?: PantryReadinessFilter;
+		pantryMatches?: ReadonlyMap<string, RecipePantryMatch>;
+		targetMatches?: ReadonlyMap<string, RecipePantryMatch>;
 	}
 ): Recipe[] {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
@@ -4155,19 +4162,27 @@ export function rankPantryRecipes(
 		options?.matchIndex ??
 		(targetIngredients !== undefined ? indexUsablePantry(targetIngredients, safeNow) : pantryIndex);
 	if (!matchIndex.size) return [];
+	const readiness = options?.pantryReadiness ?? 'any';
 	let rated: RatedSignalIndex | undefined;
 	const compiledPrefs = compileConflictPreferences(preferences);
 
 	return recipes
 		.flatMap((recipe, index) => {
-			const targetMatch = pantryScores(recipe, matchIndex, safeNow);
+			const targetMatch =
+				options?.targetMatches?.get(recipe.id) ?? matchRecipePantry(recipe, matchIndex, safeNow);
 			if (targetMatch.available <= 0) return [];
+			const pantryMatch =
+				matchIndex === pantryIndex
+					? targetMatch
+					: (options?.pantryMatches?.get(recipe.id) ??
+						matchRecipePantry(recipe, pantryIndex, safeNow));
+			if (!matchesPantryReadiness(pantryMatch, readiness)) return [];
 			rated ??= ratedSignals(recipes, preferences);
 			const report = evaluateRecipeConflictsWithCompiled(recipe, compiledPrefs);
 			const score =
 				targetMatch.available * 18 +
 				targetMatch.expiring * 8 +
-				scoreRecipe(recipe, pantryIndex, preferences, rated, report, safeNow);
+				scoreRecipe(recipe, pantryIndex, preferences, rated, report, safeNow, pantryMatch);
 			return [{ recipe, index, score, hasConflict: report.hasConflict }];
 		})
 		.sort(
@@ -4183,7 +4198,11 @@ export function rankRecipes(
 	pantry: Ingredient[],
 	preferences: Preferences,
 	now: Date = new Date(),
-	options?: { includeConflicts?: boolean; pantryIndex?: PantryLotIndex }
+	options?: {
+		includeConflicts?: boolean;
+		pantryIndex?: PantryLotIndex;
+		pantryMatches?: ReadonlyMap<string, RecipePantryMatch>;
+	}
 ): Recipe[] {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const includeConflicts = Boolean(options?.includeConflicts);
@@ -4200,7 +4219,15 @@ export function rankRecipes(
 					recipe,
 					index,
 					hasConflict: report.hasConflict,
-					score: scoreRecipe(recipe, pantryIndex, preferences, rated, report, safeNow)
+					score: scoreRecipe(
+						recipe,
+						pantryIndex,
+						preferences,
+						rated,
+						report,
+						safeNow,
+						options?.pantryMatches?.get(recipe.id)
+					)
 				}
 			];
 		})
