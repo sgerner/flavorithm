@@ -17480,8 +17480,8 @@
 							{/if}
 						</div>
 						<p class="backup-replace-warning">
-							Existing recipes, cover photos, pantry items, planned meals, shopping items, and
-							preferences will be overwritten. You can undo right after importing.
+							Existing recipes, cover photos, pantry items, planned meals, shopping items, saved
+							menus, and preferences will be overwritten. You can undo right after importing.
 						</p>
 						<div class="unsynced-exit-actions">
 							<button
