@@ -47,6 +47,8 @@ import {
 	MAX_INGREDIENT_QUANTITY,
 	MAX_PINNED_TAG_LENGTH,
 	MAX_PINNED_TAGS,
+	MAX_SAVED_FILTER_NAME_LENGTH,
+	MAX_SAVED_FILTERS,
 	MAX_RECIPE_SECTION_LENGTH,
 	MAX_RECIPE_SOURCE_URL_LENGTH,
 	MAX_RECIPE_TAG_LENGTH,
@@ -56,6 +58,9 @@ import {
 	normalizePinnedTags,
 	normalizeRecipeTagLabel,
 	normalizeRecipeTagMatchKey,
+	normalizeSavedFilterName,
+	normalizeSavedRecipeFilter,
+	normalizeSavedRecipeFilters,
 	parseHttpsUrl,
 	prefersCanonicalTagLabel,
 	recipeDetailTimeBadges,
@@ -69,7 +74,7 @@ import {
 	type RecipeDraftBaseline
 } from '#lib/recipe-draft.ts';
 import type { PickerOption } from '#lib/search-picker.ts';
-import type { Meal, Preferences, Recipe } from '#lib/types.ts';
+import type { Meal, Preferences, Recipe, SavedRecipeFilter } from '#lib/types.ts';
 
 export {
 	applyBatchRecipeTagChanges,
@@ -83,12 +88,17 @@ export {
 	hasZeroNutrition,
 	MAX_PINNED_TAG_LENGTH,
 	MAX_PINNED_TAGS,
+	MAX_SAVED_FILTER_NAME_LENGTH,
+	MAX_SAVED_FILTERS,
 	MAX_RECIPE_TAG_LENGTH,
 	MAX_RECIPE_UI_TAGS,
 	MAX_RECIPES,
 	normalizePinnedTags,
 	normalizeRecipeTagLabel,
 	normalizeRecipeTagMatchKey,
+	normalizeSavedFilterName,
+	normalizeSavedRecipeFilter,
+	normalizeSavedRecipeFilters,
 	resolveCanonicalRecipeTag,
 	type RecipeCookHistoryEntry,
 	type RecipeCookHistoryIndex,
@@ -984,6 +994,205 @@ export function buildPinnedTagPills(
 			active: isRecipeTagActive([...activeTags], label)
 		};
 	});
+}
+
+export type SavedFilterPill = {
+	id: string;
+	name: string;
+	count: number;
+	active: boolean;
+};
+
+export function savedFilterToRecipeFilterState(
+	saved: SavedRecipeFilter,
+	options?: { showHiddenRecipes?: boolean }
+): RecipeFilterState {
+	return {
+		filter: DEFAULT_RECIPE_FILTER,
+		query: saved.query ?? '',
+		showHiddenRecipes: Boolean(options?.showHiddenRecipes),
+		tags: saved.tags ? [...saved.tags] : [],
+		cuisine: saved.cuisine ?? '',
+		hideConflictingRecipes: Boolean(saved.hideConflictingRecipes),
+		ratingFilter: saved.ratingFilter ?? 'any',
+		maxTime: saved.maxTime ?? null,
+		pantryOnly: Boolean(saved.pantryOnly),
+		presets: saved.presets ? [...saved.presets] : [],
+		cookStatus: saved.cookStatus ?? 'all'
+	};
+}
+
+export function createSavedRecipeFilterFromState(
+	name: string,
+	state: RecipeFilterState,
+	id: string
+): SavedRecipeFilter | null {
+	const legacyQuickCap = state.filter === QUICK_AND_EASY_FILTER ? QUICK_AND_EASY_MAX_TIME : null;
+	const effectiveMaxTime =
+		state.maxTime != null && legacyQuickCap != null
+			? (Math.min(state.maxTime, legacyQuickCap) as CookingTimeOption)
+			: (state.maxTime ?? legacyQuickCap);
+	const presets = new Set<RecipePresetFilter>(state.presets ?? []);
+	if (isRecipePresetFilter(state.filter)) {
+		presets.add(state.filter);
+	}
+	const pantryOnly = Boolean(state.pantryOnly) || state.filter === PANTRY_RECIPE_FILTER;
+	return normalizeSavedRecipeFilter({
+		id,
+		name,
+		query: state.query,
+		tags: state.tags,
+		cuisine: state.cuisine,
+		ratingFilter: state.ratingFilter ?? 'any',
+		maxTime: effectiveMaxTime,
+		pantryOnly,
+		presets: Array.from(presets),
+		cookStatus: state.cookStatus ?? 'all',
+		hideConflictingRecipes: Boolean(state.hideConflictingRecipes)
+	});
+}
+
+export function doesRecipeFilterStateMatchSavedFilter(
+	state: RecipeFilterState,
+	saved: SavedRecipeFilter
+): boolean {
+	const current = createSavedRecipeFilterFromState(saved.name, state, saved.id);
+	const normalizedSaved = normalizeSavedRecipeFilter(saved);
+	if (!current || !normalizedSaved) return false;
+	if ((current.query ?? '') !== (normalizedSaved.query ?? '')) return false;
+	if (
+		normalizeRecipeFacetKey(current.cuisine ?? '') !==
+		normalizeRecipeFacetKey(normalizedSaved.cuisine ?? '')
+	) {
+		return false;
+	}
+	if ((current.ratingFilter ?? 'any') !== (normalizedSaved.ratingFilter ?? 'any')) return false;
+	if ((current.maxTime ?? null) !== (normalizedSaved.maxTime ?? null)) return false;
+	if (Boolean(current.pantryOnly) !== Boolean(normalizedSaved.pantryOnly)) return false;
+	if ((current.cookStatus ?? 'all') !== (normalizedSaved.cookStatus ?? 'all')) return false;
+	if (Boolean(current.hideConflictingRecipes) !== Boolean(normalizedSaved.hideConflictingRecipes)) {
+		return false;
+	}
+	const currentPresets = current.presets ?? [];
+	const savedPresets = normalizedSaved.presets ?? [];
+	if (currentPresets.length !== savedPresets.length) return false;
+	for (let i = 0; i < currentPresets.length; i += 1) {
+		if (currentPresets[i] !== savedPresets[i]) return false;
+	}
+	const currentTagKeys = (current.tags ?? [])
+		.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
+		.sort();
+	const savedTagKeys = (normalizedSaved.tags ?? [])
+		.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
+		.sort();
+	if (currentTagKeys.length !== savedTagKeys.length) return false;
+	for (let i = 0; i < currentTagKeys.length; i += 1) {
+		if (currentTagKeys[i] !== savedTagKeys[i]) return false;
+	}
+	return true;
+}
+
+export function countActiveFilterCriteria(state: RecipeFilterState): number {
+	let count = 0;
+	if (state.query.trim()) count += 1;
+	const legacyQuickCap = state.filter === QUICK_AND_EASY_FILTER ? QUICK_AND_EASY_MAX_TIME : null;
+	if (state.maxTime != null || legacyQuickCap != null) count += 1;
+	if (state.ratingFilter && state.ratingFilter !== 'any') count += 1;
+	if (Boolean(state.pantryOnly) || state.filter === PANTRY_RECIPE_FILTER) count += 1;
+	const presets = new Set<RecipePresetFilter>(state.presets ?? []);
+	if (isRecipePresetFilter(state.filter)) presets.add(state.filter);
+	count += presets.size;
+	if (state.cookStatus === 'cooked' || state.cookStatus === 'never-cooked') count += 1;
+	if (normalizeRecipeFacetKey(state.cuisine ?? '')) count += 1;
+	const tagKeys = new Set(
+		(state.tags ?? [])
+			.map((tag) => normalizeRecipeTagMatchKey(tag) || normalizeRecipeFacetKey(tag))
+			.filter(Boolean)
+	);
+	count += tagKeys.size;
+	if (state.hideConflictingRecipes) count += 1;
+	return count;
+}
+
+export function buildSavedFilterCounts(
+	recipes: Recipe[],
+	savedFilters: readonly SavedRecipeFilter[] | undefined,
+	options?: {
+		hasConflict?: (recipe: Recipe) => boolean;
+		matchPantry?: (recipes: Recipe[]) => Recipe[];
+		preferences?: Preferences;
+		cookHistory?: RecipeCookHistoryIndex;
+		showHiddenRecipes?: boolean;
+	}
+): Map<string, number> {
+	const counts = new Map<string, number>();
+	if (!savedFilters?.length) return counts;
+	for (const preset of savedFilters) {
+		const matched = filterRecipes(
+			recipes,
+			'saved',
+			savedFilterToRecipeFilterState(preset, {
+				showHiddenRecipes: options?.showHiddenRecipes
+			}),
+			options
+		);
+		counts.set(preset.id, matched.length);
+	}
+	return counts;
+}
+
+export function buildSavedFilterPickerOptions(
+	savedFilters: readonly SavedRecipeFilter[] | undefined,
+	counts: ReadonlyMap<string, number>,
+	activeSavedFilterId: string | null = null
+): PickerOption[] {
+	if (!savedFilters?.length) return [];
+	return savedFilters.map((preset) => {
+		const count = counts.get(preset.id) ?? 0;
+		const summaryParts: string[] = [`${count} ${count === 1 ? 'recipe' : 'recipes'}`];
+		if (preset.maxTime != null) summaryParts.push(formatRecipeMaxTimeLabel(preset.maxTime));
+		if (preset.ratingFilter && preset.ratingFilter !== 'any') {
+			summaryParts.push(formatRecipeRatingFilterLabel(preset.ratingFilter));
+		}
+		if (preset.tags?.length) summaryParts.push(preset.tags.join(', '));
+		if (preset.cuisine) summaryParts.push(preset.cuisine);
+		if (preset.presets?.length) summaryParts.push(preset.presets.join(', '));
+		if (preset.pantryOnly) summaryParts.push(PANTRY_RECIPE_FILTER);
+		if (preset.cookStatus === 'cooked') summaryParts.push('Cooked');
+		else if (preset.cookStatus === 'never-cooked') summaryParts.push('Never cooked');
+		if (preset.query) summaryParts.push(`"${preset.query}"`);
+		return {
+			id: preset.id,
+			label: preset.name,
+			detail: summaryParts.join(' · '),
+			searchText: [
+				preset.name,
+				preset.query ?? '',
+				preset.cuisine ?? '',
+				...(preset.tags ?? []),
+				...(preset.presets ?? [])
+			]
+				.filter(Boolean)
+				.join(' '),
+			selected: preset.id === activeSavedFilterId,
+			removable: true,
+			removeLabel: `Delete cookbook ${preset.name}`
+		};
+	});
+}
+
+export function buildSavedFilterPills(
+	savedFilters: readonly SavedRecipeFilter[] | undefined,
+	counts: ReadonlyMap<string, number>,
+	activeSavedFilterId: string | null = null
+): SavedFilterPill[] {
+	if (!savedFilters?.length) return [];
+	return savedFilters.map((preset) => ({
+		id: preset.id,
+		name: preset.name,
+		count: counts.get(preset.id) ?? 0,
+		active: preset.id === activeSavedFilterId
+	}));
 }
 
 export type BatchTagSelectionState = 'all' | 'some' | 'none';
