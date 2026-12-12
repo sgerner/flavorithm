@@ -15,6 +15,7 @@ import {
 	MAX_RECIPE_SOURCE_URL_LENGTH,
 	MAX_SERVINGS,
 	MIN_INGREDIENT_QUANTITY,
+	MIN_SERVINGS,
 	NUTRITION_FIELDS,
 	isPublicHttpsSourceUrl,
 	isPublicHttpsUrl,
@@ -161,16 +162,21 @@ export function validateMealDate(value: string, minDate?: string): string {
 
 export function validatePlannedServings(value: unknown): string {
 	if (!isValidServings(value)) {
-		return `Enter a whole number from 1 to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`;
+		return `Enter a number from ${MIN_SERVINGS} to ${MAX_SERVINGS.toLocaleString('en-US')} servings.`;
 	}
 	return '';
 }
 
 export function validateLeftoverServings(value: unknown, plannedServings: number): string {
 	const max =
-		Number.isInteger(plannedServings) && plannedServings >= 0 ? plannedServings : MAX_SERVINGS;
-	if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > max) {
-		return `Enter a whole number from 0 to ${max.toLocaleString('en-US')} servings.`;
+		typeof plannedServings === 'number' &&
+		Number.isFinite(plannedServings) &&
+		plannedServings >= 0 &&
+		plannedServings <= MAX_SERVINGS
+			? plannedServings
+			: MAX_SERVINGS;
+	if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > max) {
+		return `Enter a number from 0 to ${max.toLocaleString('en-US')} servings.`;
 	}
 	return '';
 }
@@ -580,7 +586,7 @@ export function validateRecipeDraftFields(
 	}
 
 	if (!isValidServings(draft.servings)) {
-		result.servings = 'Enter whole servings between 1 and 10,000.';
+		result.servings = `Enter servings between ${MIN_SERVINGS} and ${MAX_SERVINGS.toLocaleString('en-US')}.`;
 		record('Servings');
 	}
 

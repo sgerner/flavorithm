@@ -819,11 +819,11 @@ test('PantryView SSR renders expired summary count, bulk expired actions, and pe
 	);
 	assert.match(
 		withExpiredHtml,
-		/data-pantry-dec="exp-1"[^>]*aria-label="Decrease quantity Greek yogurt, expires 2026-12-03"/
+		/data-pantry-dec="exp-1"[^>]*aria-label="Decrease Greek yogurt by 1 tub, expires 2026-12-03"[^>]*title="Decrease Greek yogurt by 1 tub, expires 2026-12-03"/
 	);
 	assert.match(
 		withExpiredHtml,
-		/data-pantry-inc="exp-1"[^>]*aria-label="Increase quantity Greek yogurt, expires 2026-12-03"/
+		/data-pantry-inc="exp-1"[^>]*aria-label="Increase Greek yogurt by 1 tub, expires 2026-12-03"[^>]*title="Increase Greek yogurt by 1 tub, expires 2026-12-03"/
 	);
 	assert.match(
 		withExpiredHtml,
@@ -1309,6 +1309,63 @@ test('PantryView SSR renders multi-select toggle, batch bar, hidden-filter notic
 		html,
 		/data-pantry-select="milk-2"[^>]*aria-label="Select Milk, expires 2026-12-15"/
 	);
+	assert.match(
+		html,
+		/data-pantry-dec="milk-1"[^>]*aria-label="Decrease Milk by 0\.25 l, expires 2026-12-10"[^>]*title="Decrease Milk by 0\.25 l, expires 2026-12-10"/
+	);
+	assert.match(
+		html,
+		/data-pantry-inc="milk-1"[^>]*aria-label="Increase Milk by 0\.25 l, expires 2026-12-10"[^>]*title="Increase Milk by 0\.25 l, expires 2026-12-10"/
+	);
+	assert.match(
+		html,
+		/class="pantry-table selecting"[^>]*role="region"[^>]*aria-label="Pantry ingredients table"[^>]*tabindex="0"/
+	);
+
+	// Stepping down via unit-aware pantryQuantityStep establishes a monotonic restockQuantity baseline
+	// that batch out-of-stock / in-stock and batch restock preserve and restore.
+	let steppedPantry: AppState['pantry'] = [
+		{ id: 'oil-1', name: 'Olive oil', quantity: 0.5, unit: 'cup', category: 'Oils & condiments' },
+		{ id: 'eggs-1', name: 'Eggs', quantity: 4, unit: 'whole', category: 'Dairy & eggs' }
+	];
+	steppedPantry = listEditorsMod.adjustPantryItemQuantity(
+		steppedPantry,
+		'oil-1',
+		-workflowsMod.pantryQuantityStep('cup', 0.5)
+	);
+	steppedPantry = listEditorsMod.adjustPantryItemQuantity(
+		steppedPantry,
+		'eggs-1',
+		-workflowsMod.pantryQuantityStep('whole', 4)
+	);
+	assert.equal(steppedPantry[0]?.quantity, 0.25);
+	assert.equal(steppedPantry[0]?.restockQuantity, 0.5);
+	assert.equal(steppedPantry[1]?.quantity, 3);
+	assert.equal(steppedPantry[1]?.restockQuantity, 4);
+
+	const batchOut = workflowsMod.setPantryItemsStock(steppedPantry, ['oil-1', 'eggs-1'], false);
+	assert.equal(batchOut.updatedCount, 2);
+	assert.equal(batchOut.pantry[0]?.quantity, 0);
+	assert.equal(batchOut.pantry[0]?.restockQuantity, 0.5);
+	assert.equal(batchOut.pantry[1]?.quantity, 0);
+	assert.equal(batchOut.pantry[1]?.restockQuantity, 4);
+
+	const batchRestocked = workflowsMod.restockSelectedPantryItems(
+		batchOut.pantry,
+		[],
+		['oil-1', 'eggs-1'],
+		() => 'shop-id',
+		now
+	);
+	assert.equal(batchRestocked.shopping.find((item) => item.name === 'Olive oil')?.quantity, 0.5);
+	assert.equal(batchRestocked.shopping.find((item) => item.name === 'Eggs')?.quantity, 4);
+
+	const batchBackIn = workflowsMod.setPantryItemsStock(batchOut.pantry, ['oil-1', 'eggs-1'], true);
+	assert.equal(batchBackIn.updatedCount, 2);
+	assert.equal(batchBackIn.pantry[0]?.quantity, 0.5);
+	assert.equal(batchBackIn.pantry[0]?.restockQuantity, 0.5);
+	assert.equal(batchBackIn.pantry[1]?.quantity, 4);
+	assert.equal(batchBackIn.pantry[1]?.restockQuantity, 4);
 });
 
 test('PantryView reuses parent-provided derivations without re-sorting and preserves standalone SSR fallback parity', () => {

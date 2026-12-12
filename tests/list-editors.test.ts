@@ -1017,18 +1017,29 @@ test('adjustPantryItemQuantity and togglePantryItemStock clamp quantities, prese
 		}
 	];
 
-	// Decrementing a positive integer updates quantity, baseline, and promotes sample
+	// Decrementing a positive integer lowers quantity, preserves the pre-decrement baseline, and promotes sample
 	const dec1 = adjustPantryItemQuantity(initial, 'chickpeas', -1);
 	assert.equal(dec1[0]?.quantity, 1);
-	assert.equal(dec1[0]?.restockQuantity, 1);
+	assert.equal(dec1[0]?.restockQuantity, 2);
 	assert.equal(dec1[0]?.sample, undefined);
 	assert.equal(dec1[1]?.sample, true);
 
-	// Decrementing a fractional quantity (0.5) clamps to 0 and preserves 0.5 restock baseline
-	const decFrac = adjustPantryItemQuantity(dec1, 'butter', -1);
+	// Decrementing a fractional quantity by its unit step preserves the high-water baseline through 0
+	const decFracStep1 = adjustPantryItemQuantity(
+		dec1,
+		'butter',
+		-workflowsMod.pantryQuantityStep('lb', 0.5)
+	);
+	assert.equal(decFracStep1[1]?.quantity, 0.25);
+	assert.equal(decFracStep1[1]?.restockQuantity, 0.5);
+	assert.equal(decFracStep1[1]?.sample, undefined);
+	const decFrac = adjustPantryItemQuantity(
+		decFracStep1,
+		'butter',
+		-workflowsMod.pantryQuantityStep('lb', 0.25)
+	);
 	assert.equal(decFrac[1]?.quantity, 0);
 	assert.equal(decFrac[1]?.restockQuantity, 0.5);
-	assert.equal(decFrac[1]?.sample, undefined);
 
 	// Decrementing an already-depleted item is a no-op and preserves sample flag
 	const decZero = adjustPantryItemQuantity(decFrac, 'flour', -1);
@@ -1047,7 +1058,7 @@ test('adjustPantryItemQuantity and togglePantryItemStock clamp quantities, prese
 	// Toggling an in-stock item out of stock sets quantity to 0 and preserves restockQuantity
 	const toggledOut = togglePantryItemStock(dec1, 'chickpeas');
 	assert.equal(toggledOut[0]?.quantity, 0);
-	assert.equal(toggledOut[0]?.restockQuantity, 1);
+	assert.equal(toggledOut[0]?.restockQuantity, 2);
 
 	// Toggling a depleted item with a restockQuantity baseline restores it
 	const toggledBack = togglePantryItemStock(decFrac, 'butter');
@@ -1060,6 +1071,87 @@ test('adjustPantryItemQuantity and togglePantryItemStock clamp quantities, prese
 	assert.equal(toggledDefault[2]?.quantity, 500);
 	assert.equal(toggledDefault[2]?.restockQuantity, 500);
 	assert.equal(toggledDefault[2]?.sample, undefined);
+});
+
+test('unit-aware inline stepping preserves monotonic baselines across starter staples, bulk items, restock, and explicit edits', () => {
+	let pantry: Ingredient[] = [
+		{ id: 'oil', name: 'olive oil', quantity: 0.5, unit: 'cup', category: 'Oils & condiments' },
+		{
+			id: 'soy',
+			name: 'low-sodium soy sauce',
+			quantity: 0.25,
+			unit: 'cup',
+			category: 'Oils & condiments'
+		},
+		{ id: 'flour', name: 'flour', quantity: 500, unit: 'g', category: 'Baking' },
+		{ id: 'eggs', name: 'eggs', quantity: 4, unit: 'whole', category: 'Dairy & eggs' }
+	];
+
+	// Olive oil: 0.5 cup -> 0.25 cup -> 0 cup, preserving restockQuantity = 0.5
+	pantry = adjustPantryItemQuantity(pantry, 'oil', -workflowsMod.pantryQuantityStep('cup', 0.5));
+	assert.equal(pantry[0]?.quantity, 0.25);
+	assert.equal(pantry[0]?.restockQuantity, 0.5);
+	pantry = adjustPantryItemQuantity(pantry, 'oil', -workflowsMod.pantryQuantityStep('cup', 0.25));
+	assert.equal(pantry[0]?.quantity, 0);
+	assert.equal(pantry[0]?.restockQuantity, 0.5);
+
+	// Soy sauce: 0.25 cup -> 0 cup, preserving restockQuantity = 0.25
+	pantry = adjustPantryItemQuantity(pantry, 'soy', -workflowsMod.pantryQuantityStep('cup', 0.25));
+	assert.equal(pantry[1]?.quantity, 0);
+	assert.equal(pantry[1]?.restockQuantity, 0.25);
+
+	// Flour: 500 g -> 450 g, preserving restockQuantity = 500
+	pantry = adjustPantryItemQuantity(pantry, 'flour', -workflowsMod.pantryQuantityStep('g', 500));
+	assert.equal(pantry[2]?.quantity, 450);
+	assert.equal(pantry[2]?.restockQuantity, 500);
+
+	// Eggs: step 4 whole down 4 times to 0 while keeping restockQuantity = 4
+	for (let expected = 3; expected >= 0; expected -= 1) {
+		pantry = adjustPantryItemQuantity(
+			pantry,
+			'eggs',
+			-workflowsMod.pantryQuantityStep('whole', expected + 1)
+		);
+		assert.equal(pantry[3]?.quantity, expected);
+		assert.equal(pantry[3]?.restockQuantity, 4);
+	}
+
+	// Stepping up from 0 does not shrink the preserved baseline of 4
+	const partialRefill = adjustPantryItemQuantity(
+		pantry,
+		'eggs',
+		workflowsMod.pantryQuantityStep('whole', 0)
+	);
+	assert.equal(partialRefill[3]?.quantity, 1);
+	assert.equal(partialRefill[3]?.restockQuantity, 4);
+
+	// Toggling depleted eggs back in stock restores 4 whole
+	const toggledEggs = togglePantryItemStock(pantry, 'eggs');
+	assert.equal(toggledEggs[3]?.quantity, 4);
+	assert.equal(toggledEggs[3]?.restockQuantity, 4);
+
+	// Restocking depleted eggs via restockDepletedPantryItems uses baseline 4
+	const restocked = workflowsMod.restockDepletedPantryItems(pantry, [], ['eggs']);
+	const restockedEggs = restocked.shopping.find((item) => item.name === 'eggs');
+	assert.equal(restockedEggs?.quantity, 4);
+	assert.equal(restockedEggs?.unit, 'whole');
+
+	// Stepping past the prior baseline raises both quantity and restockQuantity
+	const raisedEggs = adjustPantryItemQuantity(toggledEggs, 'eggs', 1);
+	assert.equal(raisedEggs[3]?.quantity, 5);
+	assert.equal(raisedEggs[3]?.restockQuantity, 5);
+
+	// Explicit inline Edit save lowers restockQuantity intentionally
+	const explicitlyLowered = applyPantryDraft(raisedEggs, {
+		id: 'eggs',
+		name: 'eggs',
+		quantity: '2',
+		unit: 'whole',
+		category: 'Dairy & eggs',
+		expires: ''
+	});
+	assert.equal(explicitlyLowered[3]?.quantity, 2);
+	assert.equal(explicitlyLowered[3]?.restockQuantity, 2);
 });
 
 test('pantryFocusSelectors supports dec, inc, and stock-toggle and PantryView SSR renders inline steppers and stock toggles', () => {
@@ -1134,6 +1226,20 @@ test('pantryFocusSelectors supports dec, inc, and stock-toggle and PantryView SS
 					category: 'Canned goods'
 				},
 				{
+					id: 'oil-frac',
+					name: 'olive oil',
+					quantity: 0.5,
+					unit: 'cup',
+					category: 'Oils & condiments'
+				},
+				{
+					id: 'flour-bulk',
+					name: 'Flour',
+					quantity: 500,
+					unit: 'g',
+					category: 'Baking'
+				},
+				{
 					id: 'eggs-out',
 					name: 'Eggs',
 					quantity: 0,
@@ -1160,11 +1266,27 @@ test('pantryFocusSelectors supports dec, inc, and stock-toggle and PantryView SS
 
 	assert.match(
 		html,
-		/data-pantry-dec="beans-in"[^>]*aria-label="Decrease quantity Chickpeas, 1 can"/
+		/data-pantry-dec="beans-in"[^>]*aria-label="Decrease Chickpeas by 1 can"[^>]*title="Decrease Chickpeas by 1 can"/
 	);
 	assert.match(
 		html,
-		/data-pantry-inc="beans-in"[^>]*aria-label="Increase quantity Chickpeas, 1 can"/
+		/data-pantry-inc="beans-in"[^>]*aria-label="Increase Chickpeas by 1 can"[^>]*title="Increase Chickpeas by 1 can"/
+	);
+	assert.match(
+		html,
+		/data-pantry-dec="oil-frac"[^>]*aria-label="Decrease olive oil by 0\.25 cup, 0\.5 cup"[^>]*title="Decrease olive oil by 0\.25 cup, 0\.5 cup"/
+	);
+	assert.match(
+		html,
+		/data-pantry-inc="oil-frac"[^>]*aria-label="Increase olive oil by 0\.25 cup, 0\.5 cup"[^>]*title="Increase olive oil by 0\.25 cup, 0\.5 cup"/
+	);
+	assert.match(
+		html,
+		/data-pantry-dec="flour-bulk"[^>]*aria-label="Decrease Flour by 50 g, 500 g"[^>]*title="Decrease Flour by 50 g, 500 g"/
+	);
+	assert.match(
+		html,
+		/data-pantry-inc="flour-bulk"[^>]*aria-label="Increase Flour by 50 g, 500 g"[^>]*title="Increase Flour by 50 g, 500 g"/
 	);
 	assert.match(
 		html,

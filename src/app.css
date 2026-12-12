@@ -2972,9 +2972,13 @@ textarea[aria-invalid='true'] {
 	.pantry-summary > div {
 		flex-direction: column;
 	}
+	.pantry-table {
+		overflow-x: auto;
+		max-width: 100%;
+	}
 	.table-head,
 	.pantry-row {
-		grid-template-columns: minmax(0, 1.4fr) minmax(150px, 1.1fr) minmax(90px, 0.75fr) minmax(
+		grid-template-columns: minmax(140px, 1.4fr) minmax(150px, 1.1fr) minmax(90px, 0.75fr) minmax(
 				185px,
 				auto
 			);
@@ -2983,10 +2987,19 @@ textarea[aria-invalid='true'] {
 	}
 	.table-head.selecting,
 	.pantry-row.selecting:not(.editing) {
-		grid-template-columns: 32px minmax(0, 1.4fr) minmax(150px, 1.1fr) minmax(90px, 0.75fr) minmax(
-				185px,
-				auto
-			);
+		grid-template-columns:
+			32px minmax(140px, 1.4fr) minmax(150px, 1.1fr) minmax(90px, 0.75fr)
+			minmax(185px, auto);
+	}
+	.table-head,
+	.pantry-sections,
+	.pantry-list {
+		min-width: 595px;
+	}
+	.pantry-table.selecting .table-head,
+	.pantry-table.selecting .pantry-sections,
+	.pantry-table.selecting .pantry-list {
+		min-width: 639px;
 	}
 	.pantry-row.editing {
 		padding-left: 0;
@@ -3689,6 +3702,14 @@ textarea[aria-invalid='true'] {
 	.pantry-table {
 		margin-top: 6px;
 		border-top: 1px solid var(--line);
+		overflow-x: visible;
+	}
+
+	.pantry-sections,
+	.pantry-list,
+	.pantry-table.selecting .pantry-sections,
+	.pantry-table.selecting .pantry-list {
+		min-width: 0;
 	}
 
 	.pantry-row {
