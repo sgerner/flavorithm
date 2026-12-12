@@ -13115,6 +13115,8 @@ test('inline refill of depleted expired pantry item retires checked shopping row
 		['shop-milk', 'shop-cheese']
 	);
 	assert.equal(indexUsablePantry(restoredPantry, now).size, 0);
+});
+
 test('storage location helpers canonicalize, filter, search, list, group, and sort pantry items', () => {
 	assert.deepEqual(CANONICAL_PANTRY_LOCATIONS, [
 		'Fridge',

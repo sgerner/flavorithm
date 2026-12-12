@@ -4316,6 +4316,7 @@
 						{
 							query: pantryQuery,
 							category: pantryCategory,
+							location: pantryLocation,
 							expiry: pantryFilter,
 							stock: pantryStock
 						},
