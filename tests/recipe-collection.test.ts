@@ -14,6 +14,7 @@ import {
 	cookPlannedMeal,
 	deleteMeal,
 	reopenMeal,
+	saveEditedRecipe,
 	upsertRecipe
 } from '#lib/kitchen-workflows.ts';
 import { mergeKitchenStates } from '#lib/offline-sync.ts';
@@ -58,6 +59,7 @@ import {
 	measureFilterTabsOverflow,
 	mergeEditedRecipe,
 	observeFilterTabsOverflow,
+	pickRandomRecipe,
 	rateRecipeById,
 	RECIPE_MAX_TIME_OPTIONS,
 	RECIPE_PRESET_FILTERS,
@@ -538,6 +540,105 @@ test('mergeEditedRecipe surfaces competing field edits and resolves with draft o
 	assert.equal(keepHousehold.recipe.nutrition.calories, 610);
 	assert.equal(keepHousehold.recipe.description, 'Added chipotle in adobo');
 	assert.equal(keepHousehold.recipe.time, 45);
+});
+
+test('mergeEditedRecipe clears nutritionStale on combined quantity and non-zero macro edits, keeps High protein matches, and flags concurrent quantity mismatches', () => {
+	const base = cloneRecipe({
+		...recipe('protein-bowl'),
+		saved: true,
+		servings: 2,
+		nutrition: {
+			calories: 420,
+			fat: 14,
+			saturatedFat: 3,
+			sodium: 520,
+			carbs: 48,
+			fiber: 8,
+			sugar: 5,
+			protein: 20
+		},
+		nutritionStale: true
+	});
+
+	// 1. Scaling servings + ingredients alongside non-zero macro updates clears nutritionStale and passes High protein filter.
+	const combinedDraft = cloneRecipe({
+		...base,
+		servings: 4,
+		ingredients: [...base.ingredients, { name: 'grilled chicken', quantity: 300, unit: 'g' }],
+		nutrition: {
+			...base.nutrition,
+			calories: 560,
+			protein: 34
+		}
+	});
+	const combined = mergeEditedRecipe(base, combinedDraft, cloneRecipe(base));
+	assert.equal(combined.status, 'merged');
+	assert.equal(combined.recipe.nutritionStale, false);
+	assert.equal(combined.nutritionNeedsRefresh, false);
+	const highProteinMatches = filterRecipes([combined.recipe], 'saved', {
+		filter: 'High protein',
+		query: '',
+		showHiddenRecipes: false
+	});
+	assert.deepEqual(
+		highProteinMatches.map((item) => item.id),
+		['protein-bowl']
+	);
+
+	// 2. Deleted-recipe resave branch also clears nutritionStale on combined quantity + non-zero macro edits.
+	const resaved = mergeEditedRecipe(base, combinedDraft, undefined, { resave: true });
+	assert.equal(resaved.status, 'merged');
+	assert.equal(resaved.recipe.nutritionStale, false);
+	assert.equal(resaved.nutritionNeedsRefresh, false);
+
+	// 3. Concurrent household quantity update + local macro edit for older quantities keeps nutritionStale true across saveEditedRecipe({ preserveNutritionStale: true }).
+	const liveHouseholdQuantities = cloneRecipe({
+		...base,
+		servings: 6,
+		ingredients: [...base.ingredients, { name: 'tofu', quantity: 250, unit: 'g' }],
+		nutritionStale: false
+	});
+	const localMacroDraft = cloneRecipe({
+		...base,
+		nutrition: {
+			...base.nutrition,
+			calories: 510,
+			protein: 29
+		}
+	});
+	const concurrent = mergeEditedRecipe(base, localMacroDraft, liveHouseholdQuantities);
+	assert.equal(concurrent.status, 'merged');
+	assert.equal(concurrent.recipe.servings, 6);
+	assert.equal(concurrent.recipe.nutrition.protein, 29);
+	assert.equal(concurrent.recipe.nutritionStale, true);
+	assert.equal(concurrent.nutritionNeedsRefresh, true);
+
+	const persisted = saveEditedRecipe(
+		{ ...createNewUserState(), recipes: [liveHouseholdQuantities] },
+		{ ...concurrent.recipe, saved: true },
+		new Date('2026-10-22T12:00:00Z'),
+		{ preserveNutritionStale: true }
+	);
+	assert.equal(persisted.recipes[0].nutritionStale, true);
+
+	// 4. Clearing macros to all zero marks nutritionStale true without triggering refresh toast.
+	const zeroedDraft = cloneRecipe({
+		...base,
+		nutrition: {
+			calories: 0,
+			fat: 0,
+			saturatedFat: 0,
+			sodium: 0,
+			carbs: 0,
+			fiber: 0,
+			sugar: 0,
+			protein: 0
+		}
+	});
+	const zeroed = mergeEditedRecipe(base, zeroedDraft, cloneRecipe(base));
+	assert.equal(zeroed.status, 'merged');
+	assert.equal(zeroed.recipe.nutritionStale, true);
+	assert.equal(zeroed.nutritionNeedsRefresh, false);
 });
 
 test('applyEditedRecipe protects drafts when unsaved or deleted remotely and enforces MAX_RECIPES on re-save', () => {
@@ -3473,4 +3574,37 @@ test('staged browse pipeline matches baseline across filters, facets, conflicts,
 			}
 		}
 	}
+});
+
+test('pickRandomRecipe handles empty lists, single items, deterministic random seeds, and excludeId', () => {
+	assert.equal(pickRandomRecipe([]), null);
+	assert.equal(pickRandomRecipe([], { excludeId: 'any', random: () => 0.5 }), null);
+
+	const r1 = recipe('r-1');
+	const r2 = recipe('r-2');
+	const r3 = recipe('r-3');
+
+	// Single recipe returns that recipe even when excludeId matches it.
+	assert.equal(pickRandomRecipe([r1], { excludeId: r1.id, random: () => 0.5 }), r1);
+
+	// Deterministic random values pick expected indices without mutating input.
+	const list = [r1, r2, r3];
+	const snapshotIds = list.map((item) => item.id);
+	assert.equal(pickRandomRecipe(list, { random: () => 0 }), r1);
+	assert.equal(pickRandomRecipe(list, { random: () => 0.34 }), r2);
+	assert.equal(pickRandomRecipe(list, { random: () => 0.99 }), r3);
+	// Out-of-range or NaN random values are safely clamped.
+	assert.equal(pickRandomRecipe(list, { random: () => 1 }), r3);
+	assert.equal(pickRandomRecipe(list, { random: () => -0.5 }), r1);
+	assert.equal(pickRandomRecipe(list, { random: () => Number.NaN }), r1);
+	assert.deepEqual(
+		list.map((item) => item.id),
+		snapshotIds
+	);
+
+	// excludeId is avoided when two or more recipes exist.
+	assert.equal(pickRandomRecipe([r1, r2], { excludeId: r1.id, random: () => 0 }), r2);
+	assert.equal(pickRandomRecipe([r1, r2], { excludeId: r1.id, random: () => 0.99 }), r2);
+	assert.equal(pickRandomRecipe([r1, r2, r3], { excludeId: r2.id, random: () => 0 }), r1);
+	assert.equal(pickRandomRecipe([r1, r2, r3], { excludeId: r2.id, random: () => 0.5 }), r3);
 });

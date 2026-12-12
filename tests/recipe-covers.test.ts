@@ -1320,12 +1320,16 @@ test('cover-sync tracker caches checked, verified, and unavailable IDs per house
 	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB]), []);
 	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC]), [idC]);
 	tracker.markMissing('hh-1', [idC]);
-	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC]), []);
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC], { force: false }), [idC]);
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC]), [idC]);
 	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC], { force: true }), [
 		idA,
 		idB,
 		idC
 	]);
+	// Re-marking a previously verified cover as missing makes it eligible for non-forced retries again.
+	tracker.markMissing('hh-1', [idA]);
+	assert.deepEqual(tracker.getUncheckedIds('hh-1', [idA, idB, idC], { force: false }), [idA, idC]);
 	// Switching households resets the cache.
 	assert.deepEqual(tracker.getUncheckedIds('hh-2', [idA, idB]), [idA, idB]);
 
