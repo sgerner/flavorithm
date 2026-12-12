@@ -18343,7 +18343,7 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 10px;
-		flex-wrap: nowrap;
+		flex-wrap: wrap;
 		padding: 8px 12px;
 		margin: 0 0 12px;
 		background: var(--wash);
@@ -18356,14 +18356,12 @@
 		flex-direction: column;
 		gap: 1px;
 		min-width: 0;
-		flex: 1 1 auto;
+		flex: 1 1 160px;
 	}
 	.cooking-resume-title {
 		display: block;
 		min-width: 0;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		overflow-wrap: anywhere;
 		color: var(--ink);
 		font-size: 13px;
 		line-height: 1.3;
@@ -18371,9 +18369,7 @@
 	.cooking-resume-meta {
 		display: block;
 		min-width: 0;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		overflow-wrap: anywhere;
 		color: var(--muted);
 		font-size: 12px;
 		line-height: 1.3;
@@ -18381,8 +18377,10 @@
 	.cooking-resume-actions {
 		display: inline-flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: 6px;
 		flex-shrink: 0;
+		max-width: 100%;
 	}
 	.cooking-resume-button,
 	.cooking-dismiss-button {
@@ -19723,6 +19721,7 @@
 	.menus-save-zone {
 		display: grid;
 		gap: 10px;
+		min-width: 0;
 		padding-right: 24px;
 		border-right: 1px solid var(--line);
 	}
@@ -19742,14 +19741,16 @@
 	.menus-save-controls {
 		display: flex;
 		align-items: stretch;
+		flex-wrap: wrap;
 		gap: 8px;
 	}
 	.menus-save-controls input {
-		flex: 1 1 auto;
+		flex: 1 1 150px;
 		min-width: 0;
 	}
 	.menus-save-controls .primary {
 		flex: 0 0 auto;
+		max-width: 100%;
 		white-space: nowrap;
 	}
 	.menus-zone-caption {
@@ -19776,6 +19777,8 @@
 	}
 	.menus-segmented {
 		display: inline-flex;
+		flex-wrap: wrap;
+		max-width: 100%;
 		padding: 2px;
 		border: 1px solid var(--control-border);
 		background: var(--wash);
@@ -19809,6 +19812,7 @@
 	}
 	.menus-start-date-row input[type='date'] {
 		width: auto;
+		max-width: 100%;
 		min-height: 34px;
 		padding: 4px 8px;
 		font-size: 13px;
@@ -19821,18 +19825,20 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 12px;
+		flex-wrap: wrap;
+		gap: 8px 12px;
 		padding: 8px 12px;
 		border: 1px solid var(--line);
 		background: var(--wash);
 		min-width: 0;
 	}
 	.menus-saved-info {
+		flex: 1 1 110px;
 		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		white-space: normal;
+		overflow-wrap: anywhere;
 		font-size: 13px;
+		line-height: 1.35;
 		color: var(--ink);
 	}
 	.menus-saved-name {
@@ -19844,8 +19850,10 @@
 	.menus-saved-actions {
 		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: 4px;
 		flex: 0 0 auto;
+		max-width: 100%;
 	}
 	.menus-apply-btn {
 		padding: 6px 10px;
@@ -19941,9 +19949,9 @@
 		background: var(--wash);
 		border-color: var(--control-border);
 	}
-	@media (max-width: 820px) {
+	@media (max-width: 900px) {
 		.menus-panel-grid {
-			grid-template-columns: 1fr;
+			grid-template-columns: minmax(0, 1fr);
 		}
 		.menus-save-zone {
 			padding-right: 0;
@@ -19953,6 +19961,26 @@
 		}
 	}
 	@media (max-width: 650px) {
+		.menus-panel {
+			padding: 14px;
+		}
+		.menus-save-controls input,
+		.menus-save-controls .primary,
+		.menus-segmented button,
+		.menus-panel .text-button,
+		.menus-start-date-row input[type='date'],
+		.menus-apply-btn {
+			min-height: 44px;
+		}
+		.menus-panel .text-button {
+			min-width: 44px;
+		}
+		.menus-icon-btn {
+			width: 44px;
+			height: 44px;
+			min-width: 44px;
+			min-height: 44px;
+		}
 		:global(.main-content:has(.week-servings-panel)) {
 			padding-bottom: max(
 				calc(15.5rem + env(safe-area-inset-bottom)),
