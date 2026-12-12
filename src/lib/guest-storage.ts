@@ -332,6 +332,8 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 		const unit = (typeof raw.unit === 'string' ? raw.unit.trim().slice(0, 40) : '') || 'piece';
 		const category =
 			typeof raw.category === 'string' ? raw.category.trim().slice(0, 100) || 'Pantry' : 'Pantry';
+		const location =
+			typeof raw.location === 'string' ? raw.location.trim().slice(0, 100).trim() : '';
 		const expires = typeof raw.expires === 'string' ? raw.expires.trim().slice(0, 50) : '';
 		const sample = typeof raw.sample === 'boolean' ? raw.sample : undefined;
 		const parsedRestock = parseFiniteNumber(raw.restockQuantity);
@@ -345,6 +347,7 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 			quantity,
 			unit,
 			category,
+			...(location ? { location } : {}),
 			...(expires ? { expires } : {}),
 			...(sample !== undefined ? { sample } : {}),
 			...(restockQuantity !== undefined ? { restockQuantity } : {})

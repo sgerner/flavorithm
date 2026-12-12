@@ -1696,6 +1696,9 @@ function mergeBackupIntoLiveKitchenDetailed(
 					if (!destination.category?.trim() && item.category?.trim()) {
 						destination.category = item.category;
 					}
+					if (!destination.location?.trim() && item.location?.trim()) {
+						destination.location = item.location;
+					}
 					addedCounts.pantry += 1;
 					continue;
 				}

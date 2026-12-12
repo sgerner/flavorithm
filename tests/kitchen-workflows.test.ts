@@ -34,7 +34,9 @@ import {
 	addPantryItems,
 	affectedMealPlanScopes,
 	backfillSampleData,
+	CANONICAL_PANTRY_LOCATIONS,
 	canonicalizePantryCategory,
+	canonicalizePantryLocation,
 	canReopenMeal,
 	clampLeftoverServings,
 	clearOverlappingMealScopeDismissals,
@@ -65,10 +67,12 @@ import {
 	formatShoppingExportText,
 	gatePantryIntake,
 	groupPantryByCategory,
+	groupPantryByLocation,
 	hasSampleData,
 	inferIngredientCategory,
 	isClearableShoppingScope,
 	listPantryCategories,
+	listPantryLocations,
 	listShoppingSourceScopes,
 	MANUAL_SHOPPING_SCOPE,
 	MAX_SHOPPING_RANGE_DAYS,
@@ -13399,6 +13403,142 @@ test('inline refill of depleted expired pantry item retires checked shopping row
 		['shop-milk', 'shop-cheese']
 	);
 	assert.equal(indexUsablePantry(restoredPantry, now).size, 0);
+});
+
+test('storage location helpers canonicalize, filter, search, list, group, and sort pantry items', () => {
+	assert.deepEqual(CANONICAL_PANTRY_LOCATIONS, [
+		'Fridge',
+		'Freezer',
+		'Pantry',
+		'Countertop',
+		'Spice rack'
+	]);
+	assert.equal(canonicalizePantryLocation('fridge'), 'Fridge');
+	assert.equal(canonicalizePantryLocation('  Deep   Freezer '), 'Freezer');
+	assert.equal(canonicalizePantryLocation('cupboard'), 'Pantry');
+	assert.equal(canonicalizePantryLocation('counter'), 'Countertop');
+	assert.equal(canonicalizePantryLocation('spice cabinet'), 'Spice rack');
+	assert.equal(canonicalizePantryLocation('Garage shelf'), 'Garage shelf');
+	assert.equal(canonicalizePantryLocation('   '), undefined);
+	assert.equal(canonicalizePantryLocation(undefined), undefined);
+
+	const normalizedDraft = normalizePantryDraft({
+		quantity: 2,
+		unit: 'can',
+		category: 'Canned goods',
+		location: '  cupboard ',
+		expires: ''
+	});
+	assert.equal(normalizedDraft.location, 'Pantry');
+
+	const clearedDraft = normalizePantryDraft({
+		quantity: 2,
+		unit: 'can',
+		category: 'Canned goods',
+		location: '   ',
+		expires: ''
+	});
+	assert.equal('location' in clearedDraft, false);
+
+	const now = new Date('2026-06-01T12:00:00Z');
+	const items: Ingredient[] = [
+		{
+			id: 'oil',
+			name: 'Olive oil',
+			quantity: 1,
+			unit: 'bottle',
+			category: 'Oils & condiments',
+			location: 'Pantry'
+		},
+		{
+			id: 'yogurt',
+			name: 'Greek yogurt',
+			quantity: 1,
+			unit: 'tub',
+			category: 'Dairy & eggs',
+			location: 'Fridge',
+			expires: '2026-06-03'
+		},
+		{
+			id: 'spinach',
+			name: 'Spinach',
+			quantity: 0,
+			unit: 'bag',
+			category: 'Produce',
+			location: 'Fridge'
+		},
+		{
+			id: 'berries',
+			name: 'Frozen berries',
+			quantity: 1,
+			unit: 'bag',
+			category: 'Produce',
+			location: 'Freezer'
+		},
+		{
+			id: 'wine',
+			name: 'Cooking wine',
+			quantity: 1,
+			unit: 'bottle',
+			category: 'Oils & condiments',
+			location: 'Cellar'
+		},
+		{
+			id: 'salt',
+			name: 'Sea salt',
+			quantity: 1,
+			unit: 'box',
+			category: 'Spices'
+		}
+	];
+
+	// listPantryLocations orders canonical locations first, then custom, then Unassigned last.
+	assert.deepEqual(listPantryLocations(items), [
+		{ key: 'fridge', label: 'Fridge', count: 2 },
+		{ key: 'freezer', label: 'Freezer', count: 1 },
+		{ key: 'pantry', label: 'Pantry', count: 1 },
+		{ key: 'cellar', label: 'Cellar', count: 1 },
+		{ key: 'unassigned', label: 'Unassigned', count: 1 }
+	]);
+	assert.deepEqual(listPantryLocations([]), []);
+
+	// filterPantryItems composes location with stock, expiry, category, and text search.
+	assert.deepEqual(
+		filterPantryItems(items, { location: 'Fridge' }, now).map((i) => i.id),
+		['yogurt', 'spinach']
+	);
+	assert.deepEqual(
+		filterPantryItems(items, { location: 'Fridge', stock: 'in-stock', expiry: 'soon' }, now).map(
+			(i) => i.id
+		),
+		['yogurt']
+	);
+	assert.deepEqual(
+		filterPantryItems(items, { location: 'Unassigned' }, now).map((i) => i.id),
+		['salt']
+	);
+	assert.deepEqual(
+		filterPantryItems(items, { query: 'cellar' }, now).map((i) => i.id),
+		['wine']
+	);
+
+	// groupPantryByLocation groups untagged items under Unassigned last and sorts items inside.
+	const groups = groupPantryByLocation(items);
+	assert.deepEqual(
+		groups.map((g) => ({ key: g.key, label: g.label, ids: g.items.map((i) => i.id) })),
+		[
+			{ key: 'fridge', label: 'Fridge', ids: ['yogurt', 'spinach'] },
+			{ key: 'freezer', label: 'Freezer', ids: ['berries'] },
+			{ key: 'pantry', label: 'Pantry', ids: ['oil'] },
+			{ key: 'cellar', label: 'Cellar', ids: ['wine'] },
+			{ key: 'unassigned', label: 'Unassigned', ids: ['salt'] }
+		]
+	);
+
+	assert.deepEqual(
+		sortPantryItems(items, 'location').map((i) => i.id),
+		['yogurt', 'spinach', 'berries', 'oil', 'wine', 'salt']
+	);
 });
 
 test('rankPantryRecipes deduplicates pantryScores when matchIndex === pantryIndex and reuses cached lookup maps with bit-for-bit parity', () => {

@@ -274,9 +274,11 @@
 		formatShoppingExportText,
 		gatePantryIntake,
 		groupPantryByCategory,
+		groupPantryByLocation,
 		hasSampleData,
 		indexUsablePantry,
 		listPantryCategories,
+		listPantryLocations,
 		listShoppingSourceScopes,
 		listShoppingStores,
 		matchRecipePantry,
@@ -322,6 +324,7 @@
 		stageScannedIngredients,
 		setShoppingItemChecked,
 		UNASSIGNED_SHOPPING_STORE,
+		UNASSIGNED_PANTRY_LOCATION_KEY,
 		upsertMeal,
 		validateShoppingDateRange,
 		weekStartForDate,
@@ -1016,7 +1019,7 @@
 	function bindFilterTabsStrip(options: {
 		getContainer: () => HTMLDivElement | null;
 		getTargetKey: () => string | null;
-		datasetKey: 'filter' | 'category';
+		datasetKey: 'filter' | 'category' | 'location';
 		syncOverflow: () => void;
 		resetOverflow: () => void;
 	}) {
@@ -2659,7 +2662,9 @@
 	let pantrySort = $state<PantrySort>('category');
 	let pantryQuery = $state('');
 	let pantryCategory = $state('all');
+	let pantryLocation = $state('all');
 	let collapsedPantryCategories = $state<Record<string, boolean>>({});
+	let collapsedPantryLocations = $state<Record<string, boolean>>({});
 	let pantryDraft = $state<PantryDraft | null>(null);
 	let pantryEditSubmitted = $state(false);
 	let pantryEditForm = $state<HTMLFormElement>();
@@ -4147,20 +4152,30 @@
 			{
 				query: pantryQuery,
 				category: pantryCategory,
+				location: pantryLocation,
 				expiry: pantryFilter,
 				stock: pantryStock
 			},
 			currentCalendarNow()
 		)
 	);
-	let shouldGroupPantry = $derived(pantrySort === 'category' && pantryCategory === 'all');
-	let groupedPantry = $derived(shouldGroupPantry ? groupPantryByCategory(filteredPantry) : []);
+	let shouldGroupByCategory = $derived(pantrySort === 'category' && pantryCategory === 'all');
+	let shouldGroupByLocation = $derived(pantrySort === 'location' && pantryLocation === 'all');
+	let shouldGroupPantry = $derived(shouldGroupByCategory || shouldGroupByLocation);
+	let groupedPantry = $derived(
+		shouldGroupByCategory
+			? groupPantryByCategory(filteredPantry)
+			: shouldGroupByLocation
+				? groupPantryByLocation(filteredPantry)
+				: []
+	);
 	let visiblePantry = $derived(
 		shouldGroupPantry
 			? groupedPantry.flatMap((group) => group.items)
 			: sortPantryItems(filteredPantry, pantrySort)
 	);
 	let pantryCategories = $derived(listPantryCategories(kitchen.pantry, pantryCategory));
+	let pantryLocations = $derived(listPantryLocations(kitchen.pantry, pantryLocation));
 	function togglePantryCategorySection(key: string) {
 		if (collapsedPantryCategories[key]) {
 			const next = { ...collapsedPantryCategories };
@@ -4194,6 +4209,32 @@
 		syncOverflow: syncPantryCategoryOverflow,
 		resetOverflow: () => {
 			setPantryCategoryOverflow(measureFilterTabsOverflow(null));
+		}
+	});
+	let pantryLocationTabs = $state<HTMLDivElement | null>(null);
+	let pantryLocationOverflow = $state(measureFilterTabsOverflow(null));
+	function setPantryLocationOverflow(next: { left: boolean; right: boolean }) {
+		if (pantryLocationOverflow.left !== next.left || pantryLocationOverflow.right !== next.right) {
+			pantryLocationOverflow = next;
+		}
+	}
+	function syncPantryLocationOverflow() {
+		setPantryLocationOverflow(measureFilterTabsOverflow(pantryLocationTabs));
+	}
+	bindFilterTabsStrip({
+		getContainer: () => pantryLocationTabs,
+		getTargetKey: () => {
+			const currentPage = page;
+			const currentLocation = pantryLocation;
+			const locations = pantryLocations;
+			if (currentPage !== 'pantry') return null;
+			void locations.length;
+			return currentLocation.trim().toLowerCase() || 'all';
+		},
+		datasetKey: 'location',
+		syncOverflow: syncPantryLocationOverflow,
+		resetOverflow: () => {
+			setPantryLocationOverflow(measureFilterTabsOverflow(null));
 		}
 	});
 	$effect(() => {
@@ -4260,6 +4301,13 @@
 			delete next[savedCategoryKey];
 			collapsedPantryCategories = next;
 		}
+		const savedLocationKey =
+			savedItem?.location?.trim().toLowerCase() || UNASSIGNED_PANTRY_LOCATION_KEY;
+		if (savedLocationKey && collapsedPantryLocations[savedLocationKey]) {
+			const next = { ...collapsedPantryLocations };
+			delete next[savedLocationKey];
+			collapsedPantryLocations = next;
+		}
 		const retired = refreshActiveScopes(preEditMealScopes, preEditRecipeIds);
 		if (restoreFocus && !visiblePantry.length) announcePantryFilter();
 		notifyRetiredCustomized(retired);
@@ -4319,6 +4367,7 @@
 						{
 							query: pantryQuery,
 							category: pantryCategory,
+							location: pantryLocation,
 							expiry: pantryFilter,
 							stock: pantryStock
 						},
@@ -4393,10 +4442,12 @@
 	function resetPantryFilters() {
 		pantryQuery = '';
 		pantryCategory = 'all';
+		pantryLocation = 'all';
 		pantryFilter = 'all';
 		pantryStock = 'all';
 		pantrySort = 'category';
 		collapsedPantryCategories = {};
+		collapsedPantryLocations = {};
 	}
 	function currentRecipeStatus() {
 		const hasSavedRecipes = kitchen.recipes.some(
@@ -4410,7 +4461,9 @@
 	}
 	function currentPantryStatus() {
 		const hasSearchOrCategory =
-			pantryQuery.trim().length > 0 || pantryCategory.trim().toLowerCase() !== 'all';
+			pantryQuery.trim().length > 0 ||
+			pantryCategory.trim().toLowerCase() !== 'all' ||
+			pantryLocation.trim().toLowerCase() !== 'all';
 		return formatPantryStatus(
 			visiblePantry.length,
 			kitchen.pantry.length,
@@ -16375,22 +16428,28 @@
 						bind:pantrySort
 						bind:pantryQuery
 						bind:pantryCategory
+						bind:pantryLocation
 						bind:collapsedPantryCategories
+						bind:collapsedPantryLocations
 						bind:pantryCategoryTabs
 						bind:pantryCategoryOverflow
 						bind:selectingPantry
 						bind:selectedPantryIds
 						bind:batchPantryCategoryMenuOpen
+						bind:pantryLocationTabs
+						bind:pantryLocationOverflow
 						{filteredPantry}
 						{groupedPantry}
 						{visiblePantry}
 						{pantryCategories}
+						{pantryLocations}
 						{hasSampleRecords}
 						{scanBusy}
 						{busy}
 						{voiceBusy}
 						now={currentCalendarNow()}
 						onSyncCategoryOverflow={syncPantryCategoryOverflow}
+						onSyncLocationOverflow={syncPantryLocationOverflow}
 						onAnnounceFilter={announcePantryFilter}
 						onAddIngredients={() => openModal('pantry')}
 						onRestock={restockPantryItems}
