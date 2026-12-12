@@ -2162,6 +2162,12 @@ test('Dependabot validator enforces YAML validity, schedule policies, tracked ta
 	);
 	assert.doesNotThrow(() => validateDependabotYaml(validCronAndExtraUpstreamOptions));
 
+	const validCustomNpmGroup = liveDependabot.replace(
+		"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+		"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      dev-patches:\n        dependency-type: development\n        patterns: ['*']\n        exclude-patterns: ['prettier*']\n        update-types: [patch]"
+	);
+	assert.doesNotThrow(() => validateDependabotYaml(validCustomNpmGroup));
+
 	const rejectedDependabotMutations: Array<{
 		label: string;
 		yaml: string;
@@ -2249,9 +2255,49 @@ test('Dependabot validator enforces YAML validity, schedule policies, tracked ta
 			label: 'additional wildcard npm group missing prettier* exclusion',
 			yaml: liveDependabot.replace(
 				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
-				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']"
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']\n        update-types: [minor, patch]"
 			),
 			expectedError: /all-dev.*exclude-patterns/
+		},
+		{
+			label: 'custom npm group omitting update-types',
+			yaml: liveDependabot.replace(
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']\n        exclude-patterns: ['prettier*']"
+			),
+			expectedError: /all-dev.*update-types/
+		},
+		{
+			label: 'custom npm group with empty update-types',
+			yaml: liveDependabot.replace(
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']\n        exclude-patterns: ['prettier*']\n        update-types: []"
+			),
+			expectedError: /all-dev.*update-types/
+		},
+		{
+			label: 'custom npm group with non-array update-types',
+			yaml: liveDependabot.replace(
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']\n        exclude-patterns: ['prettier*']\n        update-types: minor"
+			),
+			expectedError: /all-dev.*update-types/
+		},
+		{
+			label: 'custom npm group with major in update-types',
+			yaml: liveDependabot.replace(
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']\n        exclude-patterns: ['prettier*']\n        update-types: [minor, major]"
+			),
+			expectedError: /all-dev.*update-types/
+		},
+		{
+			label: 'custom npm group with unsupported value in update-types',
+			yaml: liveDependabot.replace(
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]",
+				"        exclude-patterns: ['prettier*']\n        update-types: [minor, patch]\n      all-dev:\n        dependency-type: development\n        patterns: ['*']\n        exclude-patterns: ['prettier*']\n        update-types: [minor, security]"
+			),
+			expectedError: /all-dev.*update-types/
 		},
 		{
 			label: 'wildcard pattern added to groups.formatters.patterns',
@@ -2376,6 +2422,26 @@ test('workflow validator enforces YAML validity, repo CI security policies, and 
 		)
 	);
 
+	assert.doesNotThrow(() =>
+		validateWorkflowYaml(
+			liveCi.replace(
+				'        run: npm ci --ignore-scripts',
+				'        run: |\n          # Never run npm install here\n          npm ci \\\n            --ignore-scripts=TRUE \\\n            --foreground-scripts=FALSE # trailing npm install comment'
+			),
+			'.github/workflows/ci.yml'
+		)
+	);
+
+	assert.doesNotThrow(() =>
+		validateWorkflowYaml(
+			liveCi.replace(
+				'        run: npm ci --ignore-scripts',
+				'        run: |\n          echo "$(case "${RUNNER_OS:-Linux}" in Linux) npm ci --ignore-scripts;; esac)"'
+			),
+			'.github/workflows/ci.yml'
+		)
+	);
+
 	const rejectedWorkflowMutations: Array<{
 		label: string;
 		yaml: string;
@@ -2452,6 +2518,164 @@ test('workflow validator enforces YAML validity, repo CI security policies, and 
 			label: 'npm ci without --ignore-scripts',
 			yaml: liveCi.replace('run: npm ci --ignore-scripts', 'run: npm ci'),
 			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'npm ci with --no-ignore-scripts overriding --ignore-scripts',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: npm ci --ignore-scripts --no-ignore-scripts'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'npm ci with --ignore-scripts=FALSE',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: npm ci --ignore-scripts --ignore-scripts=FALSE'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'npm ci with --ignore-scripts=0',
+			yaml: liveCi.replace('run: npm ci --ignore-scripts', 'run: npm ci --ignore-scripts=0'),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'npm ci with --foreground-scripts=true',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: npm ci --ignore-scripts --foreground-scripts=true'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'npm ci with --foreground-scripts=TRUE',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: npm ci --ignore-scripts --foreground-scripts=TRUE'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'npm ci with --ignore-scripts placed after -- terminator',
+			yaml: liveCi.replace('run: npm ci --ignore-scripts', 'run: npm ci -- --ignore-scripts'),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'quoted # in double quotes hiding npm install',
+			yaml: liveCi.replace(
+				'        run: npm ci --ignore-scripts',
+				'        run: |\n          env NOTE="a #b" npm install --ignore-scripts'
+			),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'quoted # in single quotes hiding npm ci without --ignore-scripts',
+			yaml: liveCi.replace(
+				'        run: npm ci --ignore-scripts',
+				"        run: |\n          npm --tag 'a #b' ci"
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'escaped # hiding npm install',
+			yaml: liveCi.replace(
+				'        run: npm ci --ignore-scripts',
+				'        run: |\n          npm --tag \\#tag install'
+			),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'double-quoted command substitution hiding npm install',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(npm install)" && npm ci --ignore-scripts'
+			),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'case pattern inside command substitution hiding npm ci without --ignore-scripts',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in x) npm ci;; esac)"'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'case pattern with optional leading paren and alternation inside command substitution',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in (x|y) npm ci;; esac)"'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'case clause without trailing ;; before esac inside command substitution',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in x) npm ci; esac)"'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'case fallthrough terminator ;& inside command substitution hiding npm install',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in a) echo ok;& b) npm install;; esac)"'
+			),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'nested case statements inside command substitution hiding npm ci',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "$(case "$x" in x) case "$y" in y) npm ci;; esac;; esac)"'
+			),
+			expectedError: /--ignore-scripts/
+		},
+		{
+			label: 'backtick command substitution hiding npm install',
+			yaml: liveCi.replace(
+				'run: npm ci --ignore-scripts',
+				'run: echo "`npm install`" && npm ci --ignore-scripts'
+			),
+			expectedError: /'npm install' is prohibited/
+		},
+		{
+			label: 'mixed-case Actions/Checkout missing persist-credentials: false',
+			yaml: liveCi
+				.replace(
+					'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+					'uses: Actions/Checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1'
+				)
+				.replace('        with:\n          persist-credentials: false\n', ''),
+			expectedError: /persist-credentials: false/
+		},
+		{
+			label: 'mixed-case ACTIONS/SETUP-NODE targeting wrong Node major',
+			yaml: liveCi
+				.replace(
+					'uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0',
+					'uses: ACTIONS/SETUP-NODE@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0'
+				)
+				.replace('node-version: 24', 'node-version: 22'),
+			expectedError: /node-version: 24/
+		},
+		{
+			label: 'mixed-case GitHub/CodeQL-Action with mismatched SHA',
+			yaml: liveSecurity.replace(
+				'uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5',
+				'uses: GitHub/CodeQL-Action/analyze@0000000000000000000000000000000000000000 # v4.39.5'
+			),
+			expectedError: /codeql-action.*same commit SHA/
+		},
+		{
+			label: 'uppercase commit SHA in external action',
+			yaml: liveCi.replace(
+				'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+				'uses: actions/checkout@3D3C42E5AAC5BA805825DA76410C181273BA90B1 # v7.0.1'
+			),
+			expectedError: /40-char lowercase commit SHA/
 		},
 		{
 			label: 'needs referencing nonexistent job',
