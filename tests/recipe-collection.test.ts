@@ -58,6 +58,7 @@ import {
 	measureFilterTabsOverflow,
 	mergeEditedRecipe,
 	observeFilterTabsOverflow,
+	pickRandomRecipe,
 	rateRecipeById,
 	RECIPE_MAX_TIME_OPTIONS,
 	RECIPE_PRESET_FILTERS,
@@ -3624,4 +3625,37 @@ test('rankPantryRecipes filters by pantryReadiness threshold and reuses memoized
 		}).map((item) => item.id),
 		['ready-dish', 'one-missing-dish', 'almost-dish', 'far-dish']
 	);
+});
+
+test('pickRandomRecipe handles empty lists, single items, deterministic random seeds, and excludeId', () => {
+	assert.equal(pickRandomRecipe([]), null);
+	assert.equal(pickRandomRecipe([], { excludeId: 'any', random: () => 0.5 }), null);
+
+	const r1 = recipe('r-1');
+	const r2 = recipe('r-2');
+	const r3 = recipe('r-3');
+
+	// Single recipe returns that recipe even when excludeId matches it.
+	assert.equal(pickRandomRecipe([r1], { excludeId: r1.id, random: () => 0.5 }), r1);
+
+	// Deterministic random values pick expected indices without mutating input.
+	const list = [r1, r2, r3];
+	const snapshotIds = list.map((item) => item.id);
+	assert.equal(pickRandomRecipe(list, { random: () => 0 }), r1);
+	assert.equal(pickRandomRecipe(list, { random: () => 0.34 }), r2);
+	assert.equal(pickRandomRecipe(list, { random: () => 0.99 }), r3);
+	// Out-of-range or NaN random values are safely clamped.
+	assert.equal(pickRandomRecipe(list, { random: () => 1 }), r3);
+	assert.equal(pickRandomRecipe(list, { random: () => -0.5 }), r1);
+	assert.equal(pickRandomRecipe(list, { random: () => Number.NaN }), r1);
+	assert.deepEqual(
+		list.map((item) => item.id),
+		snapshotIds
+	);
+
+	// excludeId is avoided when two or more recipes exist.
+	assert.equal(pickRandomRecipe([r1, r2], { excludeId: r1.id, random: () => 0 }), r2);
+	assert.equal(pickRandomRecipe([r1, r2], { excludeId: r1.id, random: () => 0.99 }), r2);
+	assert.equal(pickRandomRecipe([r1, r2, r3], { excludeId: r2.id, random: () => 0 }), r1);
+	assert.equal(pickRandomRecipe([r1, r2, r3], { excludeId: r2.id, random: () => 0.5 }), r3);
 });

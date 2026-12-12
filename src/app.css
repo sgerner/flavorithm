@@ -784,6 +784,14 @@ main {
 	color: var(--ink);
 	border: 1px solid var(--control-border);
 }
+.recipe-random-button {
+	min-height: 44px;
+	padding: 8px 14px;
+	background: var(--surface);
+	color: var(--ink);
+	white-space: nowrap;
+	flex: 0 0 auto;
+}
 .active-recipe-filters {
 	display: flex;
 	flex-wrap: wrap;
@@ -1634,6 +1642,7 @@ span.cuisine-badge {
 .calendar-toolbar > div {
 	display: flex;
 	align-items: center;
+	flex-wrap: wrap;
 	gap: 10px;
 }
 .calendar-toolbar h2 {
@@ -1650,6 +1659,17 @@ span.cuisine-badge {
 	color: var(--ink);
 	border-color: var(--chip-active-border);
 	font-weight: 700;
+}
+.calendar-toolbar .calendar-date-jump {
+	min-height: 39px;
+	padding: 7px 10px;
+	font-size: 14px;
+	font-weight: 500;
+	line-height: 1.2;
+	cursor: pointer;
+}
+.calendar-toolbar .calendar-date-jump:hover {
+	background: var(--wash);
 }
 .calendar-shop-actions {
 	display: flex;
@@ -2217,6 +2237,16 @@ textarea[aria-invalid='true'] {
 }
 .picker-note-form + .pick-list {
 	margin-top: 14px;
+}
+.picker-random-action {
+	width: 100%;
+	min-height: 44px;
+	margin-top: 12px;
+	background: var(--surface);
+	color: var(--ink);
+}
+.picker-random-action + .pick-list {
+	margin-top: 12px;
 }
 .picker-note-action {
 	display: flex;
@@ -3669,9 +3699,9 @@ textarea[aria-invalid='true'] {
 
 	.calendar-toolbar > div {
 		width: 100%;
-		flex-wrap: nowrap;
+		flex-wrap: wrap;
 		justify-content: space-between;
-		gap: 4px;
+		gap: 8px 4px;
 	}
 
 	.calendar-toolbar > div .icon-button {
@@ -3688,6 +3718,12 @@ textarea[aria-invalid='true'] {
 	.calendar-toolbar .text-button {
 		font-size: 14px;
 		white-space: nowrap;
+	}
+
+	.calendar-toolbar .calendar-date-jump {
+		flex: 1 1 100%;
+		min-height: 44px;
+		font-size: 16px;
 	}
 
 	.calendar-shop-actions {
@@ -4611,7 +4647,8 @@ textarea[aria-invalid='true'] {
 
 	.recipe-facet-picker,
 	.recipe-filter-select,
-	.recipe-sort-control {
+	.recipe-sort-control,
+	.recipe-random-button {
 		width: 100%;
 	}
 
