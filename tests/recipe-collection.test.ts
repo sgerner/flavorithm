@@ -14,13 +14,14 @@ import {
 	cookPlannedMeal,
 	deleteMeal,
 	reopenMeal,
+	saveEditedRecipe,
 	upsertRecipe
 } from '#lib/kitchen-workflows.ts';
 import { mergeKitchenStates } from '#lib/offline-sync.ts';
 import { groupRecipeIngredients, groupRecipeSteps } from '#lib/recipe-detail.ts';
 import { AIRequestSchema } from '#lib/server/ai.ts';
 import { validateKitchenState } from '#lib/state-schema.ts';
-import type { Meal, Recipe } from '#lib/types.ts';
+import type { Ingredient, Meal, Preferences, Recipe } from '#lib/types.ts';
 import {
 	applyEditedRecipe,
 	applyNutritionRefresh,
@@ -58,6 +59,7 @@ import {
 	measureFilterTabsOverflow,
 	mergeEditedRecipe,
 	observeFilterTabsOverflow,
+	pickRandomRecipe,
 	rateRecipeById,
 	RECIPE_MAX_TIME_OPTIONS,
 	RECIPE_PRESET_FILTERS,
@@ -116,6 +118,7 @@ test('recipe filter helpers detect active filters and reset to defaults', () => 
 		ratingFilter: 'any',
 		maxTime: null,
 		pantryOnly: false,
+		pantryReadiness: 'any',
 		presets: []
 	});
 	assert.equal(hasActiveRecipeFilters(defaults), false);
@@ -538,6 +541,105 @@ test('mergeEditedRecipe surfaces competing field edits and resolves with draft o
 	assert.equal(keepHousehold.recipe.nutrition.calories, 610);
 	assert.equal(keepHousehold.recipe.description, 'Added chipotle in adobo');
 	assert.equal(keepHousehold.recipe.time, 45);
+});
+
+test('mergeEditedRecipe clears nutritionStale on combined quantity and non-zero macro edits, keeps High protein matches, and flags concurrent quantity mismatches', () => {
+	const base = cloneRecipe({
+		...recipe('protein-bowl'),
+		saved: true,
+		servings: 2,
+		nutrition: {
+			calories: 420,
+			fat: 14,
+			saturatedFat: 3,
+			sodium: 520,
+			carbs: 48,
+			fiber: 8,
+			sugar: 5,
+			protein: 20
+		},
+		nutritionStale: true
+	});
+
+	// 1. Scaling servings + ingredients alongside non-zero macro updates clears nutritionStale and passes High protein filter.
+	const combinedDraft = cloneRecipe({
+		...base,
+		servings: 4,
+		ingredients: [...base.ingredients, { name: 'grilled chicken', quantity: 300, unit: 'g' }],
+		nutrition: {
+			...base.nutrition,
+			calories: 560,
+			protein: 34
+		}
+	});
+	const combined = mergeEditedRecipe(base, combinedDraft, cloneRecipe(base));
+	assert.equal(combined.status, 'merged');
+	assert.equal(combined.recipe.nutritionStale, false);
+	assert.equal(combined.nutritionNeedsRefresh, false);
+	const highProteinMatches = filterRecipes([combined.recipe], 'saved', {
+		filter: 'High protein',
+		query: '',
+		showHiddenRecipes: false
+	});
+	assert.deepEqual(
+		highProteinMatches.map((item) => item.id),
+		['protein-bowl']
+	);
+
+	// 2. Deleted-recipe resave branch also clears nutritionStale on combined quantity + non-zero macro edits.
+	const resaved = mergeEditedRecipe(base, combinedDraft, undefined, { resave: true });
+	assert.equal(resaved.status, 'merged');
+	assert.equal(resaved.recipe.nutritionStale, false);
+	assert.equal(resaved.nutritionNeedsRefresh, false);
+
+	// 3. Concurrent household quantity update + local macro edit for older quantities keeps nutritionStale true across saveEditedRecipe({ preserveNutritionStale: true }).
+	const liveHouseholdQuantities = cloneRecipe({
+		...base,
+		servings: 6,
+		ingredients: [...base.ingredients, { name: 'tofu', quantity: 250, unit: 'g' }],
+		nutritionStale: false
+	});
+	const localMacroDraft = cloneRecipe({
+		...base,
+		nutrition: {
+			...base.nutrition,
+			calories: 510,
+			protein: 29
+		}
+	});
+	const concurrent = mergeEditedRecipe(base, localMacroDraft, liveHouseholdQuantities);
+	assert.equal(concurrent.status, 'merged');
+	assert.equal(concurrent.recipe.servings, 6);
+	assert.equal(concurrent.recipe.nutrition.protein, 29);
+	assert.equal(concurrent.recipe.nutritionStale, true);
+	assert.equal(concurrent.nutritionNeedsRefresh, true);
+
+	const persisted = saveEditedRecipe(
+		{ ...createNewUserState(), recipes: [liveHouseholdQuantities] },
+		{ ...concurrent.recipe, saved: true },
+		new Date('2026-10-22T12:00:00Z'),
+		{ preserveNutritionStale: true }
+	);
+	assert.equal(persisted.recipes[0].nutritionStale, true);
+
+	// 4. Clearing macros to all zero marks nutritionStale true without triggering refresh toast.
+	const zeroedDraft = cloneRecipe({
+		...base,
+		nutrition: {
+			calories: 0,
+			fat: 0,
+			saturatedFat: 0,
+			sodium: 0,
+			carbs: 0,
+			fiber: 0,
+			sugar: 0,
+			protein: 0
+		}
+	});
+	const zeroed = mergeEditedRecipe(base, zeroedDraft, cloneRecipe(base));
+	assert.equal(zeroed.status, 'merged');
+	assert.equal(zeroed.recipe.nutritionStale, true);
+	assert.equal(zeroed.nutritionNeedsRefresh, false);
 });
 
 test('applyEditedRecipe protects drafts when unsaved or deleted remotely and enforces MAX_RECIPES on re-save', () => {
@@ -1684,6 +1786,7 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 		ratingFilter: 'any',
 		maxTime: null,
 		pantryOnly: false,
+		pantryReadiness: 'any',
 		presets: []
 	});
 
@@ -1700,6 +1803,7 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 			ratingFilter: '4+',
 			maxTime: 30,
 			pantryOnly: true,
+			pantryReadiness: 'ready',
 			presets: ['Plant-powered']
 		},
 		kind: 'tag',
@@ -1719,8 +1823,36 @@ test('pure browse helpers handle bookmark recency, detail badge toggles, cross-v
 		ratingFilter: 'any',
 		maxTime: null,
 		pantryOnly: false,
+		pantryReadiness: 'any',
 		presets: []
 	});
+
+	// Within a browse view, applyRecipeBadgeFilter preserves pantryReadiness when Pantry is active and clears latent readiness when Pantry is inactive
+	const sameViewPantryActive = applyRecipeBadgeFilter({
+		page: 'discover',
+		state: {
+			...resetRecipeFilterState(),
+			pantryOnly: true,
+			pantryReadiness: 'almost'
+		},
+		kind: 'tag',
+		value: 'quick'
+	});
+	assert.equal(sameViewPantryActive.state.pantryOnly, true);
+	assert.equal(sameViewPantryActive.state.pantryReadiness, 'almost');
+
+	const sameViewLatentReadiness = applyRecipeBadgeFilter({
+		page: 'discover',
+		state: {
+			...resetRecipeFilterState(),
+			pantryOnly: false,
+			pantryReadiness: 'ready'
+		},
+		kind: 'tag',
+		value: 'quick'
+	});
+	assert.equal(sameViewLatentReadiness.state.pantryOnly, false);
+	assert.equal(sameViewLatentReadiness.state.pantryReadiness, 'any');
 
 	// Bookmarking promotes newly saved recipes to index 0 (removing sampleSaved) while unbookmarking updates in place
 	const initialCollection = [
@@ -3473,4 +3605,370 @@ test('staged browse pipeline matches baseline across filters, facets, conflicts,
 			}
 		}
 	}
+});
+
+test('matchesRecipeSearch caches normalized search text in WeakMap across repeated queries and resolveRecipeCardTags handles Set-based matching', () => {
+	let sourceReads = 0;
+	const base = {
+		...recipe('cached-search-recipe'),
+		title: 'Crème Brûlée Tart',
+		cuisine: 'French',
+		tags: ['dessert', 'make-ahead'],
+		sourceName: 'J. Kenji López-Alt'
+	};
+	Object.defineProperty(base, 'source', {
+		enumerable: true,
+		configurable: true,
+		get() {
+			sourceReads += 1;
+			return 'https://www.seriouseats.com/recipes/creme-brulee-tart';
+		}
+	});
+
+	assert.equal(matchesRecipeSearch(base, 'seriouseats'), true);
+	assert.equal(sourceReads, 1);
+	assert.equal(matchesRecipeSearch(base, 'lopez'), true);
+	assert.equal(matchesRecipeSearch(base, 'creme brulee'), true);
+	assert.equal(matchesRecipeSearch(base, 'nonexistent'), false);
+	assert.equal(
+		sourceReads,
+		1,
+		'expected repeated queries on unchanged recipe reference to hit WeakMap cache without re-reading source'
+	);
+
+	const updatedRef = { ...base, title: 'Lemon Posset', source: 'https://example.com/lemon-posset' };
+	assert.equal(matchesRecipeSearch(updatedRef, 'lemon posset'), true);
+	assert.equal(matchesRecipeSearch(updatedRef, 'seriouseats'), false);
+
+	// Set-based resolveRecipeCardTags preserves empty activeTags fast-path and variant matching.
+	const noActive = resolveRecipeCardTags(['quick', 'soup', 'vegan', 'comfort', 'spicy'], []);
+	assert.deepEqual(
+		noActive.visible.map((entry) => ({ tag: entry.tag, active: entry.active })),
+		[
+			{ tag: 'quick', active: false },
+			{ tag: 'soup', active: false },
+			{ tag: 'vegan', active: false },
+			{ tag: 'comfort', active: false }
+		]
+	);
+	assert.equal(noActive.hiddenCount, 1);
+
+	const activeNormalized = resolveRecipeCardTags(
+		['quick', 'soups', 'vegan', 'comfort', 'weeknight-dinner'],
+		['  SOUP ', 'Weeknight Dinner', '']
+	);
+	assert.deepEqual(
+		activeNormalized.visible.map((entry) => ({ tag: entry.tag, active: entry.active })),
+		[
+			{ tag: 'soups', active: true },
+			{ tag: 'weeknight-dinner', active: true },
+			{ tag: 'quick', active: false },
+			{ tag: 'vegan', active: false }
+		]
+	);
+});
+
+test('saved filter helpers compute live Saved counts, build SearchPicker options and pills, and round-trip RecipeFilterState', async () => {
+	const {
+		buildSavedFilterCounts,
+		buildSavedFilterPickerOptions,
+		buildSavedFilterPills,
+		countActiveFilterCriteria,
+		createSavedRecipeFilterFromState,
+		doesRecipeFilterStateMatchSavedFilter,
+		savedFilterToRecipeFilterState
+	} = await import('#lib/recipe-collection.ts');
+
+	const savedFast: Recipe = {
+		...recipe('saved-fast'),
+		saved: true,
+		time: 25,
+		rating: 5,
+		tags: ['Weeknight', 'High-Protein'],
+		cuisine: 'Mediterranean',
+		nutrition: {
+			calories: 480,
+			fat: 14,
+			saturatedFat: 3,
+			sodium: 450,
+			carbs: 42,
+			fiber: 8,
+			sugar: 5,
+			protein: 32
+		}
+	};
+	const savedSlow: Recipe = {
+		...recipe('saved-slow'),
+		saved: true,
+		time: 55,
+		rating: 4,
+		tags: ['Weeknight', 'Vegetarian'],
+		cuisine: 'Italian',
+		nutrition: {
+			calories: 520,
+			fat: 18,
+			saturatedFat: 4,
+			sodium: 500,
+			carbs: 50,
+			fiber: 7,
+			sugar: 6,
+			protein: 28
+		}
+	};
+	const unsavedFast: Recipe = {
+		...recipe('unsaved-fast'),
+		saved: false,
+		time: 20,
+		rating: 5,
+		tags: ['Weeknight']
+	};
+
+	const activeState = {
+		filter: DEFAULT_RECIPE_FILTER,
+		query: '',
+		showHiddenRecipes: false,
+		tags: ['Weeknight'],
+		cuisine: '',
+		ratingFilter: '4+' as const,
+		maxTime: 30 as const,
+		pantryOnly: false,
+		presets: [],
+		cookStatus: 'all' as const,
+		hideConflictingRecipes: false
+	};
+
+	assert.equal(countActiveFilterCriteria(activeState), 3);
+
+	const preset = createSavedRecipeFilterFromState('  Weeknight 30m  ', activeState, 'sf-weeknight');
+	assert.ok(preset);
+	assert.deepEqual(preset, {
+		id: 'sf-weeknight',
+		name: 'Weeknight 30m',
+		tags: ['Weeknight'],
+		ratingFilter: '4+',
+		maxTime: 30
+	});
+
+	assert.equal(doesRecipeFilterStateMatchSavedFilter(activeState, preset), true);
+	assert.equal(
+		doesRecipeFilterStateMatchSavedFilter({ ...activeState, maxTime: 45 }, preset),
+		false
+	);
+
+	const restoredState = savedFilterToRecipeFilterState(preset);
+	assert.equal(restoredState.maxTime, 30);
+	assert.equal(restoredState.ratingFilter, '4+');
+	assert.deepEqual(restoredState.tags, ['Weeknight']);
+	assert.equal(doesRecipeFilterStateMatchSavedFilter(restoredState, preset), true);
+
+	const vegPreset = createSavedRecipeFilterFromState(
+		'High protein vegetarian',
+		{
+			...activeState,
+			tags: [],
+			maxTime: null,
+			ratingFilter: 'any',
+			presets: ['Plant-powered', 'High protein']
+		},
+		'sf-hpv'
+	);
+	assert.ok(vegPreset);
+
+	const counts = buildSavedFilterCounts([savedFast, savedSlow, unsavedFast], [preset, vegPreset]);
+	assert.equal(counts.get('sf-weeknight'), 1);
+	assert.equal(counts.get('sf-hpv'), 1);
+
+	const pickerOptions = buildSavedFilterPickerOptions([preset, vegPreset], counts, 'sf-weeknight');
+	assert.equal(pickerOptions.length, 2);
+	assert.equal(pickerOptions[0]?.label, 'Weeknight 30m');
+	assert.equal(pickerOptions[0]?.selected, true);
+	assert.equal(pickerOptions[0]?.removable, true);
+	assert.match(pickerOptions[0]?.detail ?? '', /1 recipe/);
+	assert.equal(pickerOptions[1]?.selected, false);
+
+	const pills = buildSavedFilterPills([preset, vegPreset], counts, 'sf-weeknight');
+	assert.deepEqual(pills, [
+		{ id: 'sf-weeknight', name: 'Weeknight 30m', count: 1, active: true },
+		{ id: 'sf-hpv', name: 'High protein vegetarian', count: 1, active: false }
+	]);
+});
+
+test('rankPantryRecipes filters by pantryReadiness threshold and reuses memoized pantryMatches across full and expiring stock', () => {
+	const now = new Date(2026, 9, 22, 12);
+	const preferences: Preferences = createInitialState().preferences;
+	const pantry: Ingredient[] = [
+		{
+			id: 'p-spinach',
+			name: 'spinach',
+			quantity: 4,
+			unit: 'cup',
+			category: 'Produce',
+			expires: '2026-10-23'
+		},
+		{ id: 'p-garlic', name: 'garlic', quantity: 6, unit: 'clove', category: 'Produce' },
+		{ id: 'p-oil', name: 'olive oil', quantity: 6, unit: 'tbsp', category: 'Pantry' },
+		{ id: 'p-lemon', name: 'lemon', quantity: 2, unit: 'each', category: 'Produce' }
+	];
+	const readyDish: Recipe = {
+		...recipe('ready-dish'),
+		ingredients: [
+			{ name: 'spinach', quantity: 2, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' },
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
+		]
+	};
+	const oneMissingDish: Recipe = {
+		...recipe('one-missing-dish'),
+		ingredients: [
+			{ name: 'spinach', quantity: 2, unit: 'cup' },
+			{ name: 'garlic', quantity: 2, unit: 'clove' },
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' },
+			{ name: 'feta', quantity: 0.5, unit: 'cup' }
+		]
+	};
+	const almostDish: Recipe = {
+		...recipe('almost-dish'),
+		ingredients: [
+			{ name: 'spinach', quantity: 2, unit: 'cup' },
+			{ name: 'olive oil', quantity: 1, unit: 'tbsp' },
+			{ name: 'orzo', quantity: 1, unit: 'cup' },
+			{ name: 'feta', quantity: 0.5, unit: 'cup' }
+		]
+	};
+	const farDish: Recipe = {
+		...recipe('far-dish'),
+		ingredients: [
+			{ name: 'spinach', quantity: 1, unit: 'cup' },
+			{ name: 'coconut milk', quantity: 1, unit: 'cup' },
+			{ name: 'curry paste', quantity: 2, unit: 'tbsp' },
+			{ name: 'tofu', quantity: 14, unit: 'oz' },
+			{ name: 'rice', quantity: 1, unit: 'cup' }
+		]
+	};
+	const noMatchSmallDish: Recipe = {
+		...recipe('no-match-small-dish'),
+		ingredients: [
+			{ name: 'orzo', quantity: 1, unit: 'cup' },
+			{ name: 'feta', quantity: 0.5, unit: 'cup' }
+		]
+	};
+	const emptyDish: Recipe = {
+		...recipe('empty-dish'),
+		ingredients: []
+	};
+
+	const corpus = [readyDish, oneMissingDish, almostDish, farDish, noMatchSmallDish, emptyDish];
+	const usableIndex = indexUsablePantry(pantry, now);
+	const memoizedMatches = new Map(
+		corpus.map((item) => [item.id, matchRecipePantry(item, usableIndex, now)])
+	);
+
+	// Ready now returns only recipes with totalRequired > 0 and missingCount === 0
+	const readyRanked = rankPantryRecipes(corpus, pantry, preferences, undefined, now, {
+		pantryIndex: usableIndex,
+		matchIndex: usableIndex,
+		pantryReadiness: 'ready',
+		pantryMatches: memoizedMatches,
+		targetMatches: memoizedMatches
+	});
+	assert.deepEqual(
+		readyRanked.map((item) => item.id),
+		['ready-dish']
+	);
+
+	// Missing 1-2 returns only recipes with available > 0 and 1 <= missingCount <= 2 (excluding ready recipes)
+	const almostRanked = rankPantryRecipes(corpus, pantry, preferences, undefined, now, {
+		pantryIndex: usableIndex,
+		matchIndex: usableIndex,
+		pantryReadiness: 'almost',
+		pantryMatches: memoizedMatches,
+		targetMatches: memoizedMatches
+	});
+	assert.deepEqual(
+		almostRanked.map((item) => item.id),
+		['one-missing-dish', 'almost-dish']
+	);
+
+	// Any match returns all recipes with available > 0
+	const anyRanked = rankPantryRecipes(corpus, pantry, preferences, undefined, now, {
+		pantryIndex: usableIndex,
+		matchIndex: usableIndex,
+		pantryReadiness: 'any',
+		pantryMatches: memoizedMatches,
+		targetMatches: memoizedMatches
+	});
+	assert.deepEqual(
+		anyRanked.map((item) => item.id),
+		['ready-dish', 'one-missing-dish', 'almost-dish', 'far-dish']
+	);
+
+	// Targeted expiring ingredient respects full-pantry readiness thresholds
+	const expiringTarget = [pantry[0]!];
+	const targetIndex = indexUsablePantry(expiringTarget, now);
+	const targetMatches = new Map(
+		corpus.map((item) => [item.id, matchRecipePantry(item, targetIndex, now)])
+	);
+	assert.deepEqual(
+		rankPantryRecipes(corpus, pantry, preferences, expiringTarget, now, {
+			pantryIndex: usableIndex,
+			matchIndex: targetIndex,
+			pantryReadiness: 'ready',
+			pantryMatches: memoizedMatches,
+			targetMatches
+		}).map((item) => item.id),
+		['ready-dish']
+	);
+	assert.deepEqual(
+		rankPantryRecipes(corpus, pantry, preferences, expiringTarget, now, {
+			pantryIndex: usableIndex,
+			matchIndex: targetIndex,
+			pantryReadiness: 'almost',
+			pantryMatches: memoizedMatches,
+			targetMatches
+		}).map((item) => item.id),
+		['one-missing-dish', 'almost-dish']
+	);
+	assert.deepEqual(
+		rankPantryRecipes(corpus, pantry, preferences, expiringTarget, now, {
+			pantryIndex: usableIndex,
+			matchIndex: targetIndex,
+			pantryReadiness: 'any',
+			pantryMatches: memoizedMatches,
+			targetMatches
+		}).map((item) => item.id),
+		['ready-dish', 'one-missing-dish', 'almost-dish', 'far-dish']
+	);
+});
+
+test('pickRandomRecipe handles empty lists, single items, deterministic random seeds, and excludeId', () => {
+	assert.equal(pickRandomRecipe([]), null);
+	assert.equal(pickRandomRecipe([], { excludeId: 'any', random: () => 0.5 }), null);
+
+	const r1 = recipe('r-1');
+	const r2 = recipe('r-2');
+	const r3 = recipe('r-3');
+
+	// Single recipe returns that recipe even when excludeId matches it.
+	assert.equal(pickRandomRecipe([r1], { excludeId: r1.id, random: () => 0.5 }), r1);
+
+	// Deterministic random values pick expected indices without mutating input.
+	const list = [r1, r2, r3];
+	const snapshotIds = list.map((item) => item.id);
+	assert.equal(pickRandomRecipe(list, { random: () => 0 }), r1);
+	assert.equal(pickRandomRecipe(list, { random: () => 0.34 }), r2);
+	assert.equal(pickRandomRecipe(list, { random: () => 0.99 }), r3);
+	// Out-of-range or NaN random values are safely clamped.
+	assert.equal(pickRandomRecipe(list, { random: () => 1 }), r3);
+	assert.equal(pickRandomRecipe(list, { random: () => -0.5 }), r1);
+	assert.equal(pickRandomRecipe(list, { random: () => Number.NaN }), r1);
+	assert.deepEqual(
+		list.map((item) => item.id),
+		snapshotIds
+	);
+
+	// excludeId is avoided when two or more recipes exist.
+	assert.equal(pickRandomRecipe([r1, r2], { excludeId: r1.id, random: () => 0 }), r2);
+	assert.equal(pickRandomRecipe([r1, r2], { excludeId: r1.id, random: () => 0.99 }), r2);
+	assert.equal(pickRandomRecipe([r1, r2, r3], { excludeId: r2.id, random: () => 0 }), r1);
+	assert.equal(pickRandomRecipe([r1, r2, r3], { excludeId: r2.id, random: () => 0.5 }), r3);
 });

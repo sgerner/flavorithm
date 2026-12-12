@@ -209,7 +209,11 @@ const hookedServerJs = compileSvelteServer(
 	'src/routes/+page.svelte'
 );
 const syncStatusServerJs = compileSvelteServer(
-	readRepoFile('src/lib/components/SyncStatus.svelte'),
+	injectScriptHook(
+		readRepoFile('src/lib/components/SyncStatus.svelte'),
+		`\tif ((globalThis as any).__ssrOpenCoverReview) coverReview = true;`,
+		'src/lib/components/SyncStatus.svelte'
+	),
 	'src/lib/components/SyncStatus.svelte'
 );
 const passthroughModalServerJs = compileSvelteServer(
@@ -217,7 +221,10 @@ const passthroughModalServerJs = compileSvelteServer(
 	'PassthroughModalDialog.svelte'
 );
 
-function renderPageSsr(setup: (api: BackupPageApi) => void): string {
+function renderPageSsr(
+	setup: (api: BackupPageApi) => void,
+	options?: { openCoverReview?: boolean }
+): string {
 	const DisclosureButtonServer = loadSvelteServerComponent(
 		compileSvelteServer(
 			readRepoFile('src/lib/components/DisclosureButton.svelte'),
@@ -234,7 +241,15 @@ function renderPageSsr(setup: (api: BackupPageApi) => void): string {
 			'#lib/focus.ts': defaultFocusStub,
 			'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer)
 		},
-		{ Map, Object, Array, String, Boolean, RegExp },
+		{
+			Map,
+			Object,
+			Array,
+			String,
+			Boolean,
+			RegExp,
+			__ssrOpenCoverReview: Boolean(options?.openCoverReview)
+		},
 		'SyncStatus.svelte'
 	);
 	const PassthroughDialogServer = loadSvelteServerComponent(
@@ -1529,19 +1544,23 @@ test('offline backup import persists durable cover queue across reload, hydrates
 	assert.doesNotMatch(uploadingSyncHtml, /Kitchen saved/);
 	assert.match(uploadingSyncHtml, /Uploading cover photos \(1 of 2\)/);
 
-	const failedSyncHtml = renderPageSsr((ssrApi) => {
-		ssrApi.user = signedInUser;
-		ssrApi.kitchen = backupState;
-		ssrApi.online = true;
-		ssrApi.syncReady = true;
-		ssrApi.coverPendingIds = [coverIds[1]];
-		ssrApi.coverRestoreFailedIds = [coverIds[1]];
-		ssrApi.coverRestoreFailureReasons = { [coverIds[1]]: 'Temporary server error.' };
-		ssrApi.coverRestoreError = 'Temporary server error.';
-	});
+	const failedSyncHtml = renderPageSsr(
+		(ssrApi) => {
+			ssrApi.user = signedInUser;
+			ssrApi.kitchen = backupState;
+			ssrApi.online = true;
+			ssrApi.syncReady = true;
+			ssrApi.coverPendingIds = [coverIds[1]];
+			ssrApi.coverRestoreFailedIds = [coverIds[1]];
+			ssrApi.coverRestoreFailureReasons = { [coverIds[1]]: 'Temporary server error.' };
+			ssrApi.coverRestoreError = 'Temporary server error.';
+		},
+		{ openCoverReview: true }
+	);
 	assert.doesNotMatch(failedSyncHtml, /Kitchen saved/);
 	assert.match(failedSyncHtml, /1 recipe cover photo could not be synced\./);
 	assert.match(failedSyncHtml, /Review cover uploads/);
+	assert.match(failedSyncHtml, /Retry covers/);
 
 	// 3. Reload page while still offline, verify durable queue hydrates synchronously,
 	//    then go online and reconnect to drain all queued covers automatically.
@@ -2339,6 +2358,7 @@ test('discardRecovery supports toast Undo restoration, invalidates on account ch
 		});
 		assert.match(replaceConfirmHtml, /class="backup-replace-summary\b/);
 		assert.match(replaceConfirmHtml, /Archive contents:/);
+		assert.match(replaceConfirmHtml, /class="backup-replace-warning\b[^>]*>[\s\S]*saved\s+menus/);
 		assert.match(replaceConfirmHtml, /class="backup-replace-detached\b/);
 		assert.match(
 			replaceConfirmHtml,
@@ -2495,20 +2515,24 @@ test('offline backup import reconciles missing covers via POST /api/recipe-cover
 		assert.deepEqual(missingLocalIssue.recipeTitles, ['Missing Device Photo Cake']);
 		assert.equal(missingLocalIssue.retryable, false);
 
-		// 3. Repeated non-forced revalidateKitchen polls do NOT trigger redundant manifest checks.
-		const manifestCallsBeforePoll = manifestCalls;
+		// 3. A subsequent non-forced revalidateKitchen poll retries the transient failed cover (coverIdB)
+		//    without re-checking verified or unavailable covers, and recovers it cleanly.
+		const manifestCallsBeforeRetryPoll = manifestCalls;
 		await api.revalidateKitchen();
-		await flushAsync(40);
-		assert.equal(manifestCalls, manifestCallsBeforePoll);
-
-		// 4. Retry missing covers uploads coverIdB cleanly and removes it from coverSyncIssues.
-		api.retryMissingCovers();
 		await flushAsync(60);
+		assert.equal(manifestCalls, manifestCallsBeforeRetryPoll + 1);
 		assert.equal(serverCovers.has(coverIdB), true);
 		assert.equal(
 			api.coverSyncIssues.some((i: { coverId: string }) => i.coverId === coverIdB),
 			false
 		);
+
+		// 4. Once coverIdB is verified, repeated non-forced revalidateKitchen polls do NOT trigger
+		//    redundant manifest checks for verified or unavailable covers.
+		const manifestCallsAfterRecovery = manifestCalls;
+		await api.revalidateKitchen();
+		await flushAsync(40);
+		assert.equal(manifestCalls, manifestCallsAfterRecovery);
 	} finally {
 		harness.cleanup();
 		clearMemoryCoverCacheForTests();

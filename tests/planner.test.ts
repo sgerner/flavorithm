@@ -36,12 +36,13 @@ import {
 	weekOffsetFromStarts,
 	type PlannerRangePreset
 } from '../src/lib/planner.ts';
+import * as discoveryMod from '../src/lib/discovery.ts';
 import * as recipeCollectionMod from '../src/lib/recipe-collection.ts';
 import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
-import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
+import type { AppState, Meal, MealMenu, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import {
@@ -138,6 +139,8 @@ function injectPlannerHook(svelteSource: string): string {
 		mealSlotKey,
 		formatCompletedDate,
 		openRecipeDetail,
+		pickRandomVisibleRecipe,
+		get lastRandomRecipeId() { return lastRandomRecipeId; },
 		openShoppingAttributionRecipe,
 		restorePinnedButlerRecipe,
 		adoptKitchen,
@@ -154,6 +157,7 @@ function injectPlannerHook(svelteSource: string): string {
 		get pickerQuery() { return pickerQuery; },
 		set pickerQuery(value: string) { pickerQuery = value; },
 		addPickerNote,
+		pickRandomPlannerRecipe,
 		choosePickedRecipe,
 		planRecipe,
 		addMeal,
@@ -168,6 +172,7 @@ function injectPlannerHook(svelteSource: string): string {
 		saveMealChanges,
 		stepWeek,
 		showCurrentWeek,
+		jumpToDate,
 		navigate,
 		clearHouseholdViewState,
 		recordCalendarScroll,
@@ -503,6 +508,20 @@ function injectPlannerHook(svelteSource: string): string {
 		shopPlannerDefault,
 		get shoppingRangeMealCount() { return shoppingRangeMealCount; },
 		submitShoppingRange,
+		get menusPanelOpen() { return menusPanelOpen; },
+		set menusPanelOpen(value: boolean) { menusPanelOpen = value; },
+		get menuStartDateDraft() { return menuStartDateDraft; },
+		set menuStartDateDraft(value: string) { menuStartDateDraft = value; },
+		get menuStartDateTouched() { return menuStartDateTouched; },
+		set menuStartDateTouched(value: boolean) { menuStartDateTouched = value; },
+		get menuApplyMode() { return menuApplyMode; },
+		set menuApplyMode(value: MenuApplyConflictMode) { menuApplyMode = value; },
+		get menuApplyError() { return menuApplyError; },
+		set menuApplyError(value: string) { menuApplyError = value; },
+		get pickerTab() { return pickerTab; },
+		set pickerTab(value: 'recipes' | 'menus') { pickerTab = value; },
+		toggleMenusPanel,
+		applySavedMenu,
 		get sessionPickerServings() { return sessionPickerServings; },
 		set sessionPickerServings(value: number | null) { sessionPickerServings = value; },
 		get pickerServingsDraft() { return pickerServingsDraft; },
@@ -533,6 +552,9 @@ function injectPlannerHook(svelteSource: string): string {
 		applyWeekServingsPreset,
 		stepWeekServingsDraft,
 		submitWeekServings,
+		get clearableVisibleWeekEntries() { return clearableVisibleWeekEntries; },
+		clearVisibleWeek,
+		clearPlannerDay,
 		shareMealPlan,
 		expandActiveShoppingRange,
 		get mealPlanScopeBar() { return mealPlanScopeBar; },
@@ -542,6 +564,7 @@ function injectPlannerHook(svelteSource: string): string {
 		get leftoverError() { return leftoverError; },
 		get effectiveCookMaxServings() { return effectiveCookMaxServings; },
 		get rankedPickerRecipes() { return rankedPickerRecipes; },
+		get savedFilterCounts() { return savedFilterCounts; },
 		get statusVersion() { return statusStore.state.version; },
 		initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag = 'etag-test') => {
 			kitchenSync = createKitchenSync({
@@ -601,6 +624,7 @@ type PlannerHarnessApi = {
 	readonly selectedMeal: Meal | null;
 	readonly selectedMealDetail: {
 		label: string;
+		note?: string;
 		cookedLabel?: string;
 		canReopen?: boolean;
 		reopenLabel?: string;
@@ -640,6 +664,8 @@ type PlannerHarnessApi = {
 		tab?: 'recipe' | 'nutrition',
 		mealId?: string | null
 	) => void;
+	pickRandomVisibleRecipe: () => void;
+	readonly lastRandomRecipeId: string | null;
 	openShoppingAttributionRecipe: (dish: workflowsMod.ShoppingDishLink) => void;
 	restorePinnedButlerRecipe: () => void;
 	adoptKitchen: (state: AppState) => void;
@@ -657,6 +683,7 @@ type PlannerHarnessApi = {
 	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
 	pickerQuery: string;
 	addPickerNote: (event?: SubmitEvent) => Promise<void>;
+	pickRandomPlannerRecipe: () => void;
 	choosePickedRecipe: (recipe: Recipe) => void;
 	planRecipe: (recipe: Recipe, servings?: number, initialDate?: string) => void;
 	addMeal: (event?: SubmitEvent) => Promise<void>;
@@ -671,6 +698,7 @@ type PlannerHarnessApi = {
 	saveMealChanges: (event?: SubmitEvent) => Promise<void>;
 	stepWeek: (delta: number, now?: Date) => void;
 	showCurrentWeek: (nowOrEvent?: Date | Event) => void;
+	jumpToDate: (targetDate: string, now?: Date) => void;
 	navigate: (id: string) => void;
 	clearHouseholdViewState: (preserveSelected?: boolean) => void;
 	recordCalendarScroll: () => void;
@@ -907,6 +935,22 @@ type PlannerHarnessApi = {
 	shopPlannerDefault: (now?: Date) => void;
 	readonly shoppingRangeMealCount: number;
 	submitShoppingRange: (event?: SubmitEvent, now?: Date) => void | Promise<void>;
+	menusPanelOpen: boolean;
+	menuStartDateDraft: string;
+	menuStartDateTouched: boolean;
+	menuApplyMode: 'keep' | 'replace';
+	menuApplyError: string;
+	pickerTab: 'recipes' | 'menus';
+	toggleMenusPanel: (now?: Date) => void;
+	applySavedMenu: (
+		menu: MealMenu,
+		options?: {
+			startDate?: string;
+			mode?: 'keep' | 'replace';
+			closePicker?: boolean;
+			now?: Date;
+		}
+	) => void;
 	sessionPickerServings: number | null;
 	readonly pickerServingsDraft: string;
 	readonly pickerServingsError: string;
@@ -925,6 +969,9 @@ type PlannerHarnessApi = {
 	applyWeekServingsPreset: (servings: number) => void;
 	stepWeekServingsDraft: (delta: -1 | 1) => void;
 	submitWeekServings: (event?: SubmitEvent, now?: Date) => void | Promise<void>;
+	readonly clearableVisibleWeekEntries: ReturnType<typeof plannerMod.scheduledMealsForWeek>;
+	clearVisibleWeek: (now?: Date) => void;
+	clearPlannerDay: (dayKey: string, now?: Date) => void;
 	shareMealPlan: () => Promise<void>;
 	expandActiveShoppingRange: (now?: Date) => void;
 	readonly mealPlanScopeBar: ReturnType<typeof workflowsMod.deriveMealPlanScopeBarState>;
@@ -934,6 +981,7 @@ type PlannerHarnessApi = {
 	readonly leftoverError: string;
 	readonly effectiveCookMaxServings: number;
 	readonly rankedPickerRecipes: Recipe[];
+	readonly savedFilterCounts: Map<string, number>;
 	readonly statusVersion: number;
 	initKitchenSyncForTest: (initialUser: User, baseline: AppState, etag?: string) => void;
 };
@@ -1063,7 +1111,7 @@ function makeRecipe(id: string, title = `Recipe ${id}`): Recipe {
 function renderPlannerHtml(
 	setup: (api: PlannerHarnessApi) => void,
 	customDate?: unknown,
-	options?: { withFormField?: boolean }
+	options?: { withFormField?: boolean; moduleOverrides?: Record<string, unknown> }
 ) {
 	statusMod.resetStatus();
 	const modMap = createModuleMap('server');
@@ -1071,6 +1119,9 @@ function renderPlannerHtml(
 	modMap['#lib/components/ShoppingView.svelte'] = componentModule(shoppingViewServer);
 	if (options?.withFormField) {
 		modMap['#lib/components/FormField.svelte'] = formFieldModule;
+	}
+	if (options?.moduleOverrides) {
+		Object.assign(modMap, options.moduleOverrides);
 	}
 	let captured!: PlannerHarnessApi;
 	const PageServer = loadSvelteServerComponent(
@@ -1129,8 +1180,12 @@ function createReactivePlanner(options?: {
 	mobileViewport?: boolean;
 	querySelector?: (selector: string) => unknown;
 	customDate?: unknown;
+	moduleOverrides?: Record<string, unknown>;
 }) {
 	const modMap = createModuleMap('client-script');
+	if (options?.moduleOverrides) {
+		Object.assign(modMap, options.moduleOverrides);
+	}
 	let api!: PlannerHarnessApi;
 	const assignedUrls: string[] = [];
 	const popups: Array<{ location: { href: string }; closed: boolean; close: () => void }> = [];
@@ -7035,6 +7090,114 @@ test('This week button SSR renders aria-current="date" and active class only whe
 	assert.match(nextHtml, /<button[^>]*class="text-button"[^>]*>This week<\/button>/);
 });
 
+test('jumpToDate navigates across future, past, and current weeks, ignores invalid input, syncs shopping range, and scrolls mobile viewports', async () => {
+	const flushEffects = () => new Promise<void>((resolve) => setImmediate(resolve));
+	const harness = createReactivePlanner({ mobileViewport: true });
+	try {
+		const { api } = harness;
+		api.kitchen = dataMod.createNewUserState();
+		api.page = 'planner';
+		await svelte.tick();
+
+		const today = new Date();
+		const thisWeekDates = api.week.map((day) => api.dateKey(day));
+		const thisMonday = thisWeekDates[0];
+		const thisThursday = thisWeekDates[3];
+
+		// Compute target dates relative to the current week so the test is deterministic on any date.
+		const addDays = (iso: string, days: number) => {
+			const d = new Date(`${iso}T12:00:00`);
+			d.setDate(d.getDate() + days);
+			return api.dateKey(d);
+		};
+		const futureWednesday = addDays(thisMonday, 21 + 2); // +3 weeks, Wednesday
+		const futureMonday = addDays(thisMonday, 21);
+		const futureSunday = addDays(thisMonday, 21 + 6);
+		const pastFriday = addDays(thisMonday, -14 + 4); // -2 weeks, Friday
+		const pastMonday = addDays(thisMonday, -14);
+
+		// Open week servings picker to verify jumpToDate closes it.
+		api.toggleWeekServingsPicker();
+		assert.equal(api.weekServingsOpen, true);
+
+		// 1. Jump to a mid-week date 3 weeks in the future: aligns to Monday, closes servings picker, syncs shopping range, scrolls mobile to Wednesday.
+		const futureWeekDates = Array.from({ length: 7 }, (_, i) => addDays(futureMonday, i));
+		const futureGrid = createMockMobileCalendarGrid(futureWeekDates, 0);
+		api.setCalendarGridForTest(futureGrid);
+
+		api.jumpToDate(futureWednesday, today);
+		assert.equal(api.weekOffset, 3);
+		assert.equal(api.weekServingsOpen, false);
+		assert.equal(api.dateKey(api.week[0]), futureMonday);
+		assert.equal(api.shoppingRangeStart, futureMonday);
+		assert.equal(api.shoppingRangeEnd, futureSunday);
+		assert.equal(api.shoppingRangePreset, 'visibleWeek');
+		await flushEffects();
+		// Wednesday is index 2 -> 2 * 348 = 696px
+		assert.equal(futureGrid.scrollLeft, 2 * 348);
+
+		// 2. Empty, partial, and invalid date inputs leave weekOffset and shopping range unchanged.
+		for (const bad of ['', '   ', '2026-12', '2026-02-30', 'not-a-date']) {
+			api.jumpToDate(bad, today);
+			assert.equal(api.weekOffset, 3);
+			assert.equal(api.shoppingRangeStart, futureMonday);
+			assert.equal(api.shoppingRangeEnd, futureSunday);
+		}
+
+		// 3. Jump to a past mid-week date (-2 weeks, Friday): aligns to past Monday, clamps past shopping preset to today, scrolls mobile to Friday.
+		const pastWeekDates = Array.from({ length: 7 }, (_, i) => addDays(pastMonday, i));
+		const pastGrid = createMockMobileCalendarGrid(pastWeekDates, 0);
+		api.setCalendarGridForTest(pastGrid);
+
+		const todayKey = api.dateKey(today);
+		api.jumpToDate(pastFriday, today);
+		assert.equal(api.weekOffset, -2);
+		assert.equal(api.dateKey(api.week[0]), pastMonday);
+		assert.equal(api.shoppingRangeStart, todayKey);
+		assert.equal(api.shoppingRangeEnd, todayKey);
+		await flushEffects();
+		// Friday is index 4 -> 4 * 348 = 1392px
+		assert.equal(pastGrid.scrollLeft, 4 * 348);
+
+		// 4. Jump back to a mid-week date in the current week (Thursday): resets weekOffset to 0 and scrolls mobile to Thursday.
+		const currentGrid = createMockMobileCalendarGrid(thisWeekDates, 0);
+		api.setCalendarGridForTest(currentGrid);
+
+		api.jumpToDate(thisThursday, today);
+		assert.equal(api.weekOffset, 0);
+		assert.equal(api.dateKey(api.week[0]), thisMonday);
+		await flushEffects();
+		// Thursday is index 3 -> 3 * 348 = 1044px
+		assert.equal(currentGrid.scrollLeft, 3 * 348);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('Jump to date input SSR renders with accessible label and visibleWeekStart value', () => {
+	const current = renderPlannerHtml((api) => {
+		api.weekOffset = 0;
+	});
+	const currentMonday = current.api.dateKey(current.api.week[0]);
+	assert.match(
+		current.html,
+		new RegExp(
+			`<input[^>]*type="date"[^>]*class="calendar-date-jump"[^>]*aria-label="Jump to date"[^>]*value="${currentMonday}"`
+		)
+	);
+
+	const next = renderPlannerHtml((api) => {
+		api.weekOffset = 2;
+	});
+	const nextMonday = next.api.dateKey(next.api.week[0]);
+	assert.match(
+		next.html,
+		new RegExp(
+			`<input[^>]*type="date"[^>]*class="calendar-date-jump"[^>]*aria-label="Jump to date"[^>]*value="${nextMonday}"`
+		)
+	);
+});
+
 test('addMeal and saveMealChanges support recipe swaps, min date guards, shopping reconciliation, and snapshot-guarded Undo', async () => {
 	const flushEffects = () => new Promise<void>((resolve) => setImmediate(resolve));
 	const harness = createReactivePlanner();
@@ -9754,7 +9917,7 @@ test('calendar openCookDialog unlocks #cook-servings, updates meal.servings befo
 		api.cookingServings = 0;
 		await api.markMealCooked();
 		assert.equal(api.formSubmitted, true);
-		assert.match(api.cookingServingsError, /1 to 10,000/);
+		assert.match(api.cookingServingsError, /0\.25 to 10,000/);
 		assert.equal(focusedInvalid, 1);
 		assert.equal(api.modal, 'cookMeal');
 
@@ -12794,4 +12957,1324 @@ test('reusable menus capture visible week, apply with keep/replace/guards, and u
 	if (capacityResult.ok) return;
 	assert.equal(capacityResult.reason, 'capacity');
 	assert.equal(capacityResult.error, plannerMod.MEAL_STORAGE_LIMIT_MESSAGE);
+	assert.doesNotMatch(plannerMod.MEAL_STORAGE_LIMIT_MESSAGE, /proposal/i);
+	assert.match(plannerMod.MEAL_STORAGE_LIMIT_MESSAGE, /meal plan/i);
+	assert.equal(
+		plannerMod.validatePlannerSlotPick({
+			date: '2026-12-14',
+			todayKey: '2026-12-08',
+			mealCount: 3,
+			maxMeals: 3
+		}),
+		plannerMod.MEAL_STORAGE_LIMIT_MESSAGE
+	);
+});
+
+test('partial-week menus normalize dayOffset to 0 and applyMenuToState rebases legacy non-zero offsets', () => {
+	const baseState = dataMod.createNewUserState();
+	const recipeA = baseState.recipes[0]!;
+	const recipeB = baseState.recipes[1]!;
+
+	// Week of Mon 2026-12-07: meals only on Thu 2026-12-10 (offset 3) and Sat 2026-12-12 (offset 5)
+	const captured = plannerMod.captureWeekAsMenu({
+		id: 'menu-partial',
+		name: 'Late-Week Dinners',
+		weekStart: '2026-12-07',
+		meals: [
+			{ id: 'thu-1', date: '2026-12-10', slot: 'Dinner', recipeId: recipeA.id, servings: 4 },
+			{ id: 'sat-1', date: '2026-12-12', slot: 'Dinner', recipeId: recipeB.id, servings: 2 }
+		],
+		recipes: baseState.recipes
+	});
+	assert.equal(captured.ok, true);
+	if (!captured.ok) return;
+	assert.equal(captured.menu.days, 2);
+	assert.deepEqual(
+		captured.menu.items.map((item) => [item.dayOffset, item.slot, item.recipeId]),
+		[
+			[0, 'Dinner', recipeA.id],
+			[2, 'Dinner', recipeB.id]
+		]
+	);
+
+	// Legacy saved menu with non-zero starting offsets (3 and 5) rebases onto startDate
+	const legacyMenu: MealMenu = {
+		id: 'menu-legacy',
+		name: 'Legacy Weekend',
+		days: 2,
+		items: [
+			{ dayOffset: 3, slot: 'Dinner', recipeId: recipeA.id, servings: 4 },
+			{ dayOffset: 5, slot: 'Dinner', recipeId: recipeB.id, servings: 2 }
+		]
+	};
+	let idSeq = 0;
+	const appliedLegacy = plannerMod.applyMenuToState(baseState, {
+		menu: legacyMenu,
+		startDate: '2026-12-09',
+		mode: 'keep',
+		todayKey: '2026-12-09',
+		now: new Date('2026-12-09T12:00:00Z'),
+		createId: () => `legacy-${++idSeq}`
+	});
+	assert.equal(appliedLegacy.ok, true);
+	if (!appliedLegacy.ok) return;
+	assert.equal(appliedLegacy.addedCount, 2);
+	assert.equal(appliedLegacy.skippedPastDates, 0);
+	assert.deepEqual(
+		appliedLegacy.state.meals.map((meal) => [meal.date, meal.recipeId]),
+		[
+			['2026-12-09', recipeA.id],
+			['2026-12-11', recipeB.id]
+		]
+	);
+
+	// Rebasing across valid entries still respects past-date protection
+	const pastLegacy = plannerMod.applyMenuToState(baseState, {
+		menu: legacyMenu,
+		startDate: '2026-12-08',
+		mode: 'keep',
+		todayKey: '2026-12-09',
+		now: new Date('2026-12-09T12:00:00Z'),
+		createId: () => `legacy-past-${++idSeq}`
+	});
+	assert.equal(pastLegacy.ok, true);
+	if (!pastLegacy.ok) return;
+	assert.equal(pastLegacy.skippedPastDates, 1);
+	assert.deepEqual(
+		pastLegacy.state.meals.map((meal) => meal.date),
+		['2026-12-10']
+	);
+});
+
+test('menus panel clamps mid-week default start date to todayKey and pickRecipe renders inline menuApplyError', () => {
+	const thursdayNow = new Date(2026, 11, 10, 12, 0, 0); // Thu 2026-12-10 (week starts Mon 2026-12-07)
+	class FakeThursdayDate extends Date {
+		constructor(...args: unknown[]) {
+			if (args.length === 0) {
+				super(thursdayNow.getTime());
+			} else {
+				super(...(args as [number]));
+			}
+		}
+		static override now() {
+			return thursdayNow.getTime();
+		}
+	}
+
+	const baseState = dataMod.createNewUserState();
+	const recipeA = baseState.recipes[0]!;
+	const savedMenu: MealMenu = {
+		id: 'menu-thu',
+		name: 'Midweek Favorites',
+		days: 2,
+		items: [
+			{ dayOffset: 0, slot: 'Dinner', recipeId: recipeA.id, servings: 4 },
+			{ dayOffset: 1, slot: 'Lunch', note: 'Leftovers' }
+		]
+	};
+
+	// 1. Mid-week SSR of #planner-menus-panel clamps start date to todayKey (2026-12-10)
+	const { html: thursdayPanelHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.kitchen = { ...baseState, meals: [], menus: [savedMenu] };
+		ssrApi.weekOffset = 0;
+		ssrApi.menusPanelOpen = true;
+	}, FakeThursdayDate);
+	assert.match(
+		thursdayPanelHtml,
+		/id="menu-apply-start-date"[^>]*min="2026-12-10"[^>]*value="2026-12-10"/
+	);
+	assert.match(thursdayPanelHtml, />Apply to week<\/button>/);
+	assert.doesNotMatch(thursdayPanelHtml, />Use visible week<\/button>/);
+	assert.doesNotMatch(thursdayPanelHtml, />Use today<\/button>/);
+
+	// 2. Touched start date on mid-week shows "Use today" reset button and "Apply menu" label
+	const { html: thursdayTouchedHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.kitchen = { ...baseState, meals: [], menus: [savedMenu] };
+		ssrApi.weekOffset = 0;
+		ssrApi.menusPanelOpen = true;
+		ssrApi.menuStartDateTouched = true;
+		ssrApi.menuStartDateDraft = '2026-12-12';
+	}, FakeThursdayDate);
+	assert.match(thursdayTouchedHtml, /id="menu-apply-start-date"[^>]*value="2026-12-12"/);
+	assert.match(thursdayTouchedHtml, />Use today<\/button>/);
+	assert.match(thursdayTouchedHtml, />Apply menu<\/button>/);
+
+	// 3. Future week defaults to that week's Monday (2026-12-14) and touched reset says "Use visible week"
+	const { html: futureWeekHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.kitchen = { ...baseState, meals: [], menus: [savedMenu] };
+		ssrApi.weekOffset = 1;
+		ssrApi.menusPanelOpen = true;
+	}, FakeThursdayDate);
+	assert.match(
+		futureWeekHtml,
+		/id="menu-apply-start-date"[^>]*min="2026-12-10"[^>]*value="2026-12-14"/
+	);
+	const { html: futureTouchedHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.kitchen = { ...baseState, meals: [], menus: [savedMenu] };
+		ssrApi.weekOffset = 1;
+		ssrApi.menusPanelOpen = true;
+		ssrApi.menuStartDateTouched = true;
+		ssrApi.menuStartDateDraft = '2026-12-16';
+	}, FakeThursdayDate);
+	assert.match(futureTouchedHtml, />Use visible week<\/button>/);
+
+	// 4. Behavioral harness: toggleMenusPanel + applySavedMenu on Thursday schedules starting 2026-12-10
+	const harness = createReactivePlanner({ customDate: FakeThursdayDate });
+	try {
+		const api = harness.api;
+		api.page = 'planner';
+		api.weekOffset = 0;
+		api.kitchen = { ...baseState, meals: [], menus: [savedMenu] };
+		api.toggleMenusPanel(thursdayNow);
+		assert.equal(api.menusPanelOpen, true);
+		assert.equal(api.menuStartDateDraft, '2026-12-10');
+		api.applySavedMenu(savedMenu, { now: thursdayNow });
+		assert.equal(api.menuApplyError, '');
+		assert.deepEqual(
+			api.kitchen.meals.map((meal) => meal.date),
+			['2026-12-10', '2026-12-11']
+		);
+
+		// 5. Failed menu apply inside pickRecipe keeps modal open and sets menuApplyError
+		const deletedRecipeMenu: MealMenu = {
+			id: 'menu-deleted',
+			name: 'Deleted Recipes Only',
+			days: 1,
+			items: [{ dayOffset: 0, slot: 'Dinner', recipeId: 'missing-recipe-id', servings: 2 }]
+		};
+		api.kitchen = { ...baseState, meals: [], menus: [deletedRecipeMenu] };
+		api.openRecipePicker({ date: '2026-12-10', slot: 'Dinner' });
+		api.pickerTab = 'menus';
+		api.applySavedMenu(deletedRecipeMenu, {
+			startDate: '2026-12-10',
+			closePicker: true,
+			now: thursdayNow
+		});
+		assert.equal(api.modal, 'pickRecipe');
+		assert.equal(api.menuApplyError, 'All recipes in this menu were deleted from your collection.');
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
+
+	// 6. SSR of pickRecipe Saved menus tab renders menuApplyError inside .picker-menus-panel with role="alert"
+	const { html: pickerErrorHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.kitchen = { ...baseState, meals: [], menus: [savedMenu] };
+		ssrApi.modal = 'pickRecipe';
+		ssrApi.pickerTab = 'menus';
+		ssrApi.menuApplyError = plannerMod.MEAL_STORAGE_LIMIT_MESSAGE;
+	}, FakeThursdayDate);
+	assert.match(
+		pickerErrorHtml,
+		/<div class="picker-menus-panel\b[^"]*"[^>]*>[\s\S]*?<p class="error" role="alert">Your meal plan reached the kitchen storage limit\. Remove some meals to make room first\.<\/p>/
+	);
+});
+
+test('pickerQuery filters pre-ranked pickerBaseRecipes with zero rankRecipes or evaluateRecipeConflicts calls and refreshes on kitchen changes', () => {
+	const chili = {
+		...makeRecipe('r-chili', 'Smoky Chili'),
+		cuisine: 'Mexican',
+		tags: ['Weeknight', 'Spicy'],
+		source: 'https://seriouseats.example/smoky-chili',
+		sourceName: 'Serious Eats',
+		ingredients: [{ name: 'black beans', quantity: 2, unit: 'can' }]
+	};
+	const cremeBrulee = {
+		...makeRecipe('r-creme', 'Crème Brûlée'),
+		cuisine: 'French',
+		tags: ['Dessert'],
+		ingredients: [{ name: 'heavy cream', quantity: 2, unit: 'cup' }]
+	};
+	const peanutNoodles = {
+		...makeRecipe('r-peanut', 'Peanut Sesame Noodles'),
+		cuisine: 'Thai',
+		tags: ['Weeknight', 'Quick'],
+		ingredients: [
+			{ name: 'peanut butter', quantity: 3, unit: 'tbsp' },
+			{ name: 'rice noodles', quantity: 8, unit: 'oz' }
+		]
+	};
+	const hiddenRecipe = {
+		...makeRecipe('r-hidden', 'Hidden Chili'),
+		hidden: true
+	};
+
+	let rankCalls = 0;
+	let conflictCalls = 0;
+	let conflictMapCalls = 0;
+	const instrumentedDiscovery = {
+		...discoveryMod,
+		rankRecipes: (...args: Parameters<typeof discoveryMod.rankRecipes>) => {
+			rankCalls += 1;
+			return discoveryMod.rankRecipes(...args);
+		},
+		evaluateRecipeConflicts: (...args: Parameters<typeof discoveryMod.evaluateRecipeConflicts>) => {
+			conflictCalls += 1;
+			return discoveryMod.evaluateRecipeConflicts(...args);
+		},
+		evaluateRecipeConflictsMap: (
+			...args: Parameters<typeof discoveryMod.evaluateRecipeConflictsMap>
+		) => {
+			conflictMapCalls += 1;
+			return discoveryMod.evaluateRecipeConflictsMap(...args);
+		}
+	};
+
+	const harness = createReactivePlanner({
+		moduleOverrides: { '#lib/discovery.ts': instrumentedDiscovery }
+	});
+	try {
+		const { api } = harness;
+		const savedChili = { ...chili, saved: true };
+		const savedCreme = { ...cremeBrulee, saved: true };
+		const savedPeanut = { ...peanutNoodles, saved: true };
+		api.page = 'saved';
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [savedChili, savedCreme, savedPeanut, hiddenRecipe],
+			pantry: [
+				{ id: 'p-beans', name: 'black beans', quantity: 4, unit: 'can', category: 'Pantry' }
+			],
+			preferences: {
+				...dataMod.createNewUserState().preferences,
+				allergies: 'peanuts',
+				savedFilters: [
+					{
+						id: 'sf-safe-weeknight',
+						name: 'Safe Weeknight',
+						tags: ['Weeknight'],
+						hideConflictingRecipes: true
+					},
+					{
+						id: 'sf-all-weeknight',
+						name: 'All Weeknight',
+						tags: ['Weeknight'],
+						hideConflictingRecipes: false
+					}
+				]
+			},
+			meals: [],
+			shopping: []
+		};
+
+		// Saved-filter counts (#453) and recipe list populate the shared recipeConflictReports map (#419) once.
+		rankCalls = 0;
+		conflictCalls = 0;
+		conflictMapCalls = 0;
+		assert.equal(api.savedFilterCounts.get('sf-safe-weeknight'), 1);
+		assert.equal(api.savedFilterCounts.get('sf-all-weeknight'), 2);
+		assert.equal(conflictMapCalls, 1);
+		assert.equal(conflictCalls, 0);
+
+		// Switching to Planner and opening the picker reuses the same shared recipeConflictReports map
+		// without recomputing conflict reports, while computing pickerBaseRecipes once.
+		api.page = 'planner';
+		api.openRecipePicker();
+		const initialIds = Array.from(api.rankedPickerRecipes, (r) => r.id);
+		assert.deepEqual(initialIds, ['r-chili', 'r-creme', 'r-peanut']);
+		assert.equal(rankCalls, 1);
+		assert.equal(conflictMapCalls, 1);
+		assert.equal(conflictCalls, 0);
+
+		// Typing queries filters pickerBaseRecipes with zero ranking or conflict calls.
+		const queries: Array<[string, string[]]> = [
+			['c', ['r-chili', 'r-creme', 'r-peanut']],
+			['chili', ['r-chili']],
+			['creme', ['r-creme']],
+			['weeknight', ['r-chili', 'r-peanut']],
+			['seriouseats', ['r-chili']],
+			['Thai takeout', []],
+			['   ', ['r-chili', 'r-creme', 'r-peanut']],
+			['', ['r-chili', 'r-creme', 'r-peanut']]
+		];
+		for (const [query, expectedIds] of queries) {
+			api.pickerQuery = query;
+			assert.deepEqual(
+				Array.from(api.rankedPickerRecipes, (r) => r.id),
+				expectedIds,
+				`unexpected picker results for query "${query}"`
+			);
+		}
+		assert.equal(rankCalls, 1, 'typing in pickerQuery must not call rankRecipes');
+		assert.equal(conflictCalls, 0, 'typing in pickerQuery must not call evaluateRecipeConflicts');
+		assert.equal(
+			conflictMapCalls,
+			1,
+			'typing in pickerQuery must not recompute evaluateRecipeConflictsMap'
+		);
+
+		// Updating pantry refreshes pickerBaseRecipes without recomputing conflict reports.
+		api.kitchen.pantry = [
+			{ id: 'p-cream', name: 'heavy cream', quantity: 4, unit: 'cup', category: 'Dairy' }
+		];
+		const afterPantryIds = Array.from(api.rankedPickerRecipes, (r) => r.id);
+		assert.equal(afterPantryIds[0], 'r-creme');
+		assert.equal(rankCalls, 2);
+		assert.equal(conflictMapCalls, 1);
+		assert.equal(conflictCalls, 0);
+
+		// Updating preferences refreshes both conflict reports and base ranking once.
+		api.kitchen.preferences = {
+			...api.kitchen.preferences,
+			allergies: ''
+		};
+		assert.equal(api.rankedPickerRecipes.length, 3);
+		assert.equal(rankCalls, 3);
+		assert.equal(conflictMapCalls, 2);
+		assert.equal(conflictCalls, 0);
+
+		// Updating recipes refreshes both conflict reports and base ranking once.
+		api.kitchen.recipes = [chili, cremeBrulee];
+		assert.deepEqual(Array.from(api.rankedPickerRecipes, (r) => r.id).sort(), [
+			'r-chili',
+			'r-creme'
+		]);
+		assert.equal(rankCalls, 4);
+		assert.equal(conflictMapCalls, 3);
+		assert.equal(conflictCalls, 0);
+
+		// Jump-to-date (#416) and random planner picker (#418) work against filtered
+		// pre-ranked pickerBaseRecipes without triggering extra ranking or conflict calls.
+		const targetDate = new Date();
+		targetDate.setDate(targetDate.getDate() + 14);
+		const targetKey = api.dateKey(targetDate);
+		api.jumpToDate(targetKey);
+		api.openRecipePicker({ date: targetKey, slot: 'Dinner' });
+		api.pickerQuery = 'chili';
+		assert.deepEqual(
+			Array.from(api.rankedPickerRecipes, (r) => r.id),
+			['r-chili']
+		);
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.kitchen.meals[0]?.date, targetKey);
+		assert.equal(api.kitchen.meals[0]?.slot, 'Dinner');
+		assert.equal(api.kitchen.meals[0]?.recipeId, 'r-chili');
+		assert.equal(
+			rankCalls,
+			4,
+			'jumpToDate and pickRandomPlannerRecipe must not trigger extra rankRecipes calls'
+		);
+		assert.equal(
+			conflictCalls,
+			0,
+			'jumpToDate and pickRandomPlannerRecipe must not call evaluateRecipeConflicts'
+		);
+		assert.equal(
+			conflictMapCalls,
+			3,
+			'jumpToDate and pickRandomPlannerRecipe must not recompute evaluateRecipeConflictsMap'
+		);
+	} finally {
+		harness.dispose();
+	}
+
+	// SSR pickRecipe renders conflict badge and summary from shared recipeConflictReports
+	// without invoking per-card evaluateRecipeConflicts.
+	let ssrConflictCalls = 0;
+	let ssrConflictMapCalls = 0;
+	const expectedConflict = discoveryMod.evaluateRecipeConflicts(peanutNoodles, {
+		diet: 'none',
+		allergies: 'peanuts'
+	});
+	const { html } = renderPlannerHtml(
+		(planner) => {
+			planner.page = 'planner';
+			planner.kitchen = {
+				...dataMod.createNewUserState(),
+				recipes: [chili, peanutNoodles, hiddenRecipe],
+				preferences: {
+					...dataMod.createNewUserState().preferences,
+					allergies: 'peanuts'
+				},
+				meals: [],
+				shopping: []
+			};
+			planner.openRecipePicker();
+		},
+		undefined,
+		{
+			withFormField: true,
+			moduleOverrides: {
+				'#lib/discovery.ts': {
+					...discoveryMod,
+					evaluateRecipeConflicts: (
+						...args: Parameters<typeof discoveryMod.evaluateRecipeConflicts>
+					) => {
+						ssrConflictCalls += 1;
+						return discoveryMod.evaluateRecipeConflicts(...args);
+					},
+					evaluateRecipeConflictsMap: (
+						...args: Parameters<typeof discoveryMod.evaluateRecipeConflictsMap>
+					) => {
+						ssrConflictMapCalls += 1;
+						return discoveryMod.evaluateRecipeConflictsMap(...args);
+					}
+				}
+			}
+		}
+	);
+	assert.equal(ssrConflictCalls, 0, 'picker modal should read cached conflict reports per card');
+	assert.equal(ssrConflictMapCalls, 1, 'picker modal should compute conflict map once');
+	assert.match(html, /class="pick-list\b/);
+	assert.match(
+		html,
+		new RegExp(`<span class="conflict-pill\\b[^"]*">${expectedConflict.badge}</span>`)
+	);
+	assert.ok(
+		html.includes(`${expectedConflict.summary} · Check labels`),
+		'expected cached conflict summary in picker modal HTML'
+	);
+	assert.doesNotMatch(html, /Hidden Chili/);
+	assert.match(
+		rawPageSource,
+		/\{#each rankedPickerRecipes as recipe \(recipe\.id\)\}/,
+		'picker list must be keyed by recipe.id'
+	);
+});
+
+test('deleteMenuWithUndo and undoDeletedMenu restore menus at their prior index and fail safely on conflicts', () => {
+	const menuA = {
+		id: 'menu-a',
+		name: 'Weeknight Favorites',
+		days: 5,
+		items: [{ dayOffset: 0, slot: 'Dinner', note: 'Pasta' }]
+	};
+	const menuB = {
+		id: 'menu-b',
+		name: 'Summer Grill',
+		days: 3,
+		items: [{ dayOffset: 1, slot: 'Dinner', note: 'Burgers' }]
+	};
+	const menuC = {
+		id: 'menu-c',
+		name: 'Cozy Soups',
+		days: 4,
+		items: [{ dayOffset: 2, slot: 'Lunch', note: 'Tomato soup' }]
+	};
+	const base = dataMod.createInitialState();
+	const stateWithThree = { ...base, menus: [menuA, menuB, menuC] };
+
+	// Deleting a missing ID returns null snapshot and unchanged state
+	const missing = plannerMod.deleteMenuWithUndo(stateWithThree, 'menu-missing');
+	assert.equal(missing.undoSnapshot, null);
+	assert.equal(missing.state, stateWithThree);
+
+	// Deleting middle menu captures index 1 and restores at index 1
+	const deletedMiddle = plannerMod.deleteMenuWithUndo(stateWithThree, 'menu-b');
+	assert.ok(deletedMiddle.undoSnapshot);
+	assert.equal(deletedMiddle.undoSnapshot.index, 1);
+	assert.deepEqual(
+		deletedMiddle.state.menus?.map((m) => m.id),
+		['menu-a', 'menu-c']
+	);
+
+	// Mutating original menu item after capture does not corrupt snapshot
+	menuB.items[0]!.note = 'Mutated';
+	const restoredMiddle = plannerMod.undoDeletedMenu(
+		deletedMiddle.state,
+		deletedMiddle.undoSnapshot
+	);
+	assert.equal(restoredMiddle.ok, true);
+	if (!restoredMiddle.ok) return;
+	assert.deepEqual(
+		restoredMiddle.state.menus?.map((m) => m.id),
+		['menu-a', 'menu-b', 'menu-c']
+	);
+	assert.equal(restoredMiddle.state.menus?.[1]?.items[0]?.note, 'Burgers');
+	assert.equal(restoredMiddle.menu.name, 'Summer Grill');
+
+	// Deleting the sole menu omits `menus` and undo restores it
+	const stateWithOne = { ...base, menus: [menuA] };
+	const deletedLast = plannerMod.deleteMenuWithUndo(stateWithOne, 'menu-a');
+	assert.equal('menus' in deletedLast.state, false);
+	const restoredLast = plannerMod.undoDeletedMenu(deletedLast.state, deletedLast.undoSnapshot);
+	assert.equal(restoredLast.ok, true);
+	if (!restoredLast.ok) return;
+	assert.deepEqual(
+		restoredLast.state.menus?.map((m) => m.id),
+		['menu-a']
+	);
+
+	// Fails safely when another device already recreated the same menu ID
+	const duplicateResult = plannerMod.undoDeletedMenu(stateWithThree, deletedMiddle.undoSnapshot);
+	assert.equal(duplicateResult.ok, false);
+	if (duplicateResult.ok) return;
+	assert.equal(duplicateResult.reason, 'duplicate');
+	assert.match(duplicateResult.error, /already exists/i);
+
+	// Fails safely when household is already at MAX_MENUS capacity
+	const atCapacityResult = plannerMod.undoDeletedMenu(
+		deletedMiddle.state,
+		deletedMiddle.undoSnapshot,
+		2
+	);
+	assert.equal(atCapacityResult.ok, false);
+	if (atCapacityResult.ok) return;
+	assert.equal(atCapacityResult.reason, 'capacity');
+	assert.match(atCapacityResult.error, /already have 2 saved menus/i);
+
+	// Fails safely for null/invalid snapshot
+	const invalidResult = plannerMod.undoDeletedMenu(deletedMiddle.state, null);
+	assert.equal(invalidResult.ok, false);
+	if (invalidResult.ok) return;
+	assert.equal(invalidResult.reason, 'invalid');
+});
+
+test('Clear week and Clear day bulk actions preserve cooked meals, reconcile shopping, support 3-way Undo, and toggle SSR disabled/visibility states', () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+		const monday = api.dateKey(api.week[0]!);
+		const tuesday = api.dateKey(api.week[1]!);
+		const wednesday = api.dateKey(api.week[2]!);
+		const nextMondayDate = new Date(api.week[0]!);
+		nextMondayDate.setDate(nextMondayDate.getDate() + 7);
+		const nextMonday = api.dateKey(nextMondayDate);
+		const fixedNow = new Date(`${monday}T12:00:00.000Z`);
+
+		const pasta = makeRecipe('rec-pasta', 'Herb Lemon Pasta');
+		pasta.servings = 2;
+		pasta.ingredients = [{ name: 'spaghetti', quantity: 200, unit: 'g' }];
+		const bowl = makeRecipe('rec-bowl', 'Roasted Veggie Bowl');
+		bowl.servings = 2;
+		bowl.ingredients = [{ name: 'chickpeas', quantity: 1, unit: 'can' }];
+
+		let seeded: AppState = {
+			...dataMod.createNewUserState(),
+			recipes: [pasta, bowl],
+			meals: [
+				{ id: 'm-mon-pasta', date: monday, slot: 'Dinner', recipeId: 'rec-pasta', servings: 2 },
+				{ id: 'm-mon-note', date: monday, slot: 'Lunch', note: 'Prep dressing' },
+				{
+					id: 'm-mon-cooked',
+					date: monday,
+					slot: 'Breakfast',
+					recipeId: 'rec-pasta',
+					servings: 2,
+					completedAt: `${monday}T08:00:00.000Z`
+				},
+				{ id: 'm-tue-bowl', date: tuesday, slot: 'Lunch', recipeId: 'rec-bowl', servings: 2 },
+				{
+					id: 'm-wed-unscheduled',
+					date: wednesday,
+					slot: 'Unscheduled',
+					recipeId: 'rec-bowl',
+					servings: 2,
+					completedAt: `${wednesday}T14:00:00.000Z`
+				},
+				{ id: 'm-next-mon', date: nextMonday, slot: 'Dinner', recipeId: 'rec-bowl', servings: 2 }
+			]
+		};
+		seeded = workflowsMod.shopMealPlanScope(seeded, `week:${monday}`, fixedNow).state;
+		api.kitchen = seeded;
+
+		assert.equal(api.clearableVisibleWeekEntries.length, 3);
+
+		// 1. Clear Monday removes Monday's planned meal and note, preserves cooked meal + Tuesday + Unscheduled + next week, and updates shopping
+		api.clearPlannerDay(monday, fixedNow);
+		assert.match(api.toast, /Cleared 1 planned meal and 1 note\./);
+		assert.deepEqual(
+			api.kitchen.meals.map((m) => m.id),
+			['m-mon-cooked', 'm-tue-bowl', 'm-wed-unscheduled', 'm-next-mon']
+		);
+		assert.equal(
+			api.kitchen.shopping.some((i) => i.sourceKey === `week:${monday}` && i.name === 'spaghetti'),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.some((i) => i.sourceKey === `week:${monday}` && i.name === 'chickpeas'),
+			true
+		);
+
+		// 2. Disjoint pantry edit before Undo is preserved by mergeKitchenUndo while Monday's entries and shopping revert
+		api.kitchen = workflowsMod.addPantryItems(api.kitchen, [
+			{ name: 'sea salt', quantity: 1, unit: 'jar', category: 'Spices' }
+		]);
+		api.runToastAction();
+		assert.equal(
+			api.kitchen.meals.some((m) => m.id === 'm-mon-pasta'),
+			true
+		);
+		assert.equal(
+			api.kitchen.meals.some((m) => m.id === 'm-mon-note'),
+			true
+		);
+		assert.equal(
+			api.kitchen.pantry.some((i) => i.name === 'sea salt'),
+			true
+		);
+		assert.equal(
+			api.kitchen.shopping.some((i) => i.sourceKey === `week:${monday}` && i.name === 'spaghetti'),
+			true
+		);
+
+		// 3. Clear week removes all 3 uncompleted scheduled entries across the visible week and reconciles shopping
+		api.clearVisibleWeek(fixedNow);
+		assert.match(api.toast, /Cleared 2 planned meals and 1 note\./);
+		assert.deepEqual(
+			api.kitchen.meals.map((m) => m.id),
+			['m-mon-cooked', 'm-wed-unscheduled', 'm-next-mon']
+		);
+		assert.equal(api.clearableVisibleWeekEntries.length, 0);
+		assert.equal(
+			api.kitchen.shopping.some((i) => i.sourceKey === `week:${monday}`),
+			false
+		);
+
+		// 4. Undo restores all cleared week entries and shopping items
+		api.runToastAction();
+		assert.equal(api.clearableVisibleWeekEntries.length, 3);
+		assert.equal(
+			api.kitchen.shopping.some((i) => i.sourceKey === `week:${monday}` && i.name === 'spaghetti'),
+			true
+		);
+		assert.equal(
+			api.kitchen.shopping.some((i) => i.sourceKey === `week:${monday}` && i.name === 'chickpeas'),
+			true
+		);
+
+		// 5. Conflicting edit on a cleared meal blocks Undo cleanly with KITCHEN_CHANGED_MESSAGE
+		api.clearPlannerDay(tuesday, fixedNow);
+		api.kitchen = workflowsMod.upsertMeal(api.kitchen, {
+			id: 'm-tue-bowl',
+			date: tuesday,
+			slot: 'Dinner',
+			recipeId: 'rec-bowl',
+			servings: 6
+		});
+		api.runToastAction();
+		assert.equal(api.toast, plannerMod.KITCHEN_CHANGED_MESSAGE);
+		assert.equal(api.kitchen.meals.find((m) => m.id === 'm-tue-bowl')?.servings, 6);
+
+		// 6. Bulk clear composes with jumpToDate (#416) and pickRandomPlannerRecipe (#418)
+		api.jumpToDate(nextMonday, fixedNow);
+		assert.deepEqual(
+			api.clearableVisibleWeekEntries.map((entry) => entry.meal.id),
+			['m-next-mon']
+		);
+		api.openRecipePicker({ date: nextMonday, slot: 'Lunch' });
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.clearableVisibleWeekEntries.length, 2);
+		api.clearVisibleWeek(fixedNow);
+		assert.equal(api.clearableVisibleWeekEntries.length, 0);
+		assert.equal(
+			api.kitchen.meals.some((m) => m.id === 'm-mon-pasta'),
+			true
+		);
+		api.runToastAction();
+		assert.equal(api.clearableVisibleWeekEntries.length, 2);
+	} finally {
+		harness.dispose();
+	}
+
+	// 6. SSR: Clear week is disabled and day Clear buttons are hidden when only cooked meals exist
+	const { html: cookedOnlyHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'planner';
+		const monday = ssrApi.dateKey(ssrApi.week[0]!);
+		ssrApi.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [makeRecipe('rec-cooked', 'Cooked Soup')],
+			meals: [
+				{
+					id: 'm-cooked-only',
+					date: monday,
+					slot: 'Dinner',
+					recipeId: 'rec-cooked',
+					servings: 2,
+					completedAt: `${monday}T18:00:00.000Z`
+				}
+			]
+		};
+	});
+	assert.match(cookedOnlyHtml, /Clear week/);
+	assert.match(cookedOnlyHtml, /<button[^>]*disabled=""[^>]*aria-label="Clear week,[^"]*"/);
+	assert.doesNotMatch(cookedOnlyHtml, /class="day-clear-button"/);
+
+	// 7. SSR: Clear week is enabled and day Clear button renders only on populated uncompleted days
+	const { html: populatedHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'planner';
+		const monday = ssrApi.dateKey(ssrApi.week[0]!);
+		ssrApi.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [makeRecipe('rec-open', 'Planned Salad')],
+			meals: [
+				{
+					id: 'm-open-mon',
+					date: monday,
+					slot: 'Lunch',
+					recipeId: 'rec-open',
+					servings: 2
+				}
+			]
+		};
+	});
+	assert.doesNotMatch(populatedHtml, /<button[^>]*disabled=""[^>]*aria-label="Clear week,[^"]*"/);
+	const dayClearButtons = populatedHtml.match(/class="day-clear-button"/g) ?? [];
+	assert.equal(dayClearButtons.length, 1);
+});
+
+test('scheduled meal notes render in RecipeDetail and Mark meal cooked, hide when completeTodaysPlan is unchecked, and Reopen hands off focus inside .recipe-dialog', async () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const today = api.dateKey(new Date());
+		const tomorrow = api.dateKey(new Date(Date.now() + 86_400_000));
+		const chicken = {
+			...api.kitchen.recipes[0]!,
+			id: 'rec-note-chicken',
+			title: 'Herb Roast Chicken',
+			servings: 4
+		};
+		const longReminder =
+			'  Marinate overnight with lemon zest and serve alongside https://example.com/very-long-prep-checklist-without-spaces-for-390px-viewport  ';
+		const trimmedReminder = longReminder.trim();
+		const notedTomorrowDinner: Meal = {
+			id: 'meal-noted-tomorrow',
+			date: tomorrow,
+			slot: 'Dinner',
+			recipeId: chicken.id,
+			servings: 2,
+			note: longReminder
+		};
+		const blankNoteMeal: Meal = {
+			id: 'meal-blank-note',
+			date: tomorrow,
+			slot: 'Lunch',
+			recipeId: chicken.id,
+			servings: 2,
+			note: '   '
+		};
+		const unnotedMeal: Meal = {
+			id: 'meal-unnoted',
+			date: today,
+			slot: 'Lunch',
+			recipeId: chicken.id,
+			servings: 2
+		};
+		const baseKitchen: AppState = {
+			...api.kitchen,
+			recipes: [chicken],
+			meals: [notedTomorrowDinner, blankNoteMeal, unnotedMeal]
+		};
+		api.kitchen = baseKitchen;
+
+		// 1. selectedMealDetail exposes trimmed note when non-empty and omits it when blank/unset
+		api.openRecipeDetail(
+			chicken.id,
+			notedTomorrowDinner.servings,
+			'recipe',
+			notedTomorrowDinner.id
+		);
+		assert.equal(api.selectedMealDetail?.note, trimmedReminder);
+		assert.equal(
+			api.selectedMealDetail?.label,
+			plannerMod.formatScheduledMealContext(tomorrow, 'Dinner', 2, today)
+		);
+		assert.equal(api.selectedMealDetail?.label.includes(trimmedReminder), false);
+
+		api.openRecipeDetail(chicken.id, blankNoteMeal.servings, 'recipe', blankNoteMeal.id);
+		assert.equal(api.selectedMealDetail?.note, undefined);
+
+		api.openRecipeDetail(chicken.id, unnotedMeal.servings, 'recipe', unnotedMeal.id);
+		assert.equal(api.selectedMealDetail?.note, undefined);
+
+		// 2. RecipeDetail.svelte renders .detail-scheduled-note only when scheduledMeal.note has text
+		const recipeDetailSrc = readFileSync('src/lib/components/RecipeDetail.svelte', 'utf8');
+		const baseDetailMods: Record<string, unknown> = {
+			svelte,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/discovery.ts': await import('../src/lib/discovery.ts'),
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/recipe-cover.ts': await import('../src/lib/recipe-cover.ts'),
+			'#lib/recipe-draft.ts': recipeDraftMod,
+			'#lib/recipe-detail.ts': await import('../src/lib/recipe-detail.ts'),
+			'#lib/components/ModalDialog.svelte': componentModule(
+				loadSvelteServerComponent(
+					compileSvelteServer(
+						readFileSync('src/lib/components/ModalDialog.svelte', 'utf8'),
+						'ModalDialog.svelte'
+					),
+					{
+						svelte,
+						'@lucide/svelte': iconProxy,
+						'#lib/action-labels.ts': actionLabelsMod,
+						'#lib/focus.ts': focusMod,
+						'#lib/motion.ts': defaultMotionStub,
+						'#lib/components/DialogCloseButton.svelte': noopComponentModule
+					},
+					{},
+					'ModalDialog.svelte'
+				)
+			),
+			'#lib/components/StatusRegion.svelte': noopComponentModule,
+			'#lib/components/ToggleButton.svelte': noopComponentModule
+		};
+		const RecipeDetailServer = loadSvelteServerComponent(
+			compileSvelteServer(recipeDetailSrc, 'RecipeDetail.svelte'),
+			baseDetailMods,
+			{},
+			'RecipeDetail.svelte'
+		);
+		const commonDetailProps = {
+			recipe: chicken,
+			saved: true,
+			busy: false,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {}
+		};
+		const detailWithNoteHtml = render(RecipeDetailServer, {
+			props: {
+				...commonDetailProps,
+				scheduledMeal: {
+					label: plannerMod.formatScheduledMealContext(tomorrow, 'Dinner', 2, today),
+					note: longReminder
+				}
+			}
+		}).body;
+		assert.match(detailWithNoteHtml, /class="detail-scheduled-note[^"]*"/);
+		assert.ok(detailWithNoteHtml.includes(trimmedReminder));
+
+		const detailWhitespaceNoteHtml = render(RecipeDetailServer, {
+			props: {
+				...commonDetailProps,
+				scheduledMeal: {
+					label: plannerMod.formatScheduledMealContext(tomorrow, 'Lunch', 2, today),
+					note: '   '
+				}
+			}
+		}).body;
+		assert.doesNotMatch(detailWhitespaceNoteHtml, /detail-scheduled-note/);
+
+		const detailNoNoteHtml = render(RecipeDetailServer, {
+			props: {
+				...commonDetailProps,
+				scheduledMeal: {
+					label: plannerMod.formatScheduledMealContext(today, 'Lunch', 2, today)
+				}
+			}
+		}).body;
+		assert.doesNotMatch(detailNoNoteHtml, /detail-scheduled-note/);
+
+		// 3. Mark meal cooked renders .cook-scheduled-note for planner card (openCookDialog)
+		const cardCookWithNote = renderPlannerHtml((planner) => {
+			planner.kitchen = JSON.parse(JSON.stringify(baseKitchen));
+			planner.openCookDialog(notedTomorrowDinner);
+		}).html;
+		const cardContextIdx = cardCookWithNote.indexOf('cook-scheduled-context');
+		const cardNoteIdx = cardCookWithNote.indexOf('cook-scheduled-note');
+		assert.ok(cardContextIdx !== -1 && cardNoteIdx > cardContextIdx);
+		assert.ok(cardCookWithNote.includes(trimmedReminder));
+
+		const cardCookBlankNote = renderPlannerHtml((planner) => {
+			planner.kitchen = JSON.parse(JSON.stringify(baseKitchen));
+			planner.openCookDialog(blankNoteMeal);
+		}).html;
+		assert.equal(cardCookBlankNote.includes('cook-scheduled-note'), false);
+
+		// 4. Mark meal cooked renders .cook-scheduled-note for RecipeDetail (openRecipeCookDialog)
+		// and hides it when completeTodaysPlan is unchecked or no scheduled meal is bound
+		const detailCookWithNote = renderPlannerHtml((planner) => {
+			planner.kitchen = JSON.parse(JSON.stringify(baseKitchen));
+			planner.openRecipeDetail(
+				chicken.id,
+				notedTomorrowDinner.servings,
+				'recipe',
+				notedTomorrowDinner.id
+			);
+			planner.openRecipeCookDialog(chicken, notedTomorrowDinner.servings);
+		}).html;
+		const detailContextIdx = detailCookWithNote.indexOf('cook-scheduled-context');
+		const detailNoteIdx = detailCookWithNote.indexOf('cook-scheduled-note');
+		assert.ok(detailContextIdx !== -1 && detailNoteIdx > detailContextIdx);
+		assert.ok(detailCookWithNote.includes(trimmedReminder));
+
+		const detailCookUnchecked = renderPlannerHtml((planner) => {
+			planner.kitchen = JSON.parse(JSON.stringify(baseKitchen));
+			planner.openRecipeDetail(
+				chicken.id,
+				notedTomorrowDinner.servings,
+				'recipe',
+				notedTomorrowDinner.id
+			);
+			planner.openRecipeCookDialog(chicken, notedTomorrowDinner.servings);
+			planner.setCompleteTodaysPlan(false);
+		}).html;
+		const uncheckedModalHtml = detailCookUnchecked.slice(
+			detailCookUnchecked.indexOf('Mark meal cooked')
+		);
+		assert.equal(uncheckedModalHtml.includes('cook-scheduled-note'), false);
+		assert.equal(uncheckedModalHtml.includes(trimmedReminder), false);
+
+		const detailCookRechecked = renderPlannerHtml((planner) => {
+			planner.kitchen = JSON.parse(JSON.stringify(baseKitchen));
+			planner.openRecipeDetail(
+				chicken.id,
+				notedTomorrowDinner.servings,
+				'recipe',
+				notedTomorrowDinner.id
+			);
+			planner.openRecipeCookDialog(chicken, notedTomorrowDinner.servings);
+			planner.setCompleteTodaysPlan(false);
+			planner.setCompleteTodaysPlan(true);
+		}).html;
+		assert.ok(detailCookRechecked.includes('cook-scheduled-note'));
+		assert.ok(detailCookRechecked.includes(trimmedReminder));
+
+		const unscheduledCook = renderPlannerHtml((planner) => {
+			planner.kitchen = {
+				...JSON.parse(JSON.stringify(baseKitchen)),
+				meals: []
+			};
+			planner.openRecipeDetail(chicken.id);
+			planner.openRecipeCookDialog(chicken, chicken.servings);
+		}).html;
+		assert.equal(unscheduledCook.includes('cook-scheduled-context'), false);
+		assert.equal(unscheduledCook.includes('cook-scheduled-note'), false);
+
+		// 5. CSS guardrails: long-note wrapping, min-width: 0, and 44px touch target on .detail-reopen-button
+		const pageSrc = readFileSync('src/routes/+page.svelte', 'utf8');
+		assert.match(
+			recipeDetailSrc,
+			/\.detail-scheduled-note\s*\{[\s\S]*?min-width:\s*0;[\s\S]*?overflow-wrap:\s*anywhere;/
+		);
+		assert.match(
+			recipeDetailSrc,
+			/\.detail-reopen-button\s*\{[\s\S]*?min-width:\s*44px;[\s\S]*?min-height:\s*44px;/
+		);
+		assert.match(
+			pageSrc,
+			/\.cook-scheduled-note\s*\{[\s\S]*?min-width:\s*0;[\s\S]*?overflow-wrap:\s*anywhere;/
+		);
+
+		// 6. RecipeDetail wires use:focusHandoff on .detail-reopen-button and hands focus cleanly inside .recipe-dialog
+		assert.match(
+			recipeDetailSrc,
+			/class="secondary detail-reopen-button"[\s\S]*?use:focusHandoff=\{\{[\s\S]*?within:\s*'\.recipe-dialog'[\s\S]*?target:\s*'\.detail-actions button\.primary'[\s\S]*?fallback:\s*'\.close-detail'/
+		);
+
+		type MockNode = {
+			tagName: string;
+			className: string;
+			disabled: boolean;
+			isConnected: boolean;
+			parentElement: MockNode | null;
+			children: MockNode[];
+			listeners: Map<string, Array<(event: unknown) => void>>;
+			attributes: Map<string, string>;
+			append: (...kids: MockNode[]) => void;
+			remove: () => void;
+			focus: () => void;
+			contains: (other: unknown) => boolean;
+			matches: (selector: string) => boolean;
+			closest: (selector: string) => MockNode | null;
+			querySelector: (selector: string) => MockNode | null;
+			querySelectorAll: (selector: string) => MockNode[];
+			addEventListener: (type: string, fn: (event: unknown) => void) => void;
+			removeEventListener: (type: string, fn: (event: unknown) => void) => void;
+			dispatchEvent: (event: { type: string }) => void;
+			hasAttribute: (name: string) => boolean;
+			getAttribute: (name: string) => string | null;
+			getClientRects: () => Array<{ width: number; height: number }>;
+		};
+		const prevDocument = (globalThis as { document?: unknown }).document;
+		const prevWindow = (globalThis as { window?: unknown }).window;
+		const mockDoc: { activeElement: MockNode | null; body: MockNode; documentElement: MockNode } = {
+			activeElement: null,
+			body: null as unknown as MockNode,
+			documentElement: null as unknown as MockNode
+		};
+		const matchesSimple = (el: MockNode, sel: string): boolean => {
+			const trimmed = sel.trim();
+			if (trimmed === '[role="dialog"]') return el.getAttribute('role') === 'dialog';
+			if (trimmed === '[hidden]' || trimmed === '[inert]')
+				return el.hasAttribute(trimmed.slice(1, -1));
+			if (trimmed === 'main') return el.tagName === 'MAIN';
+			if (trimmed.includes(' ')) {
+				const parts = trimmed.split(/\s+/);
+				if (!matchesSimple(el, parts[parts.length - 1]!)) return false;
+				let cur = el.parentElement;
+				for (let i = parts.length - 2; i >= 0; i--) {
+					while (cur && !matchesSimple(cur, parts[i]!)) cur = cur.parentElement;
+					if (!cur) return false;
+					cur = cur.parentElement;
+				}
+				return true;
+			}
+			const dotParts = trimmed.split('.');
+			const tag = dotParts[0];
+			if (tag && el.tagName !== tag.toUpperCase()) return false;
+			const classes = el.className.split(/\s+/).filter(Boolean);
+			for (let i = 1; i < dotParts.length; i++) {
+				if (!classes.includes(dotParts[i]!)) return false;
+			}
+			return true;
+		};
+		const makeNode = (
+			tag: string,
+			className = '',
+			attrs: Record<string, string> = {}
+		): MockNode => {
+			const node: MockNode = {
+				tagName: tag.toUpperCase(),
+				className,
+				disabled: false,
+				isConnected: true,
+				parentElement: null,
+				children: [],
+				listeners: new Map(),
+				attributes: new Map(Object.entries(attrs)),
+				append(...kids: MockNode[]) {
+					for (const kid of kids) {
+						kid.parentElement = node;
+						kid.isConnected = node.isConnected;
+						node.children.push(kid);
+					}
+				},
+				remove() {
+					if (node.parentElement) {
+						const idx = node.parentElement.children.indexOf(node);
+						if (idx !== -1) node.parentElement.children.splice(idx, 1);
+						node.parentElement = null;
+					}
+					node.isConnected = false;
+					if (mockDoc.activeElement === node) mockDoc.activeElement = mockDoc.body;
+				},
+				focus() {
+					if (node.disabled || !node.isConnected) return;
+					mockDoc.activeElement = node;
+					node.dispatchEvent({ type: 'focusin' });
+				},
+				contains(other: unknown) {
+					let cur = other as MockNode | null;
+					while (cur) {
+						if (cur === node) return true;
+						cur = cur.parentElement;
+					}
+					return false;
+				},
+				matches(selector: string) {
+					return selector.split(',').some((part) => matchesSimple(node, part));
+				},
+				closest(selector: string) {
+					let cur: MockNode | null = node;
+					while (cur) {
+						if (cur.matches(selector)) return cur;
+						cur = cur.parentElement;
+					}
+					return null;
+				},
+				querySelector(selector: string) {
+					return node.querySelectorAll(selector)[0] ?? null;
+				},
+				querySelectorAll(selector: string) {
+					const out: MockNode[] = [];
+					const walk = (parent: MockNode) => {
+						for (const child of parent.children) {
+							if (child.matches(selector)) out.push(child);
+							walk(child);
+						}
+					};
+					walk(node);
+					return out;
+				},
+				addEventListener(type: string, fn: (event: unknown) => void) {
+					const list = node.listeners.get(type) ?? [];
+					list.push(fn);
+					node.listeners.set(type, list);
+				},
+				removeEventListener(type: string, fn: (event: unknown) => void) {
+					const list = node.listeners.get(type);
+					if (!list) return;
+					const idx = list.indexOf(fn);
+					if (idx !== -1) list.splice(idx, 1);
+				},
+				dispatchEvent(event: { type: string }) {
+					for (const fn of [...(node.listeners.get(event.type) ?? [])]) fn(event);
+				},
+				hasAttribute(name: string) {
+					if (name === 'disabled') return node.disabled;
+					return node.attributes.has(name);
+				},
+				getAttribute(name: string) {
+					return node.attributes.get(name) ?? null;
+				},
+				getClientRects() {
+					return node.isConnected ? [{ width: 44, height: 44 }] : [];
+				}
+			};
+			return node;
+		};
+		try {
+			mockDoc.body = makeNode('body');
+			mockDoc.documentElement = makeNode('html');
+			(globalThis as { document?: unknown }).document = mockDoc;
+			(globalThis as { window?: unknown }).window = {
+				getComputedStyle: () => ({ display: 'block', visibility: 'visible' })
+			};
+
+			const dialog = makeNode('div', 'recipe-dialog', { role: 'dialog' });
+			const closeBtn = makeNode('button', 'icon-button close-detail');
+			const strip = makeNode('div', 'detail-scheduled-strip');
+			const reopenBtn = makeNode('button', 'secondary detail-reopen-button');
+			const actions = makeNode('div', 'detail-actions');
+			const markCookedBtn = makeNode('button', 'primary');
+			strip.append(reopenBtn);
+			actions.append(markCookedBtn);
+			dialog.append(closeBtn, strip, actions);
+			mockDoc.body.append(dialog);
+
+			// Enabled primary button receives focus when Reopen unmounts
+			const handoff = focusMod.focusHandoff(reopenBtn as unknown as HTMLElement, {
+				within: '.recipe-dialog',
+				target: '.detail-actions button.primary',
+				fallback: '.close-detail'
+			});
+			reopenBtn.focus();
+			reopenBtn.dispatchEvent({ type: 'click' });
+			reopenBtn.remove();
+			handoff.destroy();
+			await Promise.resolve();
+			await Promise.resolve();
+			assert.equal(mockDoc.activeElement, markCookedBtn);
+
+			// Disabled primary button falls back to .close-detail instead of document.body
+			const reopenBtn2 = makeNode('button', 'secondary detail-reopen-button');
+			strip.append(reopenBtn2);
+			markCookedBtn.disabled = true;
+			const handoff2 = focusMod.focusHandoff(reopenBtn2 as unknown as HTMLElement, {
+				within: '.recipe-dialog',
+				target: '.detail-actions button.primary',
+				fallback: '.close-detail'
+			});
+			reopenBtn2.focus();
+			reopenBtn2.dispatchEvent({ type: 'click' });
+			reopenBtn2.remove();
+			handoff2.destroy();
+			await Promise.resolve();
+			await Promise.resolve();
+			assert.equal(mockDoc.activeElement, closeBtn);
+		} finally {
+			(globalThis as { document?: unknown }).document = prevDocument;
+			(globalThis as { window?: unknown }).window = prevWindow;
+		}
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
+});
+
+test('toolbar and planner random recipe pickers cycle selections, guard empty lists, and preserve choosePickedRecipe undo and validation', () => {
+	// 1. SSR renders the toolbar Pick random button (enabled when recipes exist, disabled when empty).
+	const { html: withRecipesHtml } = renderPlannerHtml((api) => {
+		api.page = 'discover';
+	});
+	assert.match(withRecipesHtml, /class="secondary recipe-random-button"[^>]*>.*Pick random/s);
+	assert.doesNotMatch(withRecipesHtml, /class="secondary recipe-random-button"[^>]*disabled=/);
+
+	const { html: emptyRecipesHtml } = renderPlannerHtml((api) => {
+		api.page = 'discover';
+		api.kitchen = { ...dataMod.createNewUserState(), recipes: [], meals: [] };
+	});
+	assert.match(emptyRecipesHtml, /class="secondary recipe-random-button"[^>]*disabled=""/);
+
+	// 2. SSR renders Pick random recipe in pickRecipe modal only on recipes tab when rankedPickerRecipes is non-empty.
+	const { html: pickerWithRecipesHtml } = renderPlannerHtml((api) => {
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [makeRecipe('r-a', 'Pasta Primavera'), makeRecipe('r-b', 'Lemon Soup')],
+			meals: []
+		};
+		api.openRecipePicker({ date: '2026-12-15', slot: 'Dinner' });
+	});
+	assert.match(
+		pickerWithRecipesHtml,
+		/class="secondary picker-random-action"[^>]*>.*Pick random recipe/s
+	);
+
+	const { html: pickerEmptyHtml } = renderPlannerHtml((api) => {
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [makeRecipe('r-a', 'Pasta Primavera')],
+			meals: []
+		};
+		api.openRecipePicker({ date: '2026-12-15', slot: 'Dinner' });
+		api.pickerQuery = 'nonexistent-query-xyz';
+	});
+	assert.doesNotMatch(pickerEmptyHtml, /picker-random-action/);
+
+	// 3. Reactive toolbar and planner random pickers handle cycling, empty guards, and undo via choosePickedRecipe.
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const r1 = makeRecipe('r-rand-1', 'Garlic Noodles');
+		const r2 = makeRecipe('r-rand-2', 'Roasted Squash');
+		const tomorrowDate = new Date();
+		tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+		const tomorrowKey = api.dateKey(tomorrowDate);
+		const yesterdayDate = new Date();
+		yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+		const yesterdayKey = api.dateKey(yesterdayDate);
+
+		// Empty recipes -> toolbar random pick is a no-op.
+		api.kitchen = { ...dataMod.createNewUserState(), recipes: [], meals: [] };
+		api.pickRandomVisibleRecipe();
+		assert.equal(api.selectedId, null);
+
+		// Two recipes -> repeat toolbar clicks cycle to the other recipe.
+		api.kitchen = { ...dataMod.createNewUserState(), recipes: [r1, r2], meals: [] };
+		api.pickRandomVisibleRecipe();
+		const firstPicked = api.selectedId;
+		assert.ok(firstPicked === r1.id || firstPicked === r2.id);
+		assert.equal(api.lastRandomRecipeId, firstPicked);
+
+		api.pickRandomVisibleRecipe();
+		const secondPicked = api.selectedId;
+		assert.ok(secondPicked === r1.id || secondPicked === r2.id);
+		assert.notEqual(secondPicked, firstPicked);
+
+		// Planner empty-list guard when pickerQuery matches nothing.
+		api.openRecipePicker({ date: tomorrowKey, slot: 'Dinner' });
+		api.pickerQuery = 'definitely-no-match';
+		assert.equal(api.rankedPickerRecipes.length, 0);
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.modal, 'pickRecipe');
+
+		// Planner random pick schedules a matching recipe through choosePickedRecipe and supports Undo.
+		api.pickerQuery = '';
+		assert.equal(api.rankedPickerRecipes.length, 2);
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.modal, '');
+		const scheduledMeal = api.kitchen.meals[0]!;
+		assert.ok(scheduledMeal.recipeId === r1.id || scheduledMeal.recipeId === r2.id);
+		assert.equal(scheduledMeal.date, tomorrowKey);
+		assert.equal(scheduledMeal.slot, 'Dinner');
+		assert.equal(typeof api.toastUndo, 'function');
+
+		// Undo removes the randomly scheduled meal.
+		api.toastUndo?.();
+		assert.equal(api.kitchen.meals.length, 0);
+
+		// Past-date validation in choosePickedRecipe still blocks random planner selection.
+		api.openRecipePicker({ date: yesterdayKey, slot: 'Lunch' });
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.modal, 'pickRecipe');
+		assert.equal(api.toast, 'Choose today or a later date for this meal.');
+	} finally {
+		harness.dispose();
+	}
 });

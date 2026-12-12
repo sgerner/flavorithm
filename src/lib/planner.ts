@@ -35,7 +35,7 @@ import type {
 export { MAX_MENUS, MAX_MENU_ITEMS, MAX_MENU_NAME_LENGTH };
 
 export const MEAL_STORAGE_LIMIT_MESSAGE =
-	'This proposal exceeds the kitchen storage limit. Please make room first.';
+	'Your meal plan reached the kitchen storage limit. Remove some meals to make room first.';
 export const MEAL_PLAN_CHANGED_MESSAGE =
 	'Meal plan changed again. Review the current schedule before editing.';
 export const KITCHEN_CHANGED_MESSAGE =
@@ -1134,7 +1134,15 @@ export function captureWeekAsMenu(input: {
 		return { ok: false, error: 'Plan at least one meal in this week before saving a menu.' };
 	}
 	const truncatedCount = Math.max(0, allItems.length - MAX_MENU_ITEMS);
-	const items = allItems.slice(0, MAX_MENU_ITEMS);
+	const sliced = allItems.slice(0, MAX_MENU_ITEMS);
+	const minDayOffset = sliced.reduce(
+		(min, item) => Math.min(min, item.dayOffset),
+		Number.POSITIVE_INFINITY
+	);
+	const items =
+		Number.isFinite(minDayOffset) && minDayOffset > 0
+			? sliced.map((item) => ({ ...item, dayOffset: item.dayOffset - minDayOffset }))
+			: sliced;
 	const days = Math.max(1, Math.min(7, new Set(items.map((item) => item.dayOffset)).size));
 	return {
 		ok: true,
@@ -1193,6 +1201,30 @@ export function renameMenuInState(
 	};
 }
 
+export type MenuDeleteUndoSnapshot = {
+	menu: MealMenu;
+	index: number;
+};
+
+export type UndoDeletedMenuResult =
+	| { ok: true; state: AppState; menu: MealMenu }
+	| { ok: false; reason: 'invalid' | 'duplicate' | 'capacity'; error: string };
+
+function cloneMealMenu(menu: MealMenu): MealMenu {
+	return {
+		id: menu.id,
+		name: menu.name,
+		days: menu.days,
+		items: menu.items.map((item) => ({
+			dayOffset: item.dayOffset,
+			slot: item.slot,
+			...(item.recipeId !== undefined ? { recipeId: item.recipeId } : {}),
+			...(item.servings !== undefined ? { servings: item.servings } : {}),
+			...(item.note !== undefined ? { note: item.note } : {})
+		}))
+	};
+}
+
 /** Delete a saved menu from AppState, omitting `menus` when the collection becomes empty. */
 export function deleteMenuFromState(state: AppState, menuId: string): AppState {
 	if (!state.menus?.length) return state;
@@ -1205,6 +1237,62 @@ export function deleteMenuFromState(state: AppState, menuId: string): AppState {
 	return { ...state, menus: nextMenus };
 }
 
+/** Delete a saved menu and capture a reversible snapshot with its original list index. */
+export function deleteMenuWithUndo(
+	state: AppState,
+	menuId: string
+): { state: AppState; undoSnapshot: MenuDeleteUndoSnapshot | null } {
+	const existing = state.menus ?? [];
+	const index = existing.findIndex((menu) => menu.id === menuId);
+	if (index < 0) return { state, undoSnapshot: null };
+	return {
+		state: deleteMenuFromState(state, menuId),
+		undoSnapshot: {
+			menu: cloneMealMenu(existing[index]!),
+			index
+		}
+	};
+}
+
+/** Restore a deleted saved menu at its prior index when capacity allows and its ID is still absent. */
+export function undoDeletedMenu(
+	state: AppState,
+	snapshot: MenuDeleteUndoSnapshot | null | undefined,
+	maxMenus = MAX_MENUS
+): UndoDeletedMenuResult {
+	if (!snapshot || !snapshot.menu || !snapshot.menu.id) {
+		return {
+			ok: false,
+			reason: 'invalid',
+			error: 'Could not restore the deleted menu.'
+		};
+	}
+	const existing = state.menus ?? [];
+	if (existing.some((menu) => menu.id === snapshot.menu.id)) {
+		return {
+			ok: false,
+			reason: 'duplicate',
+			error: `Menu “${snapshot.menu.name}” already exists.`
+		};
+	}
+	if (existing.length >= maxMenus) {
+		return {
+			ok: false,
+			reason: 'capacity',
+			error: `Cannot restore “${snapshot.menu.name}”: you already have ${maxMenus} saved menus.`
+		};
+	}
+	const restoredMenu = cloneMealMenu(snapshot.menu);
+	const insertIndex = Math.max(0, Math.min(snapshot.index, existing.length));
+	const nextMenus = existing.slice();
+	nextMenus.splice(insertIndex, 0, restoredMenu);
+	return {
+		ok: true,
+		state: { ...state, menus: nextMenus },
+		menu: restoredMenu
+	};
+}
+
 /** Restore a deleted saved menu into AppState at its prior index while enforcing MAX_MENUS. */
 export function restoreMenuToState(
 	state: AppState,
@@ -1215,10 +1303,7 @@ export function restoreMenuToState(
 	if (existing.some((item) => item.id === menu.id)) {
 		return { ok: true, state };
 	}
-	const clonedMenu: MealMenu = {
-		...menu,
-		items: menu.items.map((item) => ({ ...item }))
-	};
+	const clonedMenu = cloneMealMenu(menu);
 	const saved = saveMenuToState(state, clonedMenu);
 	if (!saved.ok) return saved;
 	if (index === undefined || !Number.isInteger(index) || index < 0 || index >= existing.length) {
@@ -1234,7 +1319,6 @@ export function restoreMenuToState(
 		}
 	};
 }
-
 /** Check whether applying a menu fits within MAX_MEALS after accounting for any replaced meals. */
 export function hasMenuApplyCapacity(
 	currentMealCount: number,
@@ -1275,6 +1359,7 @@ export function applyMenuToState(
 		};
 	}
 	const recipeIds = new Set(state.recipes.map((recipe) => recipe.id));
+	const validEntries: MenuEntry[] = [];
 	const candidates: Array<{ date: string; entry: MenuEntry }> = [];
 	let skippedMissingRecipes = 0;
 	let skippedPastDates = 0;
@@ -1284,7 +1369,17 @@ export function applyMenuToState(
 			skippedMissingRecipes += 1;
 			continue;
 		}
-		const targetDate = addDaysToCalendarKey(startKey, entry.dayOffset);
+		validEntries.push(entry);
+	}
+
+	const baseOffset = validEntries.reduce(
+		(min, entry) => (Number.isFinite(entry.dayOffset) ? Math.min(min, entry.dayOffset) : min),
+		Number.POSITIVE_INFINITY
+	);
+	const offsetShift = Number.isFinite(baseOffset) && baseOffset > 0 ? baseOffset : 0;
+
+	for (const entry of validEntries) {
+		const targetDate = addDaysToCalendarKey(startKey, entry.dayOffset - offsetShift);
 		if (!targetDate) continue;
 		if (!options.allowPastDates && isPastPlannerDate(targetDate, options.todayKey)) {
 			skippedPastDates += 1;

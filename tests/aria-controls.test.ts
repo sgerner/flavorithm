@@ -18,13 +18,16 @@ import {
 	type HtmlElement
 } from './helpers/html-aria.ts';
 import {
+	compileSvelteClientScript,
 	compileSvelteServer,
 	componentModule,
 	createPageModulePreset,
 	injectScriptHook,
+	loadSvelteClientComponent,
 	loadSvelteServerComponent,
 	noopComponentModule,
 	readRepoFile,
+	svelteClient,
 	type ServerComponent
 } from './helpers/svelte-vm-registry.ts';
 
@@ -1632,4 +1635,445 @@ test('RecipeDetail renders ingredient and HowToSection headings, secondary notes
 		(el) => el.tag === 'small' && hasClass(el, 'ingredient-conflict-tag')
 	).map((el) => visibleText(el));
 	assert.equal(conflictTags.length, 1);
+});
+
+test('SegmentedRadioGroup compiles without warnings, renders roving tabindex, and handles arrow/Home/End keys', () => {
+	const radioSource = readRepoFile('src/lib/components/SegmentedRadioGroup.svelte');
+	assert.equal(
+		compile(radioSource, { filename: 'SegmentedRadioGroup.svelte', generate: 'client' }).warnings
+			.length,
+		0
+	);
+
+	const SegmentedRadioGroupServer = loadServerComponent(
+		compileServerComponent(radioSource, 'SegmentedRadioGroup.svelte'),
+		coreModMap
+	);
+	const options = [
+		{ value: 'keep', label: 'Keep existing' },
+		{ value: 'replace', label: 'Replace slots' }
+	];
+
+	const keepDoc = parseHtml(
+		render(SegmentedRadioGroupServer, {
+			props: {
+				class: 'menus-segmented',
+				label: 'Apply menu mode',
+				options,
+				value: 'keep',
+				onChange: () => {}
+			}
+		}).body
+	);
+	const group = queryAll(keepDoc, (el) => el.attrs.get('role') === 'radiogroup')[0]!;
+	assert.ok(group);
+	assert.equal(group.attrs.get('aria-label'), 'Apply menu mode');
+	assert.equal(hasClass(group, 'menus-segmented'), true);
+	const radios = queryAll(group, (el) => el.attrs.get('role') === 'radio');
+	assert.deepEqual(
+		radios.map((btn) => ({
+			label: visibleText(btn),
+			checked: btn.attrs.get('aria-checked'),
+			tabindex: btn.attrs.get('tabindex'),
+			active: hasClass(btn, 'active')
+		})),
+		[
+			{ label: 'Keep existing', checked: 'true', tabindex: '0', active: true },
+			{ label: 'Replace slots', checked: 'false', tabindex: '-1', active: false }
+		]
+	);
+
+	const fallbackDoc = parseHtml(
+		render(SegmentedRadioGroupServer, {
+			props: {
+				label: 'Apply menu mode',
+				options,
+				value: 'unknown',
+				onChange: () => {}
+			}
+		}).body
+	);
+	const fallbackRadios = queryAll(fallbackDoc, (el) => el.attrs.get('role') === 'radio');
+	assert.deepEqual(
+		fallbackRadios.map((btn) => btn.attrs.get('tabindex')),
+		['0', '-1']
+	);
+
+	// Client keyboard navigation: ArrowRight/Down/Left/Up, Home, End
+	let api:
+		| {
+				handleKeydown: (event: KeyboardEvent, index: number) => void;
+				setButtons: (buttons: Array<{ focus: () => void }>) => void;
+		  }
+		| undefined;
+	const hookedRadio = injectScriptHook(
+		radioSource,
+		`globalThis.__captureRadioApi?.({
+			handleKeydown,
+			setButtons: (buttons) => {
+				radioButtons = buttons;
+			}
+		});`,
+		'SegmentedRadioGroup.svelte'
+	);
+	const RadioClient = loadSvelteClientComponent(
+		compileSvelteClientScript(hookedRadio, 'SegmentedRadioGroup.svelte'),
+		{
+			globals: {
+				__captureRadioApi: (captured: typeof api) => {
+					api = captured;
+				}
+			},
+			label: 'SegmentedRadioGroup client'
+		}
+	);
+	const selectedValues: string[] = [];
+	const focusedIndices: number[] = [];
+	const dispose = svelteClient.effect_root(() => {
+		RadioClient(null, {
+			options,
+			value: 'keep',
+			label: 'Apply menu mode',
+			onChange: (next: string) => selectedValues.push(next)
+		});
+	});
+	try {
+		assert.ok(api);
+		api.setButtons([
+			{ focus: () => focusedIndices.push(0) },
+			{ focus: () => focusedIndices.push(1) }
+		]);
+
+		const fireKey = (key: string, index: number) => {
+			let prevented = false;
+			api!.handleKeydown(
+				{
+					key,
+					preventDefault: () => {
+						prevented = true;
+					}
+				} as KeyboardEvent,
+				index
+			);
+			return prevented;
+		};
+
+		assert.equal(fireKey('ArrowRight', 0), true);
+		assert.equal(fireKey('ArrowDown', 1), true);
+		assert.equal(fireKey('ArrowLeft', 0), true);
+		assert.equal(fireKey('ArrowUp', 1), true);
+		assert.equal(fireKey('End', 0), true);
+		assert.equal(fireKey('Home', 1), true);
+		assert.equal(fireKey('Tab', 0), false);
+
+		assert.deepEqual(selectedValues, ['replace', 'keep', 'replace', 'keep', 'replace', 'keep']);
+		assert.deepEqual(focusedIndices, [1, 0, 1, 0, 1, 0]);
+	} finally {
+		dispose();
+	}
+});
+
+test('TabList compiles without warnings, renders ARIA tab contracts, and handles arrow/Home/End keys', () => {
+	const tabListSource = readRepoFile('src/lib/components/TabList.svelte');
+	assert.equal(
+		compile(tabListSource, { filename: 'TabList.svelte', generate: 'client' }).warnings.length,
+		0
+	);
+
+	const TabListServer = loadServerComponent(
+		compileServerComponent(tabListSource, 'TabList.svelte'),
+		coreModMap
+	);
+	const tabs = [
+		{
+			value: 'recipes',
+			label: 'Recipes',
+			id: 'picker-tab-recipes',
+			controls: 'picker-panel-recipes'
+		},
+		{
+			value: 'menus',
+			label: 'Saved menus (2)',
+			id: 'picker-tab-menus',
+			controls: 'picker-panel-menus'
+		}
+	];
+
+	const doc = parseHtml(
+		render(TabListServer, {
+			props: {
+				class: 'picker-mode-tabs',
+				label: 'Planner picker mode',
+				tabs,
+				value: 'menus',
+				onSelect: () => {}
+			}
+		}).body
+	);
+	const tablist = queryAll(doc, (el) => el.attrs.get('role') === 'tablist')[0]!;
+	assert.ok(tablist);
+	assert.equal(tablist.attrs.get('aria-label'), 'Planner picker mode');
+	assert.equal(hasClass(tablist, 'picker-mode-tabs'), true);
+	const renderedTabs = queryAll(tablist, (el) => el.attrs.get('role') === 'tab');
+	assert.deepEqual(
+		renderedTabs.map((btn) => ({
+			id: btn.attrs.get('id'),
+			label: visibleText(btn),
+			selected: btn.attrs.get('aria-selected'),
+			controls: btn.attrs.get('aria-controls'),
+			tabindex: btn.attrs.get('tabindex'),
+			active: hasClass(btn, 'active')
+		})),
+		[
+			{
+				id: 'picker-tab-recipes',
+				label: 'Recipes',
+				selected: 'false',
+				controls: 'picker-panel-recipes',
+				tabindex: '-1',
+				active: false
+			},
+			{
+				id: 'picker-tab-menus',
+				label: 'Saved menus (2)',
+				selected: 'true',
+				controls: 'picker-panel-menus',
+				tabindex: '0',
+				active: true
+			}
+		]
+	);
+
+	// Client keyboard navigation: ArrowRight, ArrowLeft, Home, End
+	let api:
+		| {
+				handleKeydown: (event: KeyboardEvent, index: number) => void;
+				setButtons: (buttons: Array<{ focus: () => void }>) => void;
+		  }
+		| undefined;
+	const hookedTabs = injectScriptHook(
+		tabListSource,
+		`globalThis.__captureTabApi?.({
+			handleKeydown,
+			setButtons: (buttons) => {
+				tabButtons = buttons;
+			}
+		});`,
+		'TabList.svelte'
+	);
+	const TabListClient = loadSvelteClientComponent(
+		compileSvelteClientScript(hookedTabs, 'TabList.svelte'),
+		{
+			globals: {
+				__captureTabApi: (captured: typeof api) => {
+					api = captured;
+				}
+			},
+			label: 'TabList client'
+		}
+	);
+	const selectedTabs: string[] = [];
+	const focusedIndices: number[] = [];
+	const dispose = svelteClient.effect_root(() => {
+		TabListClient(null, {
+			tabs,
+			value: 'recipes',
+			label: 'Planner picker mode',
+			onSelect: (next: string) => selectedTabs.push(next)
+		});
+	});
+	try {
+		assert.ok(api);
+		api.setButtons([
+			{ focus: () => focusedIndices.push(0) },
+			{ focus: () => focusedIndices.push(1) }
+		]);
+
+		const fireKey = (key: string, index: number) => {
+			let prevented = false;
+			api!.handleKeydown(
+				{
+					key,
+					preventDefault: () => {
+						prevented = true;
+					}
+				} as KeyboardEvent,
+				index
+			);
+			return prevented;
+		};
+
+		assert.equal(fireKey('ArrowRight', 0), true);
+		assert.equal(fireKey('ArrowLeft', 0), true);
+		assert.equal(fireKey('End', 0), true);
+		assert.equal(fireKey('Home', 1), true);
+		assert.equal(fireKey('ArrowDown', 0), false);
+
+		assert.deepEqual(selectedTabs, ['menus', 'menus', 'menus', 'recipes']);
+		assert.deepEqual(focusedIndices, [1, 1, 1, 0]);
+	} finally {
+		dispose();
+	}
+});
+
+test('+page.svelte wires ARIA radiogroups, picker tabpanels, and prefix-safe menu apply labels', () => {
+	const radioSource = readRepoFile('src/lib/components/SegmentedRadioGroup.svelte');
+	const tabListSource = readRepoFile('src/lib/components/TabList.svelte');
+	const pageSource = readRepoFile('src/routes/+page.svelte');
+	const SegmentedRadioGroupServer = loadServerComponent(
+		compileServerComponent(radioSource, 'SegmentedRadioGroup.svelte'),
+		coreModMap
+	);
+	const TabListServer = loadServerComponent(
+		compileServerComponent(tabListSource, 'TabList.svelte'),
+		coreModMap
+	);
+
+	const hookedPage = injectScriptHook(
+		pageSource,
+		`if (globalThis.__pageTestInit) {
+			const init = globalThis.__pageTestInit;
+			if (init.page) page = init.page;
+			if (init.menusPanelOpen !== undefined) menusPanelOpen = init.menusPanelOpen;
+			if (init.modal !== undefined) modal = init.modal;
+			if (init.pickerTab !== undefined) pickerTab = init.pickerTab;
+			if (init.kitchen !== undefined) kitchen = init.kitchen;
+		}`,
+		'src/routes/+page.svelte'
+	);
+	const pageJs = compileServerComponent(hookedPage, 'src/routes/+page.svelte');
+	const pageModMap = {
+		...baseModMap,
+		'#lib/components/SegmentedRadioGroup.svelte': componentModule(SegmentedRadioGroupServer),
+		'#lib/components/TabList.svelte': componentModule(TabListServer)
+	};
+	const renderPageWith = (init: {
+		page?: string;
+		menusPanelOpen?: boolean;
+		modal?: string | null;
+		pickerTab?: 'recipes' | 'menus';
+		menus?: AppState['menus'];
+	}) => {
+		const { menus, ...rest } = init;
+		const PageServer = loadServerComponent(pageJs, pageModMap, {
+			__pageTestInit: {
+				...rest,
+				...(menus !== undefined ? { kitchen: { ...dataMod.createInitialState(), menus } } : {})
+			}
+		});
+		return parseHtml(render(PageServer, { props: { data: { user: null } } }).body);
+	};
+
+	const duplicateMenus = [
+		{
+			id: 'menu-1',
+			name: 'Weeknight Favorites',
+			days: 3,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: 'Pasta' }]
+		},
+		{
+			id: 'menu-2',
+			name: 'Weeknight Favorites',
+			days: 2,
+			items: [{ dayOffset: 0, slot: 'Lunch', note: 'Soup' }]
+		}
+	];
+
+	// 1. #planner-menus-panel radiogroup and disambiguated apply labels
+	const menusDoc = renderPageWith({
+		page: 'planner',
+		menusPanelOpen: true,
+		menus: duplicateMenus
+	});
+	const menusPanel = queryAll(menusDoc, (el) => el.attrs.get('id') === 'planner-menus-panel')[0]!;
+	assert.ok(menusPanel);
+	const panelRadios = queryAll(menusPanel, (el) => el.attrs.get('role') === 'radio');
+	assert.deepEqual(
+		panelRadios.map((el) => [el.attrs.get('aria-checked'), el.attrs.get('tabindex')]),
+		[
+			['true', '0'],
+			['false', '-1']
+		]
+	);
+	const applyButtons = queryAll(menusPanel, (el) => hasClass(el, 'menus-apply-btn'));
+	assert.deepEqual(
+		applyButtons.map((el) => [visibleText(el), el.attrs.get('aria-label')]),
+		[
+			['Apply to week', 'Apply to week Weeknight Favorites'],
+			['Apply to week', 'Apply to week Weeknight Favorites (2)']
+		]
+	);
+
+	// 2. modal === 'pickRecipe' with saved menus on Recipes tab
+	const pickerRecipesDoc = renderPageWith({
+		page: 'planner',
+		modal: 'pickRecipe',
+		pickerTab: 'recipes',
+		menus: duplicateMenus
+	});
+	const recipesTablist = queryAll(pickerRecipesDoc, (el) => el.attrs.get('role') === 'tablist')[0]!;
+	assert.ok(recipesTablist);
+	const recipesTabs = queryAll(recipesTablist, (el) => el.attrs.get('role') === 'tab');
+	assert.deepEqual(
+		recipesTabs.map((el) => ({
+			id: el.attrs.get('id'),
+			controls: el.attrs.get('aria-controls'),
+			selected: el.attrs.get('aria-selected'),
+			tabindex: el.attrs.get('tabindex')
+		})),
+		[
+			{
+				id: 'picker-tab-recipes',
+				controls: 'picker-panel-recipes',
+				selected: 'true',
+				tabindex: '0'
+			},
+			{
+				id: 'picker-tab-menus',
+				controls: 'picker-panel-menus',
+				selected: 'false',
+				tabindex: '-1'
+			}
+		]
+	);
+	const recipesPanel = queryAll(
+		pickerRecipesDoc,
+		(el) => el.attrs.get('id') === 'picker-panel-recipes'
+	)[0]!;
+	assert.ok(recipesPanel);
+	assert.equal(recipesPanel.attrs.get('role'), 'tabpanel');
+	assert.equal(recipesPanel.attrs.get('aria-labelledby'), 'picker-tab-recipes');
+
+	// 3. modal === 'pickRecipe' with saved menus on Menus tab
+	const pickerMenusDoc = renderPageWith({
+		page: 'planner',
+		modal: 'pickRecipe',
+		pickerTab: 'menus',
+		menus: duplicateMenus
+	});
+	const menusTabPanel = queryAll(
+		pickerMenusDoc,
+		(el) => el.attrs.get('id') === 'picker-panel-menus'
+	)[0]!;
+	assert.ok(menusTabPanel);
+	assert.equal(menusTabPanel.attrs.get('role'), 'tabpanel');
+	assert.equal(menusTabPanel.attrs.get('aria-labelledby'), 'picker-tab-menus');
+	const pickerRadios = queryAll(menusTabPanel, (el) => el.attrs.get('role') === 'radio');
+	assert.deepEqual(
+		pickerRadios.map((el) => [el.attrs.get('aria-checked'), el.attrs.get('tabindex')]),
+		[
+			['true', '0'],
+			['false', '-1']
+		]
+	);
+
+	// 4. modal === 'pickRecipe' with no saved menus omits tablist and tabpanel
+	const pickerNoMenusDoc = renderPageWith({
+		page: 'planner',
+		modal: 'pickRecipe',
+		pickerTab: 'recipes',
+		menus: []
+	});
+	assert.equal(queryAll(pickerNoMenusDoc, (el) => el.attrs.get('role') === 'tablist').length, 0);
+	assert.equal(queryAll(pickerNoMenusDoc, (el) => el.attrs.get('role') === 'tabpanel').length, 0);
 });

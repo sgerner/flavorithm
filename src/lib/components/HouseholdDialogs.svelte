@@ -477,15 +477,15 @@
 		{#if targetHouseholdName && targetOwnerName}
 			Joining <b>{targetHouseholdName}</b> (owned by <b>{targetOwnerName}</b>) will replace your
 			current personal kitchen, including any saved recipes, cover photos, pantry items, planned
-			meals, and shopping list. Download a backup first if you want to keep a copy.
+			meals, saved menus, and shopping list. Download a backup first if you want to keep a copy.
 		{:else if targetHouseholdName}
 			Joining <b>{targetHouseholdName}</b> will replace your current personal kitchen, including any saved
-			recipes, cover photos, pantry items, planned meals, and shopping list. Download a backup first if
-			you want to keep a copy.
+			recipes, cover photos, pantry items, planned meals, saved menus, and shopping list. Download a backup
+			first if you want to keep a copy.
 		{:else}
 			Joining this household will replace your current personal kitchen, including any saved
-			recipes, cover photos, pantry items, planned meals, and shopping list. Download a backup first
-			if you want to keep a copy.
+			recipes, cover photos, pantry items, planned meals, saved menus, and shopping list. Download a
+			backup first if you want to keep a copy.
 		{/if}
 	</p>
 	<button

@@ -584,11 +584,11 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 			navBtn.click();
 		})()`);
 		await pause(200);
-		await evaluate(`document.querySelector('button[aria-label="Edit Market item 1"]').click()`);
+		await evaluate(`document.querySelector('button[data-shopping-edit="shop-000"]').click()`);
 		await pause(150);
 
 		const shoppingDraftBurst = await evaluate(`(async () => {
-			const input = document.querySelector('input[aria-label="Shopping item name"]');
+			const input = document.querySelector('input[data-shopping-name="shop-000"]');
 			input.focus();
 			window.__perfMetrics.reset();
 			const chars = 'Organic Kale';
@@ -603,8 +603,8 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 			}
 			const journalWritesWhileTypingDraft = window.__perfMetrics.setItems
 				.filter((w) => w.key.includes('flavorithm-pending-journal:')).length;
-			input.dispatchEvent(new FocusEvent('blur'));
-			input.focus();
+			const doneBtn = document.querySelector('.shopping-row button.shopping-done-button');
+			doneBtn.click();
 			await new Promise((r) => queueMicrotask(() => queueMicrotask(r)));
 			const journalWritesAfterCommit = window.__perfMetrics.setItems
 				.filter((w) => w.key.includes('flavorithm-pending-journal:')).length;
@@ -614,8 +614,7 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 				maxMs: Number(Math.max(...durations).toFixed(2)),
 				journalWritesWhileTypingDraft,
 				journalWritesAfterCommit,
-				syncChipImmediate: syncChipText.trim(),
-				activeStillInput: document.activeElement === input
+				syncChipImmediate: syncChipText.trim()
 			};
 		})()`);
 		assert.equal(shoppingDraftBurst.journalWritesWhileTypingDraft, 0);
@@ -623,8 +622,7 @@ async function runChromeBenchmark({ fixture, fixtureBytes }) {
 		assert.match(shoppingDraftBurst.syncChipImmediate, /Changes pending on this device/);
 		await waitForPutCount(1);
 		const shoppingAfterSync = await evaluate(`(() => ({
-			puts: window.__perfMetrics.puts.length,
-			activeStillInput: document.activeElement === document.querySelector('input[aria-label="Shopping item name"]')
+			puts: window.__perfMetrics.puts.length
 		}))()`);
 		assert.equal(shoppingAfterSync.puts, 1);
 

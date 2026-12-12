@@ -9,6 +9,7 @@
 		"start": "node --env-file-if-exists=.env server.mjs",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings && tsc --noEmit -p ./tsconfig.service-worker.json && tsc --noEmit -p ./tsconfig.server.json && tsc --noEmit -p ./tsconfig.scripts.json && for f in .husky/pre-commit deploy/skynet/*.sh; do sh -n \"$f\" || exit 1; done && node scripts/verify-shell-scripts.mjs && node scripts/verify-github-configs.mjs && node scripts/verify-container-pins.mjs",
 		"test": "node scripts/run-tests.mjs",
+		"test:tz": "node scripts/run-timezone-tests.mjs",
 		"seed:dev": "node scripts/seed-dev.mjs",
 		"auth:reset-password": "node --env-file-if-exists=.env scripts/reset-password.mjs",
 		"catalog:update": "node scripts/update-provider-endpoints.mjs",

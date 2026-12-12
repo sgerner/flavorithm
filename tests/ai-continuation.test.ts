@@ -618,6 +618,8 @@ function injectContinuationHook(svelteSource: string): string {
 		set stagedScanPreview(value: string) { stagedScanPreview = value; },
 		get stagedScanItems() { return stagedScanItems; },
 		set stagedScanItems(value: StagedPantryItem[]) { stagedScanItems = value; },
+		get stagedScanExpiryErrors() { return stagedScanExpiryErrors; },
+		normalizeStagedScanItem,
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
 		get pantryExpires() { return pantryExpires; },
@@ -878,6 +880,8 @@ type PageContinuationApi = {
 	stagedScanUntried: boolean;
 	stagedScanPreview: string;
 	stagedScanItems: StagedPantryItem[];
+	readonly stagedScanExpiryErrors: Map<string, string>;
+	normalizeStagedScanItem: (item: StagedPantryItem) => void;
 	pantryInput: string;
 	pantryExpires: string;
 	readonly pantryExpiresError: string;
@@ -7210,9 +7214,239 @@ test('pantry dialogs forward manual batch and per-row scanned Best before dates,
 		await api.addIngredients();
 		assert.equal(api.pantryExpiresError, 'Enter a valid best-before date.');
 		assert.equal(api.kitchen.pantry.length, 1);
+
+		// 6. Clearing manual text after setting an invalid batch date does not block a scan-only submit
+		api.pantryInput = '';
+		api.stagedScanItems = [
+			{
+				id: 'scan-only-1',
+				name: 'blueberries',
+				quantity: 125,
+				unit: 'g',
+				category: 'Produce',
+				expires: '2026-12-16'
+			}
+		];
+		assert.equal(api.pantryExpiresError, '');
+		await api.addIngredients();
+		assert.equal(api.modal, '');
+		assert.equal(api.pantryExpires, '');
+		const berries = api.kitchen.pantry.find((item) => item.name === 'blueberries');
+		assert.ok(berries);
+		assert.equal(berries.expires, '2026-12-16');
+
+		// 7. Invalid per-row scanned Best before date is preserved on blur and blocks submit with focus
+		api.modal = 'pantry';
+		await svelte.tick();
+		const invalidRow: StagedPantryItem = {
+			id: 'scan-bad-date',
+			name: 'Greek yogurt',
+			quantity: 1,
+			unit: 'tub',
+			category: 'Dairy',
+			expires: ' 2026-02-30 '
+		};
+		api.stagedScanItems = [invalidRow];
+		api.pantryInput = '';
+		api.normalizeStagedScanItem(api.stagedScanItems[0]!);
+		assert.equal(api.stagedScanItems[0]?.expires, '2026-02-30');
+		let focusedSelector = '';
+		let focusedCount = 0;
+		api.setDialogFormEl({
+			querySelector(selector: string) {
+				focusedSelector = selector;
+				return {
+					closest: () => null,
+					scrollIntoView: () => {},
+					focus: () => {
+						focusedCount += 1;
+					}
+				};
+			}
+		});
+		const countBeforeInvalidRow = api.kitchen.pantry.length;
+		await api.addIngredients();
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.kitchen.pantry.length, countBeforeInvalidRow);
+		assert.equal(
+			api.stagedScanExpiryErrors.get('scan-bad-date'),
+			'Enter a valid best-before date.'
+		);
+		assert.equal(focusedCount, 1);
+		assert.match(focusedSelector, /aria-invalid="true"/);
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('Add ingredients dialog hides #pantry-expires for scan-only drafts, labels scanned rows, and renders inline per-row expiry alerts', async () => {
+	const pageServerJs = compileSvelteServer(hookedPageSource, 'src/routes/+page.svelte');
+	const ssrModMap: Record<string, unknown> = createPageModulePreset(
+		{
+			svelte,
+			'#lib/components/DisclosureButton.svelte': noopComponentModule,
+			'#lib/motion.ts': {
+				...defaultMotionStub,
+				prefersReducedMotion: () => true
+			}
+		},
+		{ mode: 'server' }
+	);
+	const compileSsrComponent = (filename: string) =>
+		evaluateCommonJsModule(compileSvelteServer(readFileSync(filename, 'utf8'), filename), {
+			mode: 'server',
+			label: filename,
+			allowlist: ssrModMap,
+			globals: {
+				Date,
+				Intl,
+				Boolean,
+				Number,
+				String,
+				Array,
+				Object,
+				Math,
+				Set,
+				Map,
+				JSON,
+				RegExp,
+				Error,
+				RangeError,
+				Promise,
+				URL,
+				crypto,
+				encodeURIComponent,
+				setTimeout,
+				clearTimeout,
+				queueMicrotask
+			}
+		});
+	const formFieldSsr = compileSsrComponent('src/lib/components/FormField.svelte');
+	ssrModMap['#lib/components/FormField.svelte'] = formFieldSsr;
+	ssrModMap['./FormField.svelte'] = formFieldSsr;
+	const dialogCloseSsr = compileSsrComponent('src/lib/components/DialogCloseButton.svelte');
+	ssrModMap['#lib/components/DialogCloseButton.svelte'] = dialogCloseSsr;
+	ssrModMap['./DialogCloseButton.svelte'] = dialogCloseSsr;
+	ssrModMap['#lib/components/ModalDialog.svelte'] = compileSsrComponent(
+		'src/lib/components/ModalDialog.svelte'
+	);
+	const statusRegionSsr = compileSsrComponent('src/lib/components/StatusRegion.svelte');
+	ssrModMap['#lib/components/StatusRegion.svelte'] = statusRegionSsr;
+	ssrModMap['./StatusRegion.svelte'] = statusRegionSsr;
+
+	const renderPageHtml = (setup: (api: PageContinuationApi) => void) => {
+		const PageServer = loadSvelteServerComponent(
+			pageServerJs,
+			ssrModMap,
+			{
+				Date,
+				Intl,
+				Map,
+				Set,
+				Number,
+				String,
+				Boolean,
+				Array,
+				Object,
+				Math,
+				JSON,
+				RegExp,
+				Error,
+				RangeError,
+				Promise,
+				URL,
+				Response,
+				Request,
+				crypto,
+				console,
+				setTimeout,
+				clearTimeout,
+				setInterval,
+				clearInterval,
+				queueMicrotask,
+				localStorage: makeMemoryStorage(),
+				window: { location: { assign: () => {}, reload: () => {} } },
+				navigator: { onLine: true },
+				__onPageContinuationInit: (api: PageContinuationApi) => {
+					setup(api);
+				}
+			},
+			'src/routes/+page.svelte'
+		);
+		return render(PageServer, {
+			props: { data: { authMode: 'local', loginUrl: null, logoutUrl: null } }
+		}).body;
+	};
+
+	const scanOnlyHtml = renderPageHtml((api) => {
+		api.user = { ...userA };
+		api.modal = 'pantry';
+		api.pantryInput = '';
+		api.pantryExpires = '2026-02-30';
+		api.stagedScanItems = [
+			{
+				id: 'scan-1',
+				name: 'Baby spinach',
+				quantity: 200,
+				unit: 'g',
+				category: 'Produce',
+				expires: '2026-02-30'
+			}
+		];
+		api.formSubmitted = true;
+	});
+	assert.doesNotMatch(scanOnlyHtml, /id="pantry-expires"/);
+	assert.match(
+		scanOnlyHtml,
+		/class="staged-scan-columns\b[^"]*"[^>]*aria-hidden="true"[\s\S]*<span[^>]*>Ingredient<\/span>[\s\S]*<span[^>]*>Qty<\/span>[\s\S]*<span[^>]*>Unit<\/span>[\s\S]*<span[^>]*>Category<\/span>[\s\S]*<span[^>]*>Best before<\/span>/
+	);
+	for (const caption of ['Ingredient', 'Qty', 'Unit', 'Category', 'Best before']) {
+		assert.match(
+			scanOnlyHtml,
+			new RegExp(
+				`<span class="staged-scan-field-label\\b[^"]*"[^>]*aria-hidden="true">${caption}<\\/span>`
+			)
+		);
+	}
+	assert.match(scanOnlyHtml, /aria-label="Best before for Baby spinach"/);
+	assert.match(
+		scanOnlyHtml,
+		/class="staged-scan-expires\b[^"]*"[^>]*id="staged-scan-0-expires"[^>]*aria-describedby="staged-scan-0-expires-error"[^>]*aria-invalid="true"/
+	);
+	assert.match(
+		scanOnlyHtml,
+		/<p class="error field-error\b[^"]*" id="staged-scan-0-expires-error" role="alert">\s*Enter a valid best-before date\.\s*<\/p>/
+	);
+
+	const mixedHtml = renderPageHtml((api) => {
+		api.user = { ...userA };
+		api.modal = 'pantry';
+		api.pantryInput = '100 g herbs';
+		api.stagedScanItems = [
+			{
+				id: 'scan-1',
+				name: 'Baby spinach',
+				quantity: 200,
+				unit: 'g',
+				category: 'Produce',
+				expires: '2026-12-12'
+			}
+		];
+	});
+	assert.match(mixedHtml, /id="pantry-expires"/);
+	assert.match(mixedHtml, /Applies to additional ingredients entered above\./);
+
+	const manualOnlyHtml = renderPageHtml((api) => {
+		api.user = { ...userA };
+		api.modal = 'pantry';
+		api.pantryInput = '';
+		api.stagedScanItems = [];
+	});
+	assert.match(manualOnlyHtml, /id="pantry-expires"/);
+	assert.match(
+		manualOnlyHtml,
+		/Applies this best-before date to all ingredients added in this batch\./
+	);
 });
 
 test('generated review omits conflicting candidates, preserves Discover filters on stage/discard/close, resets reviewing on close/pantry shortcut, and enforces session lock and nutrition staleness guards', async () => {

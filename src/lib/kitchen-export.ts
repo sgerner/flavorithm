@@ -1441,6 +1441,7 @@ export type BackupImportItemCounts = {
 	pantry: number;
 	meals: number;
 	shopping: number;
+	menus: number;
 };
 
 function formatCountList(parts: string[]): string {
@@ -1487,7 +1488,8 @@ export function buildBackupReplacePreview(
 		covers: coverCount,
 		pantry: backup.state.pantry.length,
 		meals: backup.state.meals.length,
-		shopping: backup.state.shopping.length
+		shopping: backup.state.shopping.length,
+		menus: backup.state.menus?.length ?? 0
 	};
 	const parts = [pluralizeCount(primaryCounts.recipes, 'recipe')];
 	if (coverCount > 0) {
@@ -1497,6 +1499,9 @@ export function buildBackupReplacePreview(
 	parts.push(pluralizeCount(primaryCounts.meals, 'planned meal'));
 	if (primaryCounts.shopping > 0) {
 		parts.push(pluralizeCount(primaryCounts.shopping, 'shopping item'));
+	}
+	if (primaryCounts.menus > 0) {
+		parts.push(pluralizeCount(primaryCounts.menus, 'saved menu'));
 	}
 	const list = formatCountList(parts);
 	let exportedDate: string | null = null;
@@ -1538,6 +1543,9 @@ export function buildBackupReplacePreview(
 	if (detachedCounts.shopping > 0) {
 		detachedParts.push(pluralizeCount(detachedCounts.shopping, 'shopping item'));
 	}
+	if (detachedCounts.menus > 0) {
+		detachedParts.push(pluralizeCount(detachedCounts.menus, 'saved menu'));
+	}
 	if (detachedCounts.covers > 0) {
 		detachedParts.push(pluralizeCount(detachedCounts.covers, 'cover photo'));
 	}
@@ -1564,7 +1572,7 @@ export function formatBackupReplacePreview(
 
 export function formatBackupImportSummary(
 	mode: KitchenBackupImportMode,
-	backupState: Pick<AppState, 'recipes' | 'pantry' | 'meals' | 'shopping'>,
+	backupState: Pick<AppState, 'recipes' | 'pantry' | 'meals' | 'shopping' | 'menus'>,
 	filename = KITCHEN_EXPORT_FILENAME,
 	recoveredDetached?: Partial<BackupImportItemCounts>
 ): string {
@@ -1576,6 +1584,9 @@ export function formatBackupImportSummary(
 	];
 	if (backupState.shopping.length > 0) {
 		parts.push(pluralizeCount(backupState.shopping.length, 'shopping item'));
+	}
+	if ((backupState.menus?.length ?? 0) > 0) {
+		parts.push(pluralizeCount(backupState.menus!.length, 'saved menu'));
 	}
 	const list = formatCountList(parts);
 	const baseSummary =
@@ -1594,6 +1605,9 @@ export function formatBackupImportSummary(
 	}
 	if ((recoveredDetached?.shopping ?? 0) > 0) {
 		detachedParts.push(pluralizeCount(recoveredDetached!.shopping!, 'shopping item'));
+	}
+	if ((recoveredDetached?.menus ?? 0) > 0) {
+		detachedParts.push(pluralizeCount(recoveredDetached!.menus!, 'saved menu'));
 	}
 	if (detachedParts.length === 0) {
 		return baseSummary;
@@ -1642,7 +1656,8 @@ function mergeBackupIntoLiveKitchenDetailed(
 		recipes: 0,
 		pantry: 0,
 		meals: 0,
-		shopping: 0
+		shopping: 0,
+		menus: 0
 	};
 
 	const recipes = live.recipes;
@@ -1719,6 +1734,7 @@ function mergeBackupIntoLiveKitchenDetailed(
 		if (menuIds.has(menu.id)) continue;
 		menus.push(menu);
 		menuIds.add(menu.id);
+		addedCounts.menus += 1;
 	}
 
 	let merged: AppState = {
@@ -1781,7 +1797,8 @@ function foldDetachedHouseholdsIntoState(
 		recipes: 0,
 		pantry: 0,
 		meals: 0,
-		shopping: 0
+		shopping: 0,
+		menus: 0
 	};
 	if (!detachedHouseholds || detachedHouseholds.length === 0) {
 		return { state: baseState, recoveredCounts };
@@ -1804,6 +1821,7 @@ function foldDetachedHouseholdsIntoState(
 		recoveredCounts.pantry += folded.addedCounts.pantry;
 		recoveredCounts.meals += folded.addedCounts.meals;
 		recoveredCounts.shopping += folded.addedCounts.shopping;
+		recoveredCounts.menus += folded.addedCounts.menus;
 	}
 	return { state: current, recoveredCounts };
 }

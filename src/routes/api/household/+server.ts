@@ -8,8 +8,7 @@ import {
 	consumeRateLimit,
 	errorResponse,
 	getHouseholdName,
-	getState,
-	getStateEtag,
+	getStateWithEtag,
 	joinHousehold,
 	leaveHousehold,
 	listHouseholdMembers,
@@ -88,8 +87,9 @@ export const POST: RequestHandler = async (event) => {
 			event.locals.user = leaveHousehold(event.locals.user);
 		}
 		const members = listHouseholdMembers(event.locals.user);
-		const state = isTransition ? getState(event.locals.user) : null;
-		const etag = isTransition && state ? getStateEtag(event.locals.user) : null;
+		const { state, etag } = isTransition
+			? getStateWithEtag(event.locals.user)
+			: { state: null, etag: null };
 		return Response.json(
 			{
 				...(isTransition ? { user: event.locals.user, state, etag } : {}),

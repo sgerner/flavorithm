@@ -13,8 +13,16 @@ import {
 	MAX_DEFAULT_TEST_CONCURRENCY,
 	resolveDefaultTestConcurrency
 } from '../../scripts/run-tests.mjs';
+import {
+	discoverTimezoneTestFiles,
+	EXCLUDED_TEST_FILES,
+	hasDirectLocalDateUsage,
+	NON_UTC_TIMEZONES,
+	runTimezoneTests
+} from '../../scripts/run-timezone-tests.mjs';
 
 const runnerScriptPath = resolve('scripts/run-tests.mjs');
+const timezoneRunnerScriptPath = resolve('scripts/run-timezone-tests.mjs');
 const defaultConcurrencyFlag = `--test-concurrency=${DEFAULT_TEST_CONCURRENCY}`;
 
 /**
@@ -624,6 +632,197 @@ test('stalls past timeout with unreferenced loopback server', async () => {
 
 test('scripts/run-tests.mjs avoids block-comment glob sequences', () => {
 	const source = readFileSync(runnerScriptPath, 'utf8');
+	const blockComments = source.match(/\/\*[\s\S]*?\*\//g) ?? [];
+	for (const comment of blockComments) {
+		assert.equal(comment.includes('**/*'), false);
+	}
+});
+
+test('discoverTimezoneTestFiles detects direct local-date APIs, transitive src imports, #lib aliases, Svelte files, and cycles', () => {
+	withTempFixtureDir((dir) => {
+		writeFileSync(
+			join(dir, 'package.json'),
+			JSON.stringify({
+				type: 'module',
+				imports: {
+					'#lib': './src/lib',
+					'#lib/*': './src/lib/*'
+				}
+			})
+		);
+		mkdirSync(join(dir, 'src', 'lib', 'components'), { recursive: true });
+		mkdirSync(join(dir, 'tests', 'runner'), { recursive: true });
+
+		writeFileSync(
+			join(dir, 'src', 'lib', 'date-leaf.ts'),
+			`export function formatDay(d: Date) { return d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate(); }\n`
+		);
+		writeFileSync(
+			join(dir, 'src', 'lib', 'cycle-a.ts'),
+			`import { cycleB } from './cycle-b.ts';\nexport const cycleA = () => cycleB();\n`
+		);
+		writeFileSync(
+			join(dir, 'src', 'lib', 'cycle-b.ts'),
+			`import { cycleA } from './cycle-a.ts';\nimport { formatDay } from '#lib/date-leaf.ts';\nexport const cycleB = () => [cycleA, formatDay];\n`
+		);
+		writeFileSync(
+			join(dir, 'src', 'lib', 'pure-cycle-a.ts'),
+			`import { pureCycleB } from './pure-cycle-b.ts';\nexport const pureCycleA = () => pureCycleB();\n`
+		);
+		writeFileSync(
+			join(dir, 'src', 'lib', 'pure-cycle-b.ts'),
+			`import { pureCycleA } from './pure-cycle-a.ts';\nexport const pureCycleB = () => pureCycleA();\n`
+		);
+		writeFileSync(
+			join(dir, 'src', 'lib', 'components', 'DateCard.svelte'),
+			`<script lang="ts">\nimport { formatDay } from '#lib/date-leaf.ts';\nexport let date = new Date();\nvoid formatDay(date);\n</script>\n`
+		);
+
+		writeFileSync(
+			join(dir, 'tests', 'direct-intl.test.ts'),
+			`const fmt = new Intl.DateTimeFormat('en-US');\nvoid fmt;\n`
+		);
+		writeFileSync(
+			join(dir, 'tests', 'direct-ctor.test.ts'),
+			`const localDate = new Date(2026, 11, 8, 12, 0, 0);\nvoid localDate;\n`
+		);
+		writeFileSync(
+			join(dir, 'tests', 'direct-validate.test.ts'),
+			`validateMealDate('2026-12-08');\n`
+		);
+		writeFileSync(
+			join(dir, 'tests', 'transitive-cycle.test.ts'),
+			`import { cycleA } from '#lib/cycle-a.ts';\nvoid cycleA;\n`
+		);
+		writeFileSync(
+			join(dir, 'tests', 'svelte-component.test.ts'),
+			`const src = readRepoFile('src/lib/components/DateCard.svelte');\nvoid src;\n`
+		);
+		writeFileSync(
+			join(dir, 'tests', 'dynamic-import.test.ts'),
+			`const mod = await import('../src/lib/date-leaf.ts');\nvoid mod;\n`
+		);
+		writeFileSync(
+			join(dir, 'tests', 'type-only.test.ts'),
+			`import type { formatDay } from '#lib/date-leaf.ts';\nexport type F = typeof formatDay;\n`
+		);
+		writeFileSync(
+			join(dir, 'tests', 'unrelated-cycle.test.ts'),
+			`import { pureCycleA } from '#lib/pure-cycle-a.ts';\nvoid pureCycleA;\n`
+		);
+		writeFileSync(
+			join(dir, 'tests', 'publish-gates.test.ts'),
+			`const fmt = new Intl.DateTimeFormat('en-US');\nvoid fmt;\n`
+		);
+		writeFileSync(
+			join(dir, 'tests', 'runner', 'run-tests.test.ts'),
+			`const fmt = new Intl.DateTimeFormat('en-US');\nvoid fmt;\n`
+		);
+
+		assert.equal(hasDirectLocalDateUsage('new Date(2026, 11, 8)'), true);
+		assert.equal(hasDirectLocalDateUsage('new Date("2026-12-08T00:00:00Z")'), false);
+		assert.equal(EXCLUDED_TEST_FILES.has('tests/publish-gates.test.ts'), true);
+		assert.equal(EXCLUDED_TEST_FILES.has('tests/runner/run-tests.test.ts'), true);
+
+		const discovered = discoverTimezoneTestFiles({ rootDir: dir });
+		assert.deepEqual(discovered, [
+			'tests/direct-ctor.test.ts',
+			'tests/direct-intl.test.ts',
+			'tests/direct-validate.test.ts',
+			'tests/dynamic-import.test.ts',
+			'tests/svelte-component.test.ts',
+			'tests/transitive-cycle.test.ts'
+		]);
+	});
+});
+
+test('run-timezone-tests.mjs fails non-zero when discovery finds zero suites', () => {
+	withTempFixtureDir((dir) => {
+		mkdirSync(join(dir, 'tests'), { recursive: true });
+		writeFileSync(
+			join(dir, 'tests', 'pure.test.ts'),
+			`import { test } from 'node:test';\ntest('pure math', () => {});\n`
+		);
+
+		const result = spawnSync(process.execPath, [timezoneRunnerScriptPath], {
+			cwd: dir,
+			encoding: 'utf8'
+		});
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, /No date-sensitive test suites were discovered/);
+	});
+});
+
+test('run-timezone-tests.mjs runs discovered suites across all three non-UTC timezones and propagates failures', () => {
+	withTempFixtureDir((dir) => {
+		mkdirSync(join(dir, 'tests'), { recursive: true });
+		const logFile = join(dir, 'tz-runs.log');
+
+		writeFileSync(
+			join(dir, 'tests', 'tz-pass.test.ts'),
+			`import { appendFileSync } from 'node:fs';
+import { test } from 'node:test';
+
+test('records resolved timezone', () => {
+	const resolved = new Intl.DateTimeFormat('en-US').resolvedOptions().timeZone;
+	appendFileSync('tz-runs.log', resolved + '\\n');
+});
+`
+		);
+
+		const passRun = spawnSync(process.execPath, [timezoneRunnerScriptPath, '--test-reporter=tap'], {
+			cwd: dir,
+			encoding: 'utf8'
+		});
+		assert.equal(passRun.status, 0, passRun.stderr);
+		assert.deepEqual(readFileSync(logFile, 'utf8').trim().split('\n'), [...NON_UTC_TIMEZONES]);
+
+		writeFileSync(logFile, '');
+		writeFileSync(
+			join(dir, 'tests', 'tz-fail.test.ts'),
+			`import { appendFileSync } from 'node:fs';
+import { test } from 'node:test';
+
+test('fails in Asia/Tokyo', () => {
+	const resolved = new Intl.DateTimeFormat('en-US').resolvedOptions().timeZone;
+	appendFileSync('tz-runs.log', 'fail:' + resolved + '\\n');
+	if (resolved === 'Asia/Tokyo') {
+		throw new Error('simulated Tokyo failure');
+	}
+});
+`
+		);
+
+		const failRun = spawnSync(process.execPath, [timezoneRunnerScriptPath, '--test-reporter=tap'], {
+			cwd: dir,
+			encoding: 'utf8'
+		});
+		assert.equal(failRun.status, 1);
+		const observedLogs = readFileSync(logFile, 'utf8').trim().split('\n');
+		assert.equal(observedLogs.includes('fail:Pacific/Honolulu'), true);
+		assert.equal(observedLogs.includes('fail:Asia/Tokyo'), true);
+		assert.equal(observedLogs.includes('fail:Pacific/Kiritimati'), false);
+
+		const programmatic = runTimezoneTests({
+			rootDir: dir,
+			log: () => {},
+			errorLog: () => {},
+			spawn: ((_cmd: string, _args: readonly string[], opts: { env?: NodeJS.ProcessEnv }) => ({
+				pid: 1,
+				output: [],
+				stdout: '',
+				stderr: '',
+				status: opts.env?.TZ === 'Pacific/Kiritimati' ? 42 : 0,
+				signal: null
+			})) as unknown as typeof spawnSync
+		});
+		assert.equal(programmatic.exitCode, 42);
+		assert.equal(programmatic.failedTimezone, 'Pacific/Kiritimati');
+	});
+});
+
+test('scripts/run-timezone-tests.mjs avoids block-comment glob sequences', () => {
+	const source = readFileSync(timezoneRunnerScriptPath, 'utf8');
 	const blockComments = source.match(/\/\*[\s\S]*?\*\//g) ?? [];
 	for (const comment of blockComments) {
 		assert.equal(comment.includes('**/*'), false);
