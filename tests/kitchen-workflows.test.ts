@@ -4626,6 +4626,97 @@ test('sortPantryItems and groupPantryByCategory order categories, calendar dates
 	);
 });
 
+test('pantry and shopping sorting reuse module-scoped Intl.Collator instances and match localeCompare ordering', () => {
+	const items: Ingredient[] = [
+		{ id: 'upper-apple', name: '  Apple ', quantity: 1, unit: 'each', category: 'Produce' },
+		{ id: 'lower-apple', name: 'apple', quantity: 2, unit: 'each', category: 'produce' },
+		{
+			id: 'cafe-accent',
+			name: 'Café beans',
+			quantity: 1,
+			unit: 'bag',
+			category: 'Pantry',
+			expires: '2026-11-20'
+		},
+		{
+			id: 'cafe-plain',
+			name: 'Cafe beans',
+			quantity: 1,
+			unit: 'bag',
+			category: 'Pantry',
+			expires: '2026-11-19'
+		},
+		{ id: 'basil-trimmed', name: '  Basil', quantity: 1, unit: 'bunch', category: 'Produce' },
+		{ id: 'almond', name: 'Almond milk', quantity: 1, unit: 'carton', category: 'Dairy & eggs' }
+	];
+	const shopping: ShoppingItem[] = [
+		{ id: 's-1', name: '  Apple ', quantity: 1, unit: 'each', checked: false },
+		{ id: 's-2', name: 'apple', quantity: 1, unit: 'each', checked: false },
+		{ id: 's-3', name: 'Café beans', quantity: 1, unit: 'bag', checked: false },
+		{ id: 's-4', name: 'Cafe beans', quantity: 1, unit: 'bag', checked: false },
+		{ id: 's-5', name: 'Almond milk', quantity: 1, unit: 'carton', checked: true }
+	];
+
+	const compareRef = (a: string, b: string) =>
+		a.localeCompare(b, undefined, { sensitivity: 'base' }) || a.localeCompare(b);
+
+	const expectedByName = items
+		.map((item, index) => ({ item, index }))
+		.sort((a, b) => compareRef(a.item.name.trim(), b.item.name.trim()) || a.index - b.index)
+		.map((entry) => entry.item.id);
+	const expectedCategories = ['Dairy & eggs', 'Pantry', 'Produce'].sort((a, b) =>
+		a.localeCompare(b)
+	);
+	const expectedShopping = shopping
+		.map((item, index) => ({ item, index }))
+		.sort(
+			(a, b) =>
+				(a.item.checked ? 1 : 0) - (b.item.checked ? 1 : 0) ||
+				compareRef(a.item.name.trim(), b.item.name.trim()) ||
+				a.index - b.index
+		)
+		.map((entry) => entry.item.id);
+
+	const originalLocaleCompare = String.prototype.localeCompare;
+	const originalCollator = Intl.Collator;
+	let localeCompareCalls = 0;
+	let collatorConstructions = 0;
+	String.prototype.localeCompare = function (...args: Parameters<typeof originalLocaleCompare>) {
+		localeCompareCalls += 1;
+		return originalLocaleCompare.apply(this, args);
+	};
+	Intl.Collator = new Proxy(originalCollator, {
+		construct(target, args, newTarget) {
+			collatorConstructions += 1;
+			return Reflect.construct(target, args, newTarget);
+		}
+	});
+	try {
+		assert.deepEqual(
+			sortPantryItems(items, 'name').map((item) => item.id),
+			expectedByName
+		);
+		assert.deepEqual(
+			sortPantryItems(items, 'category').map((item) => item.id),
+			groupPantryByCategory(items).flatMap((group) => group.items.map((item) => item.id))
+		);
+		assert.deepEqual(
+			listPantryCategories(items).map((option) => option.label),
+			expectedCategories
+		);
+		assert.deepEqual(
+			sortShoppingItems(shopping, 'name').map((item) => item.id),
+			expectedShopping
+		);
+	} finally {
+		String.prototype.localeCompare = originalLocaleCompare;
+		Intl.Collator = originalCollator;
+	}
+
+	assert.equal(localeCompareCalls, 0);
+	assert.equal(collatorConstructions, 0);
+});
+
 test('filterPantryItems stock filter and summarizePantryStock separate active and depleted zero-quantity rows', () => {
 	const now = new Date(2026, 10, 21, 12, 0);
 	const items: Ingredient[] = [
