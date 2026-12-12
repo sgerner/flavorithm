@@ -271,7 +271,7 @@ test('Discover and Saved cards expose clean h2 headings and reflowed tag chips i
 	assert.match(cardMarkup, /class="cuisine-badge"/);
 	assert.match(
 		cardMarkup,
-		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul[\s\S]*?class="recipe-tags"[\s\S]*?>[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each tagDisplay\.visible as entry[\s\S]*?\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge"[\s\S]*?>\{entry\.tag\}<\/button\s*>[\s\S]*?<\/li>\{\/each\}[\s\S]*?\{#if tagDisplay\.hasOverflow\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge recipe-tags-toggle"[\s\S]*?<\/button\s*>[\s\S]*?<\/li>\{\/if\}[\s\S]*?<\/ul>\{\/if\}/
+		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul[\s\S]*?class="recipe-tags"[\s\S]*?>[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each tagDisplay\.visible as entry[\s\S]*?\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge"[\s\S]*?>\s*\{entry\.tag\}\s*<\/button\s*>[\s\S]*?<\/li>\{\/each\}[\s\S]*?\{#if tagDisplay\.hasOverflow\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge recipe-tags-toggle"[\s\S]*?<\/button\s*>[\s\S]*?<\/li>\{\/if\}[\s\S]*?<\/ul>\{\/if\}/
 	);
 });
 
@@ -291,7 +291,7 @@ test('RecipeDetail renders static Hidden visibility badge and interactive cuisin
 	assert.match(bodyMarkup, /class="cuisine-badge"/);
 	assert.match(
 		bodyMarkup,
-		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul class="recipe-tags">[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each recipe\.tags as tag\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge"[\s\S]*?>\{tag\}<\/button\s*>[\s\S]*?<\/li>\{\/each\}[\s\S]*?<\/ul>\{\/if\}/
+		/\{#if recipe\.hidden \|\| recipe\.tags\.length\}<ul class="recipe-tags">[\s\S]*?\{#if recipe\.hidden\}<li class="recipe-badge">Hidden<\/li>\{\/if\}[\s\S]*?\{#each recipe\.tags as tag\}<li>[\s\S]*?<button[\s\S]*?type="button"[\s\S]*?class="recipe-badge"[\s\S]*?>\s*\{tag\}\s*<\/button\s*>[\s\S]*?<\/li>\{\/each\}[\s\S]*?<\/ul>\{\/if\}/
 	);
 
 	// Compact card duration stays inside the first .recipe-meta <span> so <=650px CSS keeps it visible.
