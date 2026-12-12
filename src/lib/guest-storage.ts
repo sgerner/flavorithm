@@ -239,6 +239,13 @@ export function isLocalSessionExpiredResponse(options: {
 	);
 }
 
+export type LocalStartupAuthFailure = 'session_expired' | 'recover_cached';
+
+/** Classify startup /api/auth?hydrate=1 failures in local auth mode before locking a cached household. */
+export function classifyLocalStartupAuthFailure(error: unknown): LocalStartupAuthFailure {
+	return isRecord(error) && error.status === 401 ? 'session_expired' : 'recover_cached';
+}
+
 export function shouldScheduleAutoSync(options: {
 	user: User | null;
 	sessionExpired: boolean;
