@@ -28,12 +28,16 @@ for dir in "$app_dir" "$state_dir"; do
 done
 
 if [ -z "$target_uid" ]; then
-	exec "$@"
+	exec setpriv \
+		--inh-caps=-all \
+		--ambient-caps=-all \
+		--bounding-set=-all \
+		-- "$@"
 fi
 
 for dir in "$state_dir" "$app_dir"; do
 	if [ -d "$dir" ]; then
-		find "$dir" -xdev -depth -user 0 -exec chown -h "${target_uid}:${target_gid}" {} + 2>/dev/null || true
+		find "$dir" -xdev -depth -user 0 -exec chown -h "${target_uid}:${target_gid}" {} +
 	fi
 done
 
@@ -48,6 +52,8 @@ if [ -n "$sock_gid" ] && [ "$sock_gid" != "$target_gid" ]; then
 		--regid="$target_gid" \
 		--groups="$sock_gid" \
 		--inh-caps=-all \
+		--ambient-caps=-all \
+		--bounding-set=-all \
 		-- "$@"
 fi
 
@@ -56,4 +62,6 @@ exec setpriv \
 	--regid="$target_gid" \
 	--clear-groups \
 	--inh-caps=-all \
+	--ambient-caps=-all \
+	--bounding-set=-all \
 	-- "$@"

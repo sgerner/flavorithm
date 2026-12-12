@@ -727,7 +727,7 @@ test('normalized pantry drafts always satisfy validateAppState while raw null qu
 	assert.equal(validatedClamped.pantry[0].name.length, 199);
 });
 
-test('validateAppState rejects fractional servings and PUT/GET /api/state preserve Basil personalPreferences ratings', async () => {
+test('validateAppState accepts fractional servings, rejects out-of-range servings, and PUT/GET /api/state preserve Basil personalPreferences ratings', async () => {
 	const { applyButlerCommands } = await import('../src/lib/butler.ts');
 	const { sanitizeKitchenState } = await import('../src/lib/guest-storage.ts');
 	const { GET: getStateRoute, PUT: putStateRoute } =
@@ -735,11 +735,19 @@ test('validateAppState rejects fractional servings and PUT/GET /api/state preser
 
 	const fractionalRecipe = data.createInitialState();
 	fractionalRecipe.recipes[0].servings = 2.5;
-	assert.equal(backend.validateAppState(fractionalRecipe), null);
+	assert.ok(backend.validateAppState(fractionalRecipe));
+
+	const lowRecipe = data.createInitialState();
+	lowRecipe.recipes[0].servings = 0.2;
+	assert.equal(backend.validateAppState(lowRecipe), null);
 
 	const fractionalMeal = data.createInitialState();
 	fractionalMeal.meals[0].servings = 1.5;
-	assert.equal(backend.validateAppState(fractionalMeal), null);
+	assert.ok(backend.validateAppState(fractionalMeal));
+
+	const lowMeal = data.createInitialState();
+	lowMeal.meals[0].servings = 0.2;
+	assert.equal(backend.validateAppState(lowMeal), null);
 
 	const registered = await backend.registerUser(
 		'ratings-route-user',
