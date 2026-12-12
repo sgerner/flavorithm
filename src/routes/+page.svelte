@@ -266,6 +266,7 @@
 		formatRangeScopeKey,
 		formatShoppingExportText,
 		gatePantryIntake,
+		groupPantryByCategory,
 		hasSampleData,
 		indexUsablePantry,
 		listPantryCategories,
@@ -3739,7 +3740,13 @@
 			currentCalendarNow()
 		)
 	);
-	let visiblePantry = $derived(sortPantryItems(filteredPantry, pantrySort));
+	let shouldGroupPantry = $derived(pantrySort === 'category' && pantryCategory === 'all');
+	let groupedPantry = $derived(shouldGroupPantry ? groupPantryByCategory(filteredPantry) : []);
+	let visiblePantry = $derived(
+		shouldGroupPantry
+			? groupedPantry.flatMap((group) => group.items)
+			: sortPantryItems(filteredPantry, pantrySort)
+	);
 	let pantryCategories = $derived(listPantryCategories(kitchen.pantry, pantryCategory));
 	function togglePantryCategorySection(key: string) {
 		if (collapsedPantryCategories[key]) {
@@ -3841,15 +3848,7 @@
 		if (restoreFocus && !visiblePantry.length) announcePantryFilter();
 		notifyRetiredCustomized(retired);
 		if (!restoreFocus) return true;
-		const survivingIds = sortPantryItems(
-			filterPantryItems(nextPantry, {
-				query: pantryQuery,
-				category: pantryCategory,
-				expiry: pantryFilter,
-				stock: pantryStock
-			}),
-			pantrySort
-		).map((entry) => entry.id);
+		const survivingIds = visiblePantry.map((entry) => entry.id);
 		if (!survivingIds.length) announcePantryFilter();
 		const nextRowId = resolveNextSurvivingRowId(previousIds, editedId, survivingIds);
 		await focusPantryEditButton(nextRowId);
@@ -3885,19 +3884,7 @@
 		}
 		const retired = refreshActiveScopes(preEditMealScopes, preEditRecipeIds);
 		notifyRetiredCustomized(retired);
-		const survivingIds = sortPantryItems(
-			filterPantryItems(
-				nextPantry,
-				{
-					query: pantryQuery,
-					category: pantryCategory,
-					expiry: pantryFilter,
-					stock: pantryStock
-				},
-				now
-			),
-			pantrySort
-		).map((entry) => entry.id);
+		const survivingIds = visiblePantry.map((entry) => entry.id);
 		if (!survivingIds.length) announcePantryFilter();
 		const nextRowId = resolveNextSurvivingRowId(previousIds, item.id, survivingIds);
 		await focusPantryEditButton(nextRowId, focusKind);
@@ -11006,15 +10993,7 @@
 		});
 		if (!applied) return;
 		if (page === 'pantry') {
-			const survivingIds = sortPantryItems(
-				filterPantryItems(kitchen.pantry, {
-					query: pantryQuery,
-					category: pantryCategory,
-					expiry: pantryFilter,
-					stock: pantryStock
-				}),
-				pantrySort
-			).map((entry) => entry.id);
+			const survivingIds = visiblePantry.map((entry) => entry.id);
 			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
 			await tick();
 			const doc = activeFocusDoc();
@@ -11066,19 +11045,7 @@
 		});
 		if (!applied) return;
 		if (page === 'pantry') {
-			const survivingIds = sortPantryItems(
-				filterPantryItems(
-					kitchen.pantry,
-					{
-						query: pantryQuery,
-						category: pantryCategory,
-						expiry: pantryFilter,
-						stock: pantryStock
-					},
-					now
-				),
-				pantrySort
-			).map((entry) => entry.id);
+			const survivingIds = visiblePantry.map((entry) => entry.id);
 			if (!survivingIds.length) announcePantryFilter();
 			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
 			await tick();
@@ -11121,19 +11088,7 @@
 		});
 		if (!applied) return;
 		if (page === 'pantry') {
-			const survivingIds = sortPantryItems(
-				filterPantryItems(
-					kitchen.pantry,
-					{
-						query: pantryQuery,
-						category: pantryCategory,
-						expiry: pantryFilter,
-						stock: pantryStock
-					},
-					now
-				),
-				pantrySort
-			).map((entry) => entry.id);
+			const survivingIds = visiblePantry.map((entry) => entry.id);
 			if (!survivingIds.length) announcePantryFilter();
 			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
 			await tick();
@@ -15370,6 +15325,10 @@
 						bind:collapsedPantryCategories
 						bind:pantryCategoryTabs
 						bind:pantryCategoryOverflow
+						{filteredPantry}
+						{groupedPantry}
+						{visiblePantry}
+						{pantryCategories}
 						{hasSampleRecords}
 						{scanBusy}
 						{busy}
