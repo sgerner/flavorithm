@@ -352,6 +352,7 @@ export function validatePassword(
 export function validatePantryDraft(draft: {
 	name: string;
 	quantity: number | string | null | undefined;
+	minQuantity?: number | string | null | undefined;
 	unit: string;
 	category: string;
 	expires: string;
@@ -359,6 +360,11 @@ export function validatePantryDraft(draft: {
 	const name = draft.name.trim();
 	const quantity =
 		draft.quantity == null || String(draft.quantity).trim() === '' ? 0 : Number(draft.quantity);
+	const hasMinQuantity =
+		draft.minQuantity !== null &&
+		draft.minQuantity !== undefined &&
+		!(typeof draft.minQuantity === 'string' && draft.minQuantity.trim() === '');
+	const minQuantity = hasMinQuantity ? Number(draft.minQuantity) : undefined;
 	const expiry = draft.expires.trim();
 	const parsedExpiry = new Date(`${expiry}T00:00:00Z`);
 	return {
@@ -370,6 +376,14 @@ export function validatePantryDraft(draft: {
 		quantity:
 			!Number.isFinite(quantity) || quantity < 0 || quantity > MAX_INGREDIENT_QUANTITY
 				? 'Enter an amount from 0 to 1,000,000.'
+				: '',
+		minQuantity:
+			hasMinQuantity &&
+			(minQuantity === undefined ||
+				!Number.isFinite(minQuantity) ||
+				minQuantity <= 0 ||
+				minQuantity > MAX_INGREDIENT_QUANTITY)
+				? 'Enter a minimum stock greater than 0 up to 1,000,000.'
 				: '',
 		unit: draft.unit.trim().length > 40 ? 'Use 40 characters or fewer.' : '',
 		category: draft.category.trim().length > 100 ? 'Use 100 characters or fewer.' : '',

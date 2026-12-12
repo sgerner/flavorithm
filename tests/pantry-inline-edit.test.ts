@@ -63,6 +63,7 @@ const hookedPageSource = injectScriptHook(
 		removePantryItem,
 		clearDepletedPantryItems,
 		restockExpiredPantryItemsHandler,
+		restockLowStockPantryItemsHandler,
 		discardExpiredPantryItemsHandler,
 		get toast() { return statusStore.state.toast; },
 		shoppingFor,
@@ -104,6 +105,7 @@ type PantryTestApi = {
 	removePantryItem: (item: AppState['pantry'][number]) => void;
 	clearDepletedPantryItems: () => void;
 	restockExpiredPantryItemsHandler: (selectedIds?: string[]) => Promise<void>;
+	restockLowStockPantryItemsHandler: (selectedIds?: string[]) => Promise<void>;
 	discardExpiredPantryItemsHandler: (selectedIds?: string[]) => Promise<void>;
 	readonly toast: { message: string; undo?: () => void } | null;
 	shoppingFor: (
@@ -1020,6 +1022,225 @@ test('stepping or toggling an expired pantry item to zero removes it from expire
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('low-stock pantry restock handler adds exact shortage, keeps pantry lots intact, and supports undo', async () => {
+	const harness = createPantryHarness();
+	try {
+		const { api } = harness;
+		const base = dataMod.createNewUserState();
+		base.pantry = [
+			{
+				id: 'oil-low',
+				name: 'Olive oil',
+				quantity: 200,
+				minQuantity: 500,
+				unit: 'ml',
+				category: 'Oils & condiments'
+			},
+			{
+				id: 'beans-low',
+				name: 'Chickpeas',
+				quantity: 1,
+				minQuantity: 3,
+				unit: 'can',
+				category: 'Canned goods'
+			},
+			{
+				id: 'milk-expired',
+				name: 'Whole milk',
+				quantity: 100,
+				minQuantity: 500,
+				unit: 'ml',
+				category: 'Dairy & eggs',
+				expires: '2020-01-01'
+			}
+		];
+		api.kitchen = base;
+		api.page = 'pantry';
+
+		// 1. Single-row Restock adds 300 ml shortage and leaves 200 ml in pantry
+		await api.restockLowStockPantryItemsHandler(['oil-low']);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'oil-low')?.quantity, 200);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'oil-low')?.minQuantity, 500);
+		assert.equal(
+			api.kitchen.shopping.some(
+				(item) => item.name === 'Olive oil' && item.quantity === 300 && item.unit === 'ml'
+			),
+			true
+		);
+		assert.match(api.toast?.message ?? '', /Olive oil added to your shopping list/);
+
+		// 2. Undo removes added shopping row and keeps pantry untouched
+		api.toast?.undo?.();
+		assert.equal(api.kitchen.shopping.length, 0);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'oil-low')?.quantity, 200);
+
+		// 3. Bulk Restock low stock adds both non-expired low-stock staples and skips expired milk
+		await api.restockLowStockPantryItemsHandler();
+		assert.equal(api.kitchen.pantry.length, 3);
+		assert.equal(api.kitchen.shopping.length, 2);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.name === 'Olive oil' && item.quantity === 300),
+			true
+		);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.name === 'Chickpeas' && item.quantity === 2),
+			true
+		);
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.name === 'Whole milk'),
+			false
+		);
+		assert.match(api.toast?.message ?? '', /2 low-stock items added to your shopping list/);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('PantryView SSR renders Min stock inline input, Low stock badge, filter tab, summary count, and Restock controls', () => {
+	const ToggleButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ToggleButton.svelte'),
+			'src/lib/components/ToggleButton.svelte'
+		),
+		{ '#lib/focus.ts': focusMod },
+		{},
+		'ToggleButton.svelte'
+	);
+	const DisclosureButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/DisclosureButton.svelte'),
+			'src/lib/components/DisclosureButton.svelte'
+		),
+		{},
+		{},
+		'DisclosureButton.svelte'
+	);
+	const PantryViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/PantryView.svelte'),
+			'src/lib/components/PantryView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/kitchen-workflows.ts': workflowsMod,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/recipe-collection.ts': recipeCollectionMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer),
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer)
+		},
+		{},
+		'PantryView.svelte'
+	);
+
+	const now = new Date(2026, 11, 8, 12);
+	const pantry = [
+		{
+			id: 'oil-1',
+			name: 'Olive oil',
+			quantity: 200,
+			minQuantity: 500,
+			unit: 'ml',
+			category: 'Oils & condiments'
+		},
+		{
+			id: 'beans-1',
+			name: 'Chickpeas',
+			quantity: 1,
+			minQuantity: 3,
+			unit: 'can',
+			category: 'Canned goods'
+		},
+		{
+			id: 'exp-1',
+			name: 'Greek yogurt',
+			quantity: 1,
+			minQuantity: 2,
+			unit: 'tub',
+			category: 'Dairy & eggs',
+			expires: '2026-12-03'
+		}
+	];
+	const baseProps = {
+		pantry,
+		now,
+		hasSampleRecords: false,
+		scanBusy: false,
+		busy: false,
+		voiceBusy: false,
+		onAddIngredients: () => {},
+		onRestock: () => {},
+		onRestockLowStock: () => {},
+		onRestockExpired: () => {},
+		onDiscardExpired: () => {},
+		onRemoveItem: () => {},
+		onClearDepleted: () => {},
+		onResetFilters: () => {},
+		onFreshKitchen: () => {},
+		onScanClick: () => {},
+		onDictate: () => {},
+		onCancelScan: () => {},
+		onUseFirst: () => {},
+		onCookFromPantry: () => {},
+		onStartEdit: () => {},
+		onSaveEdit: () => {},
+		onCancelEdit: () => {},
+		onAdjustQuantity: () => {},
+		onToggleStock: () => {}
+	};
+
+	const overviewHtml = render(PantryViewServer, { props: baseProps }).body;
+	// Summary shows 2 low stock (excluding expired Greek yogurt) and bulk Restock low stock button
+	assert.match(overviewHtml, /<b>2<\/b> low stock/);
+	assert.match(
+		overviewHtml,
+		/class="text-button restock-low-stock[^"]*"[^>]*>.*Restock low stock/s
+	);
+	// Filter tab shows Low stock 2
+	assert.match(overviewHtml, /Low stock.*2/s);
+	// Low-stock rows show Low stock badge and row Restock button
+	assert.match(overviewHtml, /class="expiry-badge low-stock">Low stock<\/small>/);
+	assert.match(
+		overviewHtml,
+		/data-pantry-restock="oil-1"[^>]*aria-label="Restock Olive oil, 200 ml"/
+	);
+	// Expired row retains Discard & restock
+	assert.match(
+		overviewHtml,
+		/data-pantry-restock="exp-1"[^>]*aria-label="Discard &amp; restock Greek yogurt, expires 2026-12-03"/
+	);
+
+	// Inline editor renders Min stock input and validation error for invalid threshold
+	const editingHtml = render(PantryViewServer, {
+		props: {
+			...baseProps,
+			pantryDraft: {
+				id: 'oil-1',
+				name: 'Olive oil',
+				quantity: 200,
+				minQuantity: 0,
+				unit: 'ml',
+				category: 'Oils & condiments',
+				expires: ''
+			},
+			pantryEditSubmitted: true
+		}
+	}).body;
+	assert.match(editingHtml, /for="pantry-min-stock-oil-1"[^>]*><span>Min stock<\/span>/);
+	assert.match(editingHtml, /id="pantry-min-stock-oil-1"[^>]*aria-invalid="true"/);
+	assert.match(
+		editingHtml,
+		/id="pantry-min-stock-oil-1-error"[^>]*>Enter a minimum stock greater than 0 up to 1,000,000\./
+	);
 });
 
 test('pantry stepper and stock toggle run a single grouping pass when grouped by category', async () => {

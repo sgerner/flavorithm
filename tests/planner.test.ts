@@ -5037,6 +5037,7 @@ test('+page.svelte pantry grouping, sorting, stock filters, and collapse control
 		assert.deepEqual(workflowsMod.summarizePantryStock(api.kitchen.pantry), {
 			total: 4,
 			inStock: 3,
+			lowStock: 0,
 			depleted: 1
 		});
 		assert.deepEqual(
@@ -6556,6 +6557,7 @@ test('+page.svelte formats shopping rows and exports while allowing 0.005 tsp an
 		assert.deepEqual(workflowsMod.summarizePantryStock(api.kitchen.pantry), {
 			total: 2,
 			inStock: 1,
+			lowStock: 0,
 			depleted: 1
 		});
 	} finally {

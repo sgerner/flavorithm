@@ -3966,6 +3966,8 @@ function reconcileMealPantryDeductions(
 					) {
 						if (creditingPost.category) recreated.category = creditingPost.category;
 						if (creditingPost.expires !== undefined) recreated.expires = creditingPost.expires;
+						if (creditingPost.minQuantity !== undefined)
+							recreated.minQuantity = creditingPost.minQuantity;
 					}
 				}
 			} else if (

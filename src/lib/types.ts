@@ -9,6 +9,7 @@ export type Ingredient = {
 	expires?: string;
 	sample?: boolean;
 	restockQuantity?: number;
+	minQuantity?: number;
 };
 export type RecipeIngredient = {
 	name: string;

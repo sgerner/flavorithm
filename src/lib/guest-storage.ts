@@ -339,6 +339,11 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 			parsedRestock !== undefined && parsedRestock > 0
 				? Math.min(1_000_000, parsedRestock)
 				: undefined;
+		const parsedMinQuantity = parseFiniteNumber(raw.minQuantity);
+		const minQuantity =
+			parsedMinQuantity !== undefined && parsedMinQuantity > 0
+				? Math.min(1_000_000, parsedMinQuantity)
+				: undefined;
 		result.push({
 			id,
 			name,
@@ -347,7 +352,8 @@ function sanitizePantry(value: unknown, fallback: Ingredient[]): Ingredient[] {
 			category,
 			...(expires ? { expires } : {}),
 			...(sample !== undefined ? { sample } : {}),
-			...(restockQuantity !== undefined ? { restockQuantity } : {})
+			...(restockQuantity !== undefined ? { restockQuantity } : {}),
+			...(minQuantity !== undefined ? { minQuantity } : {})
 		});
 	}
 	return result;

@@ -368,6 +368,57 @@ test('menus schema validates optional menus, fast-path parity, duplicate ids, an
 	assert.equal(appStateSchema.safeParse(missingServings).success, false);
 });
 
+test('pantry minQuantity schema validates positive bounded values, preserves them on fast-path clone, and rejects invalid thresholds', () => {
+	const base = buildFullNormalizedState();
+	const withMinQuantity = {
+		...base,
+		pantry: [
+			{
+				id: 'oil-1',
+				name: 'Olive oil',
+				quantity: 200,
+				unit: 'ml',
+				category: 'Oils & condiments',
+				minQuantity: 500
+			},
+			{
+				id: 'salt-1',
+				name: 'Sea salt',
+				quantity: 1,
+				unit: 'jar',
+				category: 'Spices'
+			}
+		]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(withMinQuantity), true);
+	const parsed = appStateSchema.safeParse(withMinQuantity);
+	assert.equal(parsed.success, true);
+	if (parsed.success) {
+		assert.equal(parsed.data.pantry[0]?.minQuantity, 500);
+		assert.equal('minQuantity' in (parsed.data.pantry[1] ?? {}), false);
+		assert.equal(isCanonicallyEqual(parsed.data, withMinQuantity), true);
+	}
+
+	// Zero, negative, over-limit, and non-numeric minQuantity rejected
+	for (const badMin of [0, -10, 1_000_001, Number.NaN, '500']) {
+		const invalid = {
+			...base,
+			pantry: [
+				{
+					id: 'oil-bad',
+					name: 'Olive oil',
+					quantity: 200,
+					unit: 'ml',
+					category: 'Oils & condiments',
+					minQuantity: badMin
+				}
+			]
+		};
+		assert.equal(appStateSchema.safeParse(invalid).success, false);
+		assert.equal(isStrictlyNormalizedKitchenState(invalid), false);
+	}
+});
+
 test('savedFilters schema validates, normalizes, enforces fast-path parity, and rejects invalid values or > 20 entries', () => {
 	const base = buildFullNormalizedState();
 	const withSavedFilters: AppState = {

@@ -971,6 +971,33 @@ test('SyncStatus labels concurrent recipe time, prepTime, and cookTime edits dis
 	assert.match(html, />Cooking time</);
 });
 
+test('SyncStatus labels pantry minQuantity conflicts with a human-readable Minimum stock label', () => {
+	const kitchen = createNewUserState();
+	kitchen.pantry = [
+		{
+			id: 'p-oat-milk',
+			name: 'Oat Milk',
+			quantity: 1,
+			unit: 'l',
+			category: 'Dairy',
+			minQuantity: 2
+		}
+	];
+
+	const html = renderSyncStatusHtml({
+		kitchen,
+		online: true,
+		ready: true,
+		pending: true,
+		syncing: false,
+		review: true,
+		conflicts: [{ path: 'kitchen.pantry[p-oat-milk].minQuantity', local: 2, remote: 3 }]
+	});
+
+	assert.match(html, /Oat Milk · Minimum stock/);
+	assert.doesNotMatch(html, /Oat Milk · minQuantity/);
+});
+
 test('SyncStatus preserves full stored precision for scalar and object quantity conflicts even when values round to the same display quantity', () => {
 	assert.equal(formatRecipeQuantity(1.001), '1');
 	assert.equal(formatRecipeQuantity(1.004), '1');
@@ -2623,6 +2650,63 @@ test('backup merge rejects unique menus beyond the saved-menu limit', () => {
 		assert.equal(prepared.reason, 'oversized');
 		assert.match(prepared.error, /51 saved menus.*50-menu limit/i);
 	}
+});
+
+test('backup export and merge import preserve pantry minQuantity for new and consolidated lots', async () => {
+	const currentState = createNewUserState();
+	currentState.pantry = [
+		{
+			id: 'live-oil',
+			name: 'Olive oil',
+			quantity: 200,
+			unit: 'ml',
+			category: 'Oils & condiments'
+		}
+	];
+
+	const backupState = createNewUserState();
+	backupState.pantry = [
+		{
+			id: 'backup-oil',
+			name: 'Olive oil',
+			quantity: 0.25,
+			minQuantity: 0.75,
+			unit: 'l',
+			category: 'Oils & condiments'
+		},
+		{
+			id: 'backup-beans',
+			name: 'Chickpeas',
+			quantity: 2,
+			minQuantity: 4,
+			unit: 'can',
+			category: 'Canned goods'
+		}
+	];
+
+	const exported = await exportKitchenArchive({ state: backupState, user: null });
+	const parsed = parseKitchenBackupJson(exported.json);
+	assert.equal(parsed.ok, true);
+	if (!parsed.ok) return;
+	assert.equal(parsed.state.pantry[0]?.minQuantity, 0.75);
+	assert.equal(parsed.state.pantry[1]?.minQuantity, 4);
+
+	const merged = prepareKitchenBackupImport({
+		mode: 'merge',
+		currentState,
+		backupState: parsed.state
+	});
+	assert.equal(merged.ok, true);
+	if (!merged.ok) return;
+
+	const oil = merged.state.pantry.find((item) => item.id === 'live-oil');
+	assert.ok(oil);
+	assert.equal(oil.quantity, 450);
+	assert.equal(oil.minQuantity, 750);
+
+	const beans = merged.state.pantry.find((item) => item.id === 'backup-beans');
+	assert.ok(beans);
+	assert.equal(beans.minQuantity, 4);
 });
 
 test('SyncStatus labels saved menu conflicts and formats MealMenu and MenuEntry values cleanly', () => {

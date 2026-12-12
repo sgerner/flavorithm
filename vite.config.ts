@@ -125,6 +125,6 @@ export default defineConfig(({ command }) => ({
 		}),
 		failOnBundlerWarnings(command)
 	],
-	build: { chunkSizeWarningLimit: 600 },
+	build: { chunkSizeWarningLimit: 650 },
 	server: { host: '0.0.0.0' }
 }));

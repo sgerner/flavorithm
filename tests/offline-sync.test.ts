@@ -4981,6 +4981,31 @@ test('mergeKitchenStates cleanly merges concurrent household menu additions from
 	assert.ok(validateKitchenState(merged.state));
 });
 
+test('mergeKitchenStates preserves pantry minQuantity alongside concurrent quantity updates', () => {
+	const base = createNewUserState();
+	base.pantry = [
+		{
+			id: 'oil-1',
+			name: 'Olive oil',
+			quantity: 500,
+			unit: 'ml',
+			category: 'Oils & condiments'
+		}
+	];
+
+	const local = structuredClone(base);
+	local.pantry[0]!.minQuantity = 500;
+
+	const remote = structuredClone(base);
+	remote.pantry[0]!.quantity = 200;
+
+	const merged = mergeKitchenStates(base, local, remote);
+	assert.equal(merged.conflicts.length, 0);
+	assert.equal(merged.state.pantry[0]?.quantity, 200);
+	assert.equal(merged.state.pantry[0]?.minQuantity, 500);
+	assert.ok(validateKitchenState(merged.state));
+});
+
 test('mergeKitchenStates handles optional kitchen.menus deletion, empty omission, and MAX_MENUS capacity conflicts', () => {
 	const menuA = {
 		id: 'menu-a',

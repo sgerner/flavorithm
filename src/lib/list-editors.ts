@@ -78,6 +78,7 @@ export function buildPantryStockOptions(summary: PantryStockSummary): PantryStoc
 	return [
 		{ id: 'all', label: 'All stock', count: summary.total },
 		{ id: 'in-stock', label: 'In stock', count: summary.inStock },
+		{ id: 'low-stock', label: 'Low stock', count: summary.lowStock },
 		{ id: 'out-of-stock', label: 'Out of stock', count: summary.depleted }
 	];
 }
@@ -101,6 +102,7 @@ export function createPantryDraft(item: Ingredient): PantryDraft {
 		name: item.name,
 		fallbackQuantity: item.quantity,
 		quantity: item.quantity,
+		minQuantity: item.minQuantity ?? null,
 		unit: item.unit,
 		category: item.category.trim() || 'Pantry',
 		expires: item.expires ?? ''
@@ -125,6 +127,7 @@ export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDra
 		const changed =
 			item.name !== resolvedName ||
 			item.quantity !== normalized.quantity ||
+			item.minQuantity !== normalized.minQuantity ||
 			item.unit !== normalized.unit ||
 			currentCategory !== normalized.category ||
 			currentExpires !== normalized.expires;
@@ -143,6 +146,8 @@ export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDra
 		};
 		if (normalized.expires) updated.expires = normalized.expires;
 		else delete updated.expires;
+		if (normalized.minQuantity !== undefined) updated.minQuantity = normalized.minQuantity;
+		else delete updated.minQuantity;
 		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
 		else delete updated.restockQuantity;
 		return updated;

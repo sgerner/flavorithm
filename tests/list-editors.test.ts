@@ -1374,3 +1374,83 @@ test('pantryFocusSelectors supports dec, inc, and stock-toggle and PantryView SS
 		/data-pantry-stock-toggle="eggs-out"[^>]*aria-pressed="false"[^>]*aria-label="Out of stock Eggs, 0 dozen"[^>]*>Out of stock<\/button>/
 	);
 });
+
+test('buildPantryStockOptions includes Low stock and createPantryDraft/applyPantryDraft/validatePantryDraft manage minQuantity', () => {
+	assert.deepEqual(
+		listEditorsMod.buildPantryStockOptions({ total: 5, inStock: 4, lowStock: 2, depleted: 1 }),
+		[
+			{ id: 'all', label: 'All stock', count: 5 },
+			{ id: 'in-stock', label: 'In stock', count: 4 },
+			{ id: 'low-stock', label: 'Low stock', count: 2 },
+			{ id: 'out-of-stock', label: 'Out of stock', count: 1 }
+		]
+	);
+
+	const baseItem = {
+		id: 'oil-1',
+		name: 'Olive oil',
+		quantity: 200,
+		unit: 'ml',
+		category: 'Oils & condiments'
+	};
+	const initialDraft = listEditorsMod.createPantryDraft(baseItem);
+	assert.equal(initialDraft.minQuantity, null);
+
+	// Setting a valid minQuantity saves it on the pantry item
+	const withMin = listEditorsMod.applyPantryDraft([baseItem], {
+		...initialDraft,
+		minQuantity: '500'
+	});
+	assert.equal(withMin[0]?.minQuantity, 500);
+
+	// Clearing minQuantity omits the property completely
+	const clearedDraft = listEditorsMod.createPantryDraft(withMin[0]!);
+	assert.equal(clearedDraft.minQuantity, 500);
+	const cleared = listEditorsMod.applyPantryDraft(withMin, {
+		...clearedDraft,
+		minQuantity: ''
+	});
+	assert.equal('minQuantity' in (cleared[0] ?? {}), false);
+
+	// Validation allows blank and positive values up to 1,000,000, rejects <= 0 or > 1,000,000
+	assert.equal(
+		formValidationMod.validatePantryDraft({
+			...initialDraft,
+			name: 'Olive oil',
+			minQuantity: ''
+		}).minQuantity,
+		''
+	);
+	assert.equal(
+		formValidationMod.validatePantryDraft({
+			...initialDraft,
+			name: 'Olive oil',
+			minQuantity: 500
+		}).minQuantity,
+		''
+	);
+	assert.match(
+		formValidationMod.validatePantryDraft({
+			...initialDraft,
+			name: 'Olive oil',
+			minQuantity: 0
+		}).minQuantity,
+		/greater than 0/
+	);
+	assert.match(
+		formValidationMod.validatePantryDraft({
+			...initialDraft,
+			name: 'Olive oil',
+			minQuantity: -5
+		}).minQuantity,
+		/greater than 0/
+	);
+	assert.match(
+		formValidationMod.validatePantryDraft({
+			...initialDraft,
+			name: 'Olive oil',
+			minQuantity: 1_000_001
+		}).minQuantity,
+		/1,000,000/
+	);
+});
