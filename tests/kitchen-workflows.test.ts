@@ -19,6 +19,7 @@ import {
 } from '../src/lib/discovery.ts';
 import {
 	buildShoppingList,
+	indexUsablePantry,
 	normalizeName as normalizeDomainName,
 	parseIngredientLines,
 	unitInfo as domainUnitInfo
@@ -13194,6 +13195,418 @@ test('deleteRecipes removes multiple recipes, meals, ratings, recipe shopping sc
 	assert.deepEqual(result.state.dismissedShopping, {
 		'recipe:pasta': { 'grains|spaghetti|g': true }
 	});
+});
+
+test('rankPantryRecipes deduplicates pantryScores when matchIndex === pantryIndex and reuses cached lookup maps with bit-for-bit parity', () => {
+	const now = new Date('2026-10-22T12:00:00Z');
+	const prefs = preferences({
+		cuisines: ['Italian', 'Mediterranean'],
+		complexity: 'Easy',
+		diet: 'vegetarian',
+		allergies: 'peanuts'
+	});
+	const pantryItems = [
+		pantry('lentils', 2, 'cup', '2026-10-23'),
+		pantry('spinach', 3, 'cup', '2026-10-24'),
+		pantry('olive oil', 4, 'tbsp')
+	];
+	const priorityItems = [pantryItems[1]];
+	const candidates = [
+		recipe({
+			id: 'rec-lentil-soup',
+			title: 'Lentil Soup',
+			cuisine: 'Mediterranean',
+			difficulty: 'Easy',
+			rating: 5,
+			tags: ['vegetarian', 'weeknight'],
+			ingredients: [
+				{ name: 'lentils', quantity: 1, unit: 'cup' },
+				{ name: 'olive oil', quantity: 1, unit: 'tbsp' }
+			]
+		}),
+		recipe({
+			id: 'rec-spinach-pasta',
+			title: 'Spinach Pasta',
+			cuisine: 'Italian',
+			difficulty: 'Easy',
+			rating: 4,
+			tags: ['quick'],
+			ingredients: [{ name: 'spinach', quantity: 2, unit: 'cup' }]
+		}),
+		recipe({
+			id: 'rec-peanut-spinach',
+			title: 'Peanut Spinach Bowl',
+			cuisine: 'Thai',
+			difficulty: 'Moderate',
+			tags: ['spicy'],
+			ingredients: [
+				{ name: 'spinach', quantity: 1, unit: 'cup' },
+				{ name: 'peanuts', quantity: 2, unit: 'tbsp' }
+			]
+		}),
+		recipe({
+			id: 'rec-unmatched',
+			title: 'Mushroom Risotto',
+			cuisine: 'Italian',
+			difficulty: 'Moderate',
+			tags: ['comfort'],
+			ingredients: [{ name: 'arborio rice', quantity: 1, unit: 'cup' }]
+		})
+	];
+
+	function createCountingIndex(source: ReturnType<typeof indexUsablePantry>) {
+		let getCalls = 0;
+		const counting = new Map(source);
+		const origGet = counting.get.bind(counting);
+		counting.get = (key: string) => {
+			getCalls += 1;
+			return origGet(key);
+		};
+		return {
+			index: counting,
+			getCalls: () => getCalls,
+			reset: () => {
+				getCalls = 0;
+			}
+		};
+	}
+
+	const basePantryIndex = indexUsablePantry(pantryItems, now);
+	const basePriorityIndex = indexUsablePantry(priorityItems, now);
+
+	// 1. When matchIndex === pantryIndex without cached maps, rankPantryRecipes invokes matchRecipePantry once per recipe (not twice).
+	const singleRecipe = [candidates[1]]; // 1 ingredient: spinach
+	const singleCounter = createCountingIndex(basePantryIndex);
+	rankPantryRecipes(singleRecipe, pantryItems, prefs, undefined, now, {
+		pantryIndex: singleCounter.index,
+		matchIndex: singleCounter.index
+	});
+	assert.equal(singleCounter.getCalls(), 1);
+
+	// 2. When pantryMatches and targetMatches are supplied, rankPantryRecipes and rankRecipes do zero pantry lookups.
+	const pantryMatches = new Map(
+		candidates.map((item) => [item.id, matchRecipePantry(item, basePantryIndex, now)])
+	);
+	const priorityMatches = new Map(
+		candidates.map((item) => [item.id, matchRecipePantry(item, basePriorityIndex, now)])
+	);
+	const compiled = discoveryMod.compileConflictPreferences(prefs);
+	const conflictReports = new Map(
+		candidates.map((item) => [
+			item.id,
+			discoveryMod.evaluateRecipeConflictsWithCompiled(item, compiled)
+		])
+	);
+
+	const pantryCounter = createCountingIndex(basePantryIndex);
+	const priorityCounter = createCountingIndex(basePriorityIndex);
+
+	const uncachedPantry = rankPantryRecipes(candidates, pantryItems, prefs, undefined, now, {
+		pantryIndex: basePantryIndex,
+		matchIndex: basePantryIndex
+	});
+	const cachedPantry = rankPantryRecipes(candidates, pantryItems, prefs, undefined, now, {
+		pantryIndex: pantryCounter.index,
+		matchIndex: pantryCounter.index,
+		pantryMatches,
+		targetMatches: pantryMatches,
+		conflictReports
+	});
+	assert.equal(pantryCounter.getCalls(), 0);
+	assert.deepEqual(
+		cachedPantry.map((item) => item.id),
+		uncachedPantry.map((item) => item.id)
+	);
+
+	const uncachedPriority = rankPantryRecipes(candidates, pantryItems, prefs, priorityItems, now, {
+		pantryIndex: basePantryIndex,
+		matchIndex: basePriorityIndex
+	});
+	const cachedPriority = rankPantryRecipes(candidates, pantryItems, prefs, priorityItems, now, {
+		pantryIndex: pantryCounter.index,
+		matchIndex: priorityCounter.index,
+		pantryMatches,
+		targetMatches: priorityMatches,
+		conflictReports
+	});
+	assert.equal(pantryCounter.getCalls(), 0);
+	assert.equal(priorityCounter.getCalls(), 0);
+	assert.deepEqual(
+		cachedPriority.map((item) => item.id),
+		uncachedPriority.map((item) => item.id)
+	);
+
+	for (const includeConflicts of [false, true]) {
+		pantryCounter.reset();
+		const uncachedRanked = rankRecipes(candidates, pantryItems, prefs, now, {
+			includeConflicts,
+			pantryIndex: basePantryIndex
+		});
+		const cachedRanked = rankRecipes(candidates, pantryItems, prefs, now, {
+			includeConflicts,
+			pantryIndex: pantryCounter.index,
+			pantryMatches,
+			conflictReports
+		});
+		assert.equal(pantryCounter.getCalls(), 0);
+		assert.deepEqual(
+			cachedRanked.map((item) => item.id),
+			uncachedRanked.map((item) => item.id)
+		);
+	}
+});
+
+test('clearWeekPlannedMeals removes uncompleted scheduled meals and notes, preserves cooked and Unscheduled entries, reconciles shopping scopes, and handles invalid or empty ranges', () => {
+	const now = new Date('2026-11-30T12:00:00.000Z');
+	const pasta = recipe({
+		id: 'pasta',
+		title: 'Lemon Pasta',
+		servings: 2,
+		ingredients: [{ name: 'spaghetti', quantity: 200, unit: 'g' }]
+	});
+	const tacos = recipe({
+		id: 'tacos',
+		title: 'Black Bean Tacos',
+		servings: 2,
+		ingredients: [{ name: 'black beans', quantity: 1, unit: 'can' }]
+	});
+
+	let current = state({
+		recipes: [pasta, tacos],
+		pantry: [],
+		meals: [
+			{
+				id: 'm-mon-pasta',
+				date: '2026-11-30',
+				slot: 'Dinner',
+				recipeId: 'pasta',
+				servings: 2
+			},
+			{
+				id: 'm-wed-note',
+				date: '2026-12-02',
+				slot: 'Lunch',
+				note: 'Leftovers'
+			},
+			{
+				id: 'm-thu-cooked',
+				date: '2026-12-03',
+				slot: 'Dinner',
+				recipeId: 'tacos',
+				servings: 2,
+				completedAt: '2026-12-03T19:00:00.000Z'
+			},
+			{
+				id: 'm-fri-unscheduled',
+				date: '2026-12-04',
+				slot: 'Unscheduled',
+				recipeId: 'tacos',
+				servings: 2,
+				completedAt: '2026-12-04T15:00:00.000Z'
+			},
+			{
+				id: 'm-next-week',
+				date: '2026-12-07',
+				slot: 'Dinner',
+				recipeId: 'tacos',
+				servings: 2
+			}
+		],
+		shopping: []
+	});
+
+	current = workflowsMod.shopMealPlanScope(current, 'week:2026-11-30', now).state;
+	assert.equal(
+		current.shopping.some((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'spaghetti'),
+		true
+	);
+
+	// Reject non-Monday weekStart and mismatched weekEnd
+	assert.equal(
+		workflowsMod.clearWeekPlannedMeals(current, { weekStart: '2026-12-01' }, now).status,
+		'invalid-week'
+	);
+	assert.equal(
+		workflowsMod.clearWeekPlannedMeals(
+			current,
+			{ weekStart: '2026-11-30', weekEnd: '2026-12-05' },
+			now
+		).status,
+		'invalid-week'
+	);
+
+	const cleared = workflowsMod.clearWeekPlannedMeals(
+		current,
+		{ weekStart: '2026-11-30', weekEnd: '2026-12-06' },
+		now
+	);
+	assert.equal(cleared.status, 'cleared');
+	assert.equal(cleared.removedCount, 2);
+	assert.equal(cleared.removedMealCount, 1);
+	assert.equal(cleared.removedNoteCount, 1);
+	assert.deepEqual(cleared.mutatedDates, ['2026-11-30', '2026-12-02']);
+	assert.deepEqual(
+		cleared.state.meals.map((meal) => meal.id),
+		['m-thu-cooked', 'm-fri-unscheduled', 'm-next-week']
+	);
+
+	// Active week scope retired its removed spaghetti item
+	assert.equal(
+		cleared.state.shopping.some((i) => i.sourceKey === 'week:2026-11-30'),
+		false
+	);
+
+	// Also reconciles active custom range:* scopes covering both this week and next week
+	const withRange = workflowsMod.shopMealPlanScope(
+		{ ...current, shopping: [] },
+		'range:2026-11-30..2026-12-07',
+		now
+	).state;
+	assert.equal(
+		withRange.shopping.some(
+			(i) => i.sourceKey === 'range:2026-11-30..2026-12-07' && i.name === 'spaghetti'
+		),
+		true
+	);
+	const clearedRange = workflowsMod.clearWeekPlannedMeals(
+		withRange,
+		{ weekStart: '2026-11-30', weekEnd: '2026-12-06' },
+		now
+	);
+	assert.equal(clearedRange.status, 'cleared');
+	assert.equal(
+		clearedRange.state.shopping.some(
+			(i) => i.sourceKey === 'range:2026-11-30..2026-12-07' && i.name === 'spaghetti'
+		),
+		false
+	);
+	assert.equal(
+		clearedRange.state.shopping.some(
+			(i) => i.sourceKey === 'range:2026-11-30..2026-12-07' && i.name === 'black beans'
+		),
+		true
+	);
+
+	// Re-clearing a week with only cooked and Unscheduled entries is a no-op
+	const noop = workflowsMod.clearWeekPlannedMeals(
+		cleared.state,
+		{ weekStart: '2026-11-30', weekEnd: '2026-12-06' },
+		now
+	);
+	assert.equal(noop.status, 'no-meals');
+	assert.equal(noop.state, cleared.state);
+});
+
+test('clearDayPlannedMeals removes only uncompleted scheduled meals and notes for that day, preserves cooked and other days, and reconciles shopping scopes', () => {
+	const now = new Date('2026-12-01T12:00:00.000Z');
+	const pasta = recipe({
+		id: 'pasta',
+		title: 'Lemon Pasta',
+		servings: 2,
+		ingredients: [{ name: 'spaghetti', quantity: 200, unit: 'g' }]
+	});
+	const tacos = recipe({
+		id: 'tacos',
+		title: 'Black Bean Tacos',
+		servings: 2,
+		ingredients: [{ name: 'black beans', quantity: 1, unit: 'can' }]
+	});
+
+	let current = state({
+		recipes: [pasta, tacos],
+		pantry: [],
+		meals: [
+			{
+				id: 'm-tue-pasta',
+				date: '2026-12-01',
+				slot: 'Lunch',
+				recipeId: 'pasta',
+				servings: 2
+			},
+			{
+				id: 'm-tue-note',
+				date: '2026-12-01',
+				slot: 'Dinner',
+				note: 'Pizza night'
+			},
+			{
+				id: 'm-tue-cooked',
+				date: '2026-12-01',
+				slot: 'Breakfast',
+				recipeId: 'pasta',
+				servings: 2,
+				completedAt: '2026-12-01T08:30:00.000Z'
+			},
+			{
+				id: 'm-tue-unscheduled',
+				date: '2026-12-01',
+				slot: 'Unscheduled',
+				recipeId: 'pasta',
+				servings: 2,
+				completedAt: '2026-12-01T10:00:00.000Z'
+			},
+			{
+				id: 'm-wed-tacos',
+				date: '2026-12-02',
+				slot: 'Dinner',
+				recipeId: 'tacos',
+				servings: 2
+			}
+		],
+		shopping: []
+	});
+
+	current = workflowsMod.shopMealPlanScope(current, 'week:2026-11-30', now).state;
+	assert.equal(
+		current.shopping.some((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'spaghetti'),
+		true
+	);
+	assert.equal(
+		current.shopping.some((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'black beans'),
+		true
+	);
+
+	// Invalid date returns invalid-date
+	assert.equal(
+		workflowsMod.clearDayPlannedMeals(current, { date: '2026-02-30' }, now).status,
+		'invalid-date'
+	);
+
+	const cleared = workflowsMod.clearDayPlannedMeals(current, { date: '2026-12-01' }, now);
+	assert.equal(cleared.status, 'cleared');
+	assert.equal(cleared.removedCount, 2);
+	assert.equal(cleared.removedMealCount, 1);
+	assert.equal(cleared.removedNoteCount, 1);
+	assert.deepEqual(cleared.mutatedDates, ['2026-12-01']);
+	assert.deepEqual(
+		cleared.state.meals.map((meal) => meal.id),
+		['m-tue-cooked', 'm-tue-unscheduled', 'm-wed-tacos']
+	);
+
+	// Shopping list refreshed: Tuesday's spaghetti removed, Wednesday's black beans retained
+	assert.equal(
+		cleared.state.shopping.some((i) => i.sourceKey === 'week:2026-11-30' && i.name === 'spaghetti'),
+		false
+	);
+	assert.equal(
+		cleared.state.shopping.some(
+			(i) => i.sourceKey === 'week:2026-11-30' && i.name === 'black beans'
+		),
+		true
+	);
+
+	// Re-clearing Tuesday (only cooked + Unscheduled left) and clearing an empty day are no-ops
+	const noopCookedOnly = workflowsMod.clearDayPlannedMeals(
+		cleared.state,
+		{ date: '2026-12-01' },
+		now
+	);
+	assert.equal(noopCookedOnly.status, 'no-meals');
+	assert.equal(noopCookedOnly.state, cleared.state);
+
+	const noopEmpty = workflowsMod.clearDayPlannedMeals(cleared.state, { date: '2026-12-05' }, now);
+	assert.equal(noopEmpty.status, 'no-meals');
+	assert.equal(noopEmpty.state, cleared.state);
 });
 
 test('retireCheckedShoppingItems and addPantryItems guard dated additions by planned meal date or scope.endDate fallback', () => {

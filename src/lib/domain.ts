@@ -2280,25 +2280,27 @@ type WorkingLot = {
 	expiry: Exclude<ExpiryStatus, 'expired'>;
 };
 
+const EMPTY_CONSUMED_LOTS: WorkingLot[] = [];
+const EMPTY_UNCOVERED_BY_BUCKET = new Map<string, number>();
+
 function allocateRecipePantry(
 	recipe: Recipe,
 	pantryOrIndex: Ingredient[] | PantryLotIndex,
-	options: { servings?: number; now?: Date } = {}
+	options: { servings?: number; now?: Date; trackConsumption?: boolean } = {}
 ): RecipePantryMatch & { consumedLots: WorkingLot[]; uncoveredByBucket: Map<string, number> } {
-	const ingredients = recipe.ingredients.filter(
-		(item) => Number.isFinite(item.quantity) && item.quantity > 0 && item.unit.trim()
-	);
-	if (!ingredients.length) {
-		return {
-			matchedCount: 0,
-			available: 0,
-			expiring: 0,
-			totalRequired: 0,
-			coveredCount: 0,
-			missingCount: 0,
-			consumedLots: [],
-			uncoveredByBucket: new Map()
-		};
+	const trackConsumption = Boolean(options.trackConsumption);
+	const emptyResult = (totalRequired = 0) => ({
+		matchedCount: 0,
+		available: 0,
+		expiring: 0,
+		totalRequired,
+		coveredCount: 0,
+		missingCount: totalRequired,
+		consumedLots: trackConsumption ? [] : EMPTY_CONSUMED_LOTS,
+		uncoveredByBucket: trackConsumption ? new Map<string, number>() : EMPTY_UNCOVERED_BY_BUCKET
+	});
+	if (!recipe.ingredients.length) {
+		return emptyResult();
 	}
 
 	const rawNow = options.now ?? new Date();
@@ -2306,6 +2308,23 @@ function allocateRecipePantry(
 	const index = Array.isArray(pantryOrIndex)
 		? indexUsablePantry(pantryOrIndex, safeNow)
 		: pantryOrIndex;
+	if (!trackConsumption && index.size === 0) {
+		const requiredBuckets = new Set<string>();
+		for (const ingredient of recipe.ingredients) {
+			if (
+				!Number.isFinite(ingredient.quantity) ||
+				!(ingredient.quantity > 0) ||
+				!ingredient.unit.trim()
+			) {
+				continue;
+			}
+			const normalizedName = normalizeName(ingredient.name);
+			if (!normalizedName) continue;
+			const unit = unitInfo(ingredient.unit);
+			requiredBuckets.add(`${normalizedName}\u0000${unit.dimension}`);
+		}
+		return emptyResult(requiredBuckets.size);
+	}
 	const scale =
 		options.servings !== undefined &&
 		Number.isFinite(recipe.servings) &&
@@ -2326,7 +2345,14 @@ function allocateRecipePantry(
 	>();
 	let matchedCount = 0;
 
-	for (const ingredient of ingredients) {
+	for (const ingredient of recipe.ingredients) {
+		if (
+			!Number.isFinite(ingredient.quantity) ||
+			!(ingredient.quantity > 0) ||
+			!ingredient.unit.trim()
+		) {
+			continue;
+		}
 		const normalizedName = normalizeName(ingredient.name);
 		if (!normalizedName) continue;
 		const unit = unitInfo(ingredient.unit);
@@ -2335,53 +2361,58 @@ function allocateRecipePantry(
 		const requiredBase = scaledNeed * unit.factor;
 		let lots = remainingByBucket.get(key);
 		if (!lots) {
-			lots = (index.get(key) ?? []).map((lot) => {
-				const initialQuantity = Number.isFinite(lot.quantity)
-					? lot.quantity
-					: lot.quantityBase / lot.unitFactor;
-				return {
-					pantryIndex: lot.pantryIndex,
-					unitFactor: lot.unitFactor,
-					initialQuantity,
-					remainingQuantity: initialQuantity,
-					initialBase: lot.quantityBase,
-					remainingBase: lot.quantityBase,
-					expiry: lot.expiry
-				};
-			});
-			remainingByBucket.set(key, lots);
+			const indexedLots = index.get(key);
+			if (indexedLots?.length) {
+				lots = indexedLots.map((lot) => {
+					const initialQuantity = Number.isFinite(lot.quantity)
+						? lot.quantity
+						: lot.quantityBase / lot.unitFactor;
+					return {
+						pantryIndex: lot.pantryIndex,
+						unitFactor: lot.unitFactor,
+						initialQuantity,
+						remainingQuantity: initialQuantity,
+						initialBase: lot.quantityBase,
+						remainingBase: lot.quantityBase,
+						expiry: lot.expiry
+					};
+				});
+				remainingByBucket.set(key, lots);
+			}
 		}
 
 		let needInUnit = scaledNeed;
 		let allocatedBase = 0;
 		let expiringBase = 0;
-		for (const lot of lots) {
-			if (!(needInUnit > 0)) break;
-			if (!(lot.remainingQuantity > 0) || !(lot.unitFactor > 0)) continue;
-			const availableInUnit =
-				lot.unitFactor === unit.factor
-					? lot.remainingQuantity
-					: (lot.remainingQuantity * lot.unitFactor) / unit.factor;
-			if (!(availableInUnit > 0)) continue;
-			if (needInUnit >= availableInUnit) {
-				const usedBase = lot.remainingBase;
-				lot.remainingQuantity = 0;
-				lot.remainingBase = 0;
-				needInUnit = Math.max(0, needInUnit - availableInUnit);
-				allocatedBase += usedBase;
-				if (lot.expiry === 'soon') expiringBase += usedBase;
-			} else {
-				const usedInUnit = needInUnit;
-				const usedBase = usedInUnit * unit.factor;
-				const remainingInUnit = availableInUnit - usedInUnit;
-				lot.remainingQuantity =
+		if (lots) {
+			for (const lot of lots) {
+				if (!(needInUnit > 0)) break;
+				if (!(lot.remainingQuantity > 0) || !(lot.unitFactor > 0)) continue;
+				const availableInUnit =
 					lot.unitFactor === unit.factor
-						? Math.max(0, remainingInUnit)
-						: Math.max(0, (remainingInUnit * unit.factor) / lot.unitFactor);
-				lot.remainingBase = lot.remainingQuantity * lot.unitFactor;
-				needInUnit = 0;
-				allocatedBase += usedBase;
-				if (lot.expiry === 'soon') expiringBase += usedBase;
+						? lot.remainingQuantity
+						: (lot.remainingQuantity * lot.unitFactor) / unit.factor;
+				if (!(availableInUnit > 0)) continue;
+				if (needInUnit >= availableInUnit) {
+					const usedBase = lot.remainingBase;
+					lot.remainingQuantity = 0;
+					lot.remainingBase = 0;
+					needInUnit = Math.max(0, needInUnit - availableInUnit);
+					allocatedBase += usedBase;
+					if (lot.expiry === 'soon') expiringBase += usedBase;
+				} else {
+					const usedInUnit = needInUnit;
+					const usedBase = usedInUnit * unit.factor;
+					const remainingInUnit = availableInUnit - usedInUnit;
+					lot.remainingQuantity =
+						lot.unitFactor === unit.factor
+							? Math.max(0, remainingInUnit)
+							: Math.max(0, (remainingInUnit * unit.factor) / lot.unitFactor);
+					lot.remainingBase = lot.remainingQuantity * lot.unitFactor;
+					needInUnit = 0;
+					allocatedBase += usedBase;
+					if (lot.expiry === 'soon') expiringBase += usedBase;
+				}
 			}
 		}
 		if (allocatedBase > 0) matchedCount++;
@@ -2399,18 +2430,22 @@ function allocateRecipePantry(
 		buckets.set(key, bucket);
 	}
 
-	const consumedLots: WorkingLot[] = [];
-	for (const lots of remainingByBucket.values()) {
-		for (const lot of lots) {
-			if (lot.remainingQuantity < lot.initialQuantity || lot.remainingBase < lot.initialBase) {
-				consumedLots.push(lot);
+	let consumedLots: WorkingLot[] = EMPTY_CONSUMED_LOTS;
+	let uncoveredByBucket: Map<string, number> = EMPTY_UNCOVERED_BY_BUCKET;
+	if (trackConsumption) {
+		consumedLots = [];
+		for (const lots of remainingByBucket.values()) {
+			for (const lot of lots) {
+				if (lot.remainingQuantity < lot.initialQuantity || lot.remainingBase < lot.initialBase) {
+					consumedLots.push(lot);
+				}
 			}
 		}
-	}
 
-	const uncoveredByBucket = new Map<string, number>();
-	for (const [key, bucket] of buckets) {
-		if (bucket.uncoveredBase > 0) uncoveredByBucket.set(key, bucket.uncoveredBase);
+		uncoveredByBucket = new Map<string, number>();
+		for (const [key, bucket] of buckets) {
+			if (bucket.uncoveredBase > 0) uncoveredByBucket.set(key, bucket.uncoveredBase);
+		}
 	}
 
 	if (!buckets.size) {
@@ -2427,13 +2462,14 @@ function allocateRecipePantry(
 	}
 	let availabilitySum = 0;
 	let expiringSum = 0;
+	let missingCount = 0;
 	for (const bucket of buckets.values()) {
+		if (bucket.uncoveredBase > 0) missingCount += 1;
 		availabilitySum +=
 			bucket.uncoveredBase === 0 ? 1 : Math.min(1, bucket.allocatedBase / bucket.requiredBase);
 		expiringSum += Math.min(1, bucket.expiringBase / bucket.requiredBase);
 	}
 	const totalRequired = buckets.size;
-	const missingCount = uncoveredByBucket.size;
 	const coveredCount = totalRequired - missingCount;
 	return {
 		matchedCount,
@@ -2479,7 +2515,8 @@ export function consumeRecipeFromPantry(
 	}
 	const { consumedLots, uncoveredByBucket } = allocateRecipePantry(recipe, pantry, {
 		servings,
-		now
+		now,
+		trackConsumption: true
 	});
 	for (const lot of consumedLots) {
 		const item = remaining[lot.pantryIndex];

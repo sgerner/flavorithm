@@ -305,6 +305,8 @@
 		retireOtherMealPlanScopes,
 		revertShoppingItem,
 		setPantryItemsStock,
+		clearDayPlannedMeals,
+		clearWeekPlannedMeals,
 		saveEditedRecipe as upsertEditedRecipe,
 		savePlannedMealChanges,
 		scaleWeekPlannedMeals,
@@ -355,9 +357,11 @@
 		COOKING_TIME_VALUES,
 		DIET_OPTIONS,
 		MAX_ALLERGIES_LENGTH,
+		compileConflictPreferences,
 		createGenerateDraft,
 		dietLabel,
 		evaluateRecipeConflicts,
+		evaluateRecipeConflictsWithCompiled,
 		formatSavedPreferencesSummary,
 		hasActiveDiet,
 		hasActiveDietaryRestrictions,
@@ -370,7 +374,8 @@
 		rankPantryRecipes,
 		rankRecipes,
 		type CookingTimeOption,
-		type DietValue
+		type DietValue,
+		type RecipeConflictReport
 	} from '#lib/discovery.ts';
 	import {
 		applyBatchRecipeTagChanges,
@@ -382,14 +387,20 @@
 		buildPinnedTagPills,
 		buildRecipeCookHistoryIndex,
 		buildRecipeFacetPickerOptions,
+		buildSavedFilterCounts,
+		buildSavedFilterPickerOptions,
+		buildSavedFilterPills,
 		collectHouseholdRecipeTags,
 		cloneRecipe,
+		countActiveFilterCriteria,
 		countActiveSecondaryRecipeFilters,
 		createBlankRecipe,
 		createDuplicateRecipeDraft,
 		createRecipeSortState,
+		createSavedRecipeFilterFromState,
 		DEFAULT_CARD_TAG_LIMIT,
 		DEFAULT_RECIPE_FILTER,
+		doesRecipeFilterStateMatchSavedFilter,
 		filterRecipes,
 		filterRecipesByFacets,
 		finalizeManualRecipe,
@@ -409,11 +420,14 @@
 		MAX_PINNED_TAGS,
 		MAX_RECIPE_TAG_LENGTH,
 		MAX_RECIPE_UI_TAGS,
+		MAX_SAVED_FILTER_NAME_LENGTH,
+		MAX_SAVED_FILTERS,
 		measureFilterTabsOverflow,
 		normalizeRecipeFacetKey,
 		normalizeRecipeTagLabel,
 		formatPantryReadinessLabel,
 		normalizeRecipeTagMatchKey,
+		normalizeSavedFilterName,
 		observeFilterTabsOverflow,
 		PANTRY_READINESS_OPTIONS,
 		pickRandomRecipe,
@@ -432,6 +446,7 @@
 		resolveCanonicalRecipeTag,
 		resolveRecipeCardTags,
 		resolveRecipeFacetPickerDisplay,
+		savedFilterToRecipeFilterState,
 		scrollActiveFilterTab,
 		setRecipesHidden,
 		sharePlainText,
@@ -3211,6 +3226,14 @@
 		}
 		return matches;
 	});
+	let recipeConflictReports = $derived.by(() => {
+		const compiled = compileConflictPreferences(kitchen.preferences);
+		const reports = new Map<string, RecipeConflictReport>();
+		for (const recipe of kitchen.recipes) {
+			reports.set(recipe.id, evaluateRecipeConflictsWithCompiled(recipe, compiled));
+		}
+		return reports;
+	});
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
 	let activeSecondaryFilterCount = $derived(
@@ -3226,17 +3249,18 @@
 	let recipeCookHistory = $derived(buildRecipeCookHistoryIndex(kitchen.meals));
 
 	let nonFacetMatched = $derived.by(() => {
-		const conflictPrefs = shouldHideConflicts
-			? { diet: kitchen.preferences.diet, allergies: kitchen.preferences.allergies }
-			: undefined;
+		const conflictReports = shouldHideConflicts ? recipeConflictReports : undefined;
 		const cookHistory = cookStatus !== 'all' ? recipeCookHistory : undefined;
 		const options =
-			conflictPrefs || cookHistory || ratingFilter !== 'any'
+			conflictReports || cookHistory || ratingFilter !== 'any'
 				? {
-						...(conflictPrefs
+						...(conflictReports
 							? {
 									hasConflict: (recipe: Recipe) =>
-										evaluateRecipeConflicts(recipe, conflictPrefs).hasConflict
+										(
+											conflictReports.get(recipe.id) ??
+											evaluateRecipeConflicts(recipe, kitchen.preferences)
+										).hasConflict
 								}
 							: {}),
 						...(ratingFilter !== 'any' ? { preferences: kitchen.preferences } : {}),
@@ -3311,7 +3335,8 @@
 						matchIndex: pantryMatchIndex,
 						pantryReadiness,
 						pantryMatches: usablePantryMatches,
-						targetMatches: priorityPantryMatches
+						targetMatches: priorityPantryMatches,
+						conflictReports: recipeConflictReports
 					}
 				)
 			: []
@@ -3341,6 +3366,189 @@
 	let savedPinnedTagPills = $derived(
 		buildPinnedTagPills(savedCollectionRecipes, kitchen.preferences.pinnedTags, selectedTags)
 	);
+	let savedFilters = $derived(kitchen.preferences.savedFilters ?? []);
+	let currentRecipeFilterState = $derived<RecipeFilterState>({
+		filter,
+		query,
+		showHiddenRecipes,
+		tags: selectedTags,
+		cuisine: selectedCuisine,
+		hideConflictingRecipes: shouldHideConflicts,
+		ratingFilter,
+		maxTime,
+		pantryOnly,
+		presets: selectedPresets,
+		cookStatus
+	});
+	let activeFilterCriteriaCount = $derived(countActiveFilterCriteria(currentRecipeFilterState));
+	let activeSavedFilter = $derived(
+		page === 'saved'
+			? (savedFilters.find((preset) =>
+					doesRecipeFilterStateMatchSavedFilter(currentRecipeFilterState, preset)
+				) ?? null)
+			: null
+	);
+	let activeSavedFilterId = $derived(activeSavedFilter?.id ?? null);
+	let savedFilterCounts = $derived.by(() => {
+		if (page !== 'saved' || !savedFilters.length) return new Map<string, number>();
+		const conflictReports = hasDietaryRestrictions ? recipeConflictReports : undefined;
+		return buildSavedFilterCounts(kitchen.recipes, savedFilters, {
+			...(conflictReports
+				? {
+						hasConflict: (recipe: Recipe) =>
+							(
+								conflictReports.get(recipe.id) ??
+								evaluateRecipeConflicts(recipe, kitchen.preferences)
+							).hasConflict
+					}
+				: {}),
+			matchPantry: (list: Recipe[]) => {
+				if (!pantryMatchIndex.size) return [];
+				return list.filter(
+					(recipe) =>
+						(
+							priorityPantryMatches.get(recipe.id) ??
+							matchRecipePantry(recipe, pantryMatchIndex, currentCalendarNow())
+						).available > 0
+				);
+			},
+			preferences: kitchen.preferences,
+			cookHistory: recipeCookHistory,
+			showHiddenRecipes
+		});
+	});
+	let savedFilterPickerOptions = $derived(
+		buildSavedFilterPickerOptions(savedFilters, savedFilterCounts, activeSavedFilterId)
+	);
+	let savedFilterPills = $derived(
+		buildSavedFilterPills(savedFilters, savedFilterCounts, activeSavedFilterId)
+	);
+	let saveFilterOpen = $state(false);
+	let saveFilterName = $state('');
+	let saveFilterError = $state('');
+	let saveFilterButton = $state<HTMLButtonElement | null>(null);
+	let saveFilterNameInput = $state<HTMLInputElement | null>(null);
+	let saveFilterAnchor = $state<HTMLDivElement | null>(null);
+	function closeSaveFilterPopover(restoreFocus = false) {
+		saveFilterOpen = false;
+		saveFilterError = '';
+		if (restoreFocus) {
+			saveFilterButton?.focus({ preventScroll: true });
+		}
+	}
+	async function toggleSaveFilterPopover() {
+		if (saveFilterOpen) {
+			closeSaveFilterPopover(true);
+			return;
+		}
+		saveFilterName = activeSavedFilter?.name ?? '';
+		saveFilterError = '';
+		saveFilterOpen = true;
+		await tick();
+		saveFilterNameInput?.focus({ preventScroll: true });
+		saveFilterNameInput?.select?.();
+	}
+	function handleSaveFilterSubmit(event: SubmitEvent) {
+		event.preventDefault();
+		if (!requireActiveHouseholdSession()) return;
+		const normalizedName = normalizeSavedFilterName(saveFilterName);
+		if (!normalizedName) {
+			saveFilterError = 'Enter a cookbook name.';
+			saveFilterNameInput?.focus({ preventScroll: true });
+			return;
+		}
+		if (normalizedName.length > MAX_SAVED_FILTER_NAME_LENGTH) {
+			saveFilterError = `Keep cookbook names under ${MAX_SAVED_FILTER_NAME_LENGTH} characters.`;
+			saveFilterNameInput?.focus({ preventScroll: true });
+			return;
+		}
+		const existing = kitchen.preferences.savedFilters ?? [];
+		if (existing.length >= MAX_SAVED_FILTERS) {
+			saveFilterError = `Save up to ${MAX_SAVED_FILTERS} cookbooks. Delete one first.`;
+			return;
+		}
+		if (existing.some((entry) => entry.name.toLowerCase() === normalizedName.toLowerCase())) {
+			saveFilterError = 'A cookbook with that name already exists.';
+			saveFilterNameInput?.focus({ preventScroll: true });
+			return;
+		}
+		const existingIds = new Set(existing.map((entry) => entry.id));
+		let nextId = crypto.randomUUID();
+		while (existingIds.has(nextId)) nextId = crypto.randomUUID();
+		const created = createSavedRecipeFilterFromState(
+			normalizedName,
+			currentRecipeFilterState,
+			nextId
+		);
+		if (!created) {
+			saveFilterError = 'Enter a cookbook name.';
+			return;
+		}
+		kitchen.preferences.savedFilters = [...existing, created];
+		saveFilterName = '';
+		closeSaveFilterPopover(true);
+		notify(`Saved cookbook "${created.name}".`);
+	}
+	function handleSelectSavedFilter(id: string) {
+		const preset = savedFilters.find((entry) => entry.id === id);
+		if (!preset) return;
+		applyRecipeFilterState(savedFilterToRecipeFilterState(preset, { showHiddenRecipes }));
+		announceRecipeFilter(false);
+	}
+	function handleToggleSavedFilterPill(id: string) {
+		if (activeSavedFilterId === id) {
+			resetRecipeFilters();
+			return;
+		}
+		handleSelectSavedFilter(id);
+	}
+	function handleDeleteSavedFilter(id: string) {
+		if (!requireActiveHouseholdSession()) return;
+		const existing = kitchen.preferences.savedFilters ?? [];
+		const target = existing.find((entry) => entry.id === id);
+		if (!target) return;
+		const previousKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		const next = existing.filter((entry) => entry.id !== id);
+		if (next.length > 0) {
+			kitchen.preferences.savedFilters = next;
+		} else {
+			delete kitchen.preferences.savedFilters;
+		}
+		const appliedKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+		notify(`Deleted cookbook "${target.name}".`, () => {
+			const currentKitchen = JSON.parse(JSON.stringify(kitchen)) as AppState;
+			const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+			if (!reverted) {
+				notify('Your kitchen changed again. Review the current values before editing.');
+				return;
+			}
+			replaceKitchen(reverted);
+		});
+	}
+	$effect(() => {
+		if (!saveFilterOpen || typeof document === 'undefined') return;
+		const onDocumentPointerDown = (event: PointerEvent) => {
+			const target = event.target as
+				(Node & { closest?: (selector: string) => Element | null }) | null;
+			if (
+				target &&
+				(saveFilterAnchor?.contains?.(target) || target.closest?.('.save-filter-popover-anchor'))
+			) {
+				return;
+			}
+			closeSaveFilterPopover(false);
+		};
+		document.addEventListener('pointerdown', onDocumentPointerDown);
+		return () => {
+			document.removeEventListener('pointerdown', onDocumentPointerDown);
+		};
+	});
+	$effect(() => {
+		if ((page !== 'saved' || !activeRecipeFilters) && saveFilterOpen) {
+			saveFilterOpen = false;
+			saveFilterError = '';
+		}
+	});
 	let selectingRecipes = $state(false);
 	let selectedBatchRecipeIds = $state<Record<string, boolean>>({});
 	let selectingPantry = $state(false);
@@ -3837,7 +4045,9 @@
 	let rankedPickerRecipes = $derived(
 		rankRecipes(pickerMatchingRecipes, kitchen.pantry, kitchen.preferences, currentCalendarNow(), {
 			includeConflicts: true,
-			pantryIndex: usablePantryIndex
+			pantryIndex: usablePantryIndex,
+			pantryMatches: usablePantryMatches,
+			conflictReports: recipeConflictReports
 		})
 	);
 	let recipes = $derived.by(() => {
@@ -3853,7 +4063,8 @@
 				{
 					includeConflicts: true,
 					pantryIndex: usablePantryIndex,
-					pantryMatches: usablePantryMatches
+					pantryMatches: usablePantryMatches,
+					conflictReports: recipeConflictReports
 				}
 			);
 		}
@@ -4245,6 +4456,12 @@
 			meals: kitchen.meals,
 			recipes: recipesById
 		})
+	);
+	let clearableVisibleWeekEntries = $derived(
+		visibleWeekMeals.filter((entry) => !entry.meal.completedAt)
+	);
+	let clearableVisibleWeekDays = $derived(
+		new Set(clearableVisibleWeekEntries.map((entry) => entry.date))
 	);
 	let mealPlanScopeBar = $derived(
 		deriveMealPlanScopeBarState(kitchen.shopping, kitchen.meals, dateKey(new Date()))
@@ -10370,6 +10587,97 @@
 			}
 		);
 	}
+	function formatBulkClearSummary(
+		removedMealCount: number,
+		removedNoteCount: number,
+		retired: number
+	): string {
+		const mealPart =
+			removedMealCount > 0
+				? `${removedMealCount} planned ${removedMealCount === 1 ? 'meal' : 'meals'}`
+				: '';
+		const notePart =
+			removedNoteCount > 0
+				? `${removedNoteCount} ${mealPart ? '' : 'planned '}${removedNoteCount === 1 ? 'note' : 'notes'}`
+				: '';
+		const itemsPart = mealPart && notePart ? `${mealPart} and ${notePart}` : mealPart || notePart;
+		const retiredClause = removedMealCount > 0 ? retiredCustomizedClause(retired) : '';
+		return `Cleared ${itemsPart}${retiredClause}.`;
+	}
+	function clearVisibleWeek(now: Date = new Date()) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const previousKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		const customizedBefore = customizedMealPlanIds(kitchen.shopping);
+		const cleared = clearWeekPlannedMeals(
+			kitchen,
+			{
+				weekStart: visibleWeekStart,
+				weekEnd: visibleWeekEnd
+			},
+			now,
+			{ activeScopes: trackedScopes }
+		);
+		if (cleared.status !== 'cleared') return;
+		kitchen = cleared.state;
+		refreshActiveScopes(
+			affectedMealPlanScopes(previousKitchen.shopping, cleared.mutatedDates, {
+				meals: previousKitchen.meals,
+				now
+			})
+		);
+		syncTrackedScopesWithActiveShopping();
+		pruneEditingShoppingState();
+		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
+		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		notify(
+			formatBulkClearSummary(cleared.removedMealCount, cleared.removedNoteCount, retired),
+			() => {
+				commitInlineEdits();
+				const currentKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+				const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+				if (!reverted) {
+					notify(KITCHEN_CHANGED_MESSAGE);
+					return;
+				}
+				replaceKitchen(reverted);
+			}
+		);
+	}
+	function clearPlannerDay(dayKey: string, now: Date = new Date()) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const previousKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		const customizedBefore = customizedMealPlanIds(kitchen.shopping);
+		const cleared = clearDayPlannedMeals(kitchen, { date: dayKey }, now, {
+			activeScopes: trackedScopes
+		});
+		if (cleared.status !== 'cleared') return;
+		kitchen = cleared.state;
+		refreshActiveScopes(
+			affectedMealPlanScopes(previousKitchen.shopping, cleared.mutatedDates, {
+				meals: previousKitchen.meals,
+				now
+			})
+		);
+		syncTrackedScopesWithActiveShopping();
+		pruneEditingShoppingState();
+		const retired = countRetiredIds(customizedBefore, kitchen.shopping);
+		const appliedKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+		notify(
+			formatBulkClearSummary(cleared.removedMealCount, cleared.removedNoteCount, retired),
+			() => {
+				commitInlineEdits();
+				const currentKitchen = sanitizeKitchenState($state.snapshot(kitchen) as AppState);
+				const reverted = mergeKitchenUndo(appliedKitchen, previousKitchen, currentKitchen);
+				if (!reverted) {
+					notify(KITCHEN_CHANGED_MESSAGE);
+					return;
+				}
+				replaceKitchen(reverted);
+			}
+		);
+	}
 	function closeMenusPanel(restoreFocus = false) {
 		menusPanelOpen = false;
 		menuSaveError = '';
@@ -12567,6 +12875,9 @@
 		} else if (result.dismissed === 'menusPanel') {
 			e.preventDefault?.();
 			closeMenusPanel(true);
+		} else if (page === 'saved' && saveFilterOpen) {
+			e.preventDefault?.();
+			closeSaveFilterPopover(true);
 		} else if (page === 'saved' && batchTagMenuOpen) {
 			e.preventDefault?.();
 			closeBatchTagMenu(true);
@@ -15020,7 +15331,15 @@
 										onclick={togglePantryFilter}
 										><Carrot size={14} aria-hidden="true" />{PANTRY_FILTER}</ToggleButton
 									>
-									{#if page === 'saved'}{#each savedPinnedTagPills as pill (pill.key)}<ToggleButton
+									{#if page === 'saved'}{#each savedFilterPills as pill (pill.id)}<ToggleButton
+												data-saved-filter={pill.id}
+												class={{ active: pill.active, 'saved-filter-pill': true }}
+												pressed={pill.active}
+												onclick={() => handleToggleSavedFilterPill(pill.id)}
+												><BookOpen size={13} aria-hidden="true" /><span>{pill.name}</span><span
+													class="pinned-pill-count">({pill.count})</span
+												></ToggleButton
+											>{/each}{#each savedPinnedTagPills as pill (pill.key)}<ToggleButton
 												data-pinned-tag={pill.label}
 												class={{ active: pill.active, 'pinned-tag-pill': true }}
 												pressed={pill.active}
@@ -15164,6 +15483,23 @@
 											onselect={selectFacetOption}
 										/>
 									</div>
+									{#if page === 'saved'}<div class="recipe-cookbook-picker">
+											<SearchPicker
+												compact
+												icon="book"
+												selectedPrefix="Cookbooks: "
+												label="Cookbooks"
+												placeholder="Cookbooks"
+												emptyMessage={savedFilters.length
+													? 'No matching cookbooks.'
+													: 'No saved cookbooks yet. Filter recipes and click Save filter.'}
+												options={savedFilterPickerOptions}
+												value={activeSavedFilterId ?? ''}
+												fallback={activeSavedFilter?.name ?? ''}
+												onselect={handleSelectSavedFilter}
+												onremove={handleDeleteSavedFilter}
+											/>
+										</div>{/if}
 									<div class="recipe-filter-select">
 										<label class="visually-hidden" for="recipe-max-time-select">Max time</label
 										><select
@@ -15368,6 +15704,65 @@
 												></button
 											>{/if}</span
 									>{/each}
+								{#if page === 'saved'}<div
+										class="save-filter-popover-anchor"
+										bind:this={saveFilterAnchor}
+									>
+										<button
+											type="button"
+											class="save-filter-trigger"
+											bind:this={saveFilterButton}
+											aria-expanded={saveFilterOpen}
+											aria-haspopup="dialog"
+											aria-controls={saveFilterOpen ? 'save-filter-popover' : undefined}
+											onclick={toggleSaveFilterPopover}>Save filter</button
+										>{#if saveFilterOpen}<div
+												id="save-filter-popover"
+												class="save-filter-popover"
+												role="dialog"
+												aria-label="Save filter as cookbook"
+											>
+												<form class="save-filter-form" onsubmit={handleSaveFilterSubmit}>
+													<label for="save-filter-name-input">Cookbook name</label>
+													<input
+														id="save-filter-name-input"
+														type="text"
+														maxlength={MAX_SAVED_FILTER_NAME_LENGTH}
+														placeholder="e.g. Weeknight 30m"
+														bind:this={saveFilterNameInput}
+														bind:value={saveFilterName}
+														aria-invalid={Boolean(saveFilterError)}
+														aria-describedby={saveFilterError
+															? 'save-filter-error'
+															: 'save-filter-summary'}
+														oninput={() => {
+															if (saveFilterError) saveFilterError = '';
+														}}
+													/>
+													<p id="save-filter-summary" class="save-filter-summary">
+														{activeFilterCriteriaCount}
+														{activeFilterCriteriaCount === 1 ? 'active filter' : 'active filters'} ·
+														{recipes.length}
+														{recipes.length === 1 ? 'matching recipe' : 'matching recipes'}
+													</p>
+													{#if saveFilterError}<p
+															id="save-filter-error"
+															class="error field-error"
+															role="alert"
+														>
+															{saveFilterError}
+														</p>{/if}
+													<div class="save-filter-actions">
+														<button type="submit" class="primary save-filter-submit">Save</button>
+														<button
+															type="button"
+															class="text-button save-filter-cancel"
+															onclick={() => closeSaveFilterPopover(true)}>Cancel</button
+														>
+													</div>
+												</form>
+											</div>{/if}
+									</div>{/if}
 								<button
 									type="button"
 									class="text-button clear-facet-filters"
@@ -15643,17 +16038,14 @@
 								</div>
 							</div>{/if}
 						<div class="recipe-grid">
-							{#each recipes as recipe, i (recipe.id)}{@const conflict = evaluateRecipeConflicts(
-									recipe,
-									kitchen.preferences
-								)}{@const cardLabels = recipeCardLabels.get(recipe.id)}{@const pantryMatch =
-									usablePantryMatches.get(recipe.id)}{@const tagDisplay = resolveRecipeCardTags(
-									recipe.tags,
-									selectedTags,
-									{
-										expanded: Boolean(expandedCardTagIds[recipe.id])
-									}
-								)}{@const tagListId = `recipe-tags-${i}`}
+							{#each recipes as recipe, i (recipe.id)}{@const conflict =
+									recipeConflictReports.get(recipe.id) ??
+									evaluateRecipeConflicts(recipe, kitchen.preferences)}{@const cardLabels =
+									recipeCardLabels.get(recipe.id)}{@const pantryMatch = usablePantryMatches.get(
+									recipe.id
+								)}{@const tagDisplay = resolveRecipeCardTags(recipe.tags, selectedTags, {
+									expanded: Boolean(expandedCardTagIds[recipe.id])
+								})}{@const tagListId = `recipe-tags-${i}`}
 								<article
 									class="recipe-card"
 									class:batch-selected={page === 'saved' &&
@@ -16023,6 +16415,14 @@
 								bind:this={menusToggleEl}
 								onclick={() => toggleMenusPanel()}
 								><BookOpen size={17} aria-hidden="true" /> Menus</button
+							>
+							<button
+								type="button"
+								class="secondary"
+								disabled={!clearableVisibleWeekEntries.length}
+								aria-label={prefixSafeLabel(ACTION_LABELS.clearWeek, undefined, visibleWeekLabel)}
+								onclick={() => clearVisibleWeek()}
+								><Trash size={17} aria-hidden="true" /> {ACTION_LABELS.clearWeek}</button
 							>
 						</span>
 					</div>
@@ -16468,7 +16868,20 @@
 							{#each week as day, dayIndex}{@const dayKey = weekDayKeys[dayIndex]!}
 								<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
 									<div class="day-heading">
-										<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
+										<div class="day-heading-date">
+											<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
+										</div>
+										{#if clearableVisibleWeekDays.has(dayKey)}<button
+												type="button"
+												class="day-clear-button"
+												aria-label={prefixSafeLabel('Clear', day.toDateString())}
+												use:focusHandoff={{
+													within: '.calendar-day',
+													target: '.add-meal',
+													fallback: '.calendar-toolbar button'
+												}}
+												onclick={() => clearPlannerDay(dayKey)}>Clear</button
+											>{/if}
 									</div>
 									{#each MEAL_SLOTS as slot}<div class="meal-slot">
 											<span class="meal-label">{slot}</span

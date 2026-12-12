@@ -3607,6 +3607,192 @@ test('staged browse pipeline matches baseline across filters, facets, conflicts,
 	}
 });
 
+test('matchesRecipeSearch caches normalized search text in WeakMap across repeated queries and resolveRecipeCardTags handles Set-based matching', () => {
+	let sourceReads = 0;
+	const base = {
+		...recipe('cached-search-recipe'),
+		title: 'Crème Brûlée Tart',
+		cuisine: 'French',
+		tags: ['dessert', 'make-ahead'],
+		sourceName: 'J. Kenji López-Alt'
+	};
+	Object.defineProperty(base, 'source', {
+		enumerable: true,
+		configurable: true,
+		get() {
+			sourceReads += 1;
+			return 'https://www.seriouseats.com/recipes/creme-brulee-tart';
+		}
+	});
+
+	assert.equal(matchesRecipeSearch(base, 'seriouseats'), true);
+	assert.equal(sourceReads, 1);
+	assert.equal(matchesRecipeSearch(base, 'lopez'), true);
+	assert.equal(matchesRecipeSearch(base, 'creme brulee'), true);
+	assert.equal(matchesRecipeSearch(base, 'nonexistent'), false);
+	assert.equal(
+		sourceReads,
+		1,
+		'expected repeated queries on unchanged recipe reference to hit WeakMap cache without re-reading source'
+	);
+
+	const updatedRef = { ...base, title: 'Lemon Posset', source: 'https://example.com/lemon-posset' };
+	assert.equal(matchesRecipeSearch(updatedRef, 'lemon posset'), true);
+	assert.equal(matchesRecipeSearch(updatedRef, 'seriouseats'), false);
+
+	// Set-based resolveRecipeCardTags preserves empty activeTags fast-path and variant matching.
+	const noActive = resolveRecipeCardTags(['quick', 'soup', 'vegan', 'comfort', 'spicy'], []);
+	assert.deepEqual(
+		noActive.visible.map((entry) => ({ tag: entry.tag, active: entry.active })),
+		[
+			{ tag: 'quick', active: false },
+			{ tag: 'soup', active: false },
+			{ tag: 'vegan', active: false },
+			{ tag: 'comfort', active: false }
+		]
+	);
+	assert.equal(noActive.hiddenCount, 1);
+
+	const activeNormalized = resolveRecipeCardTags(
+		['quick', 'soups', 'vegan', 'comfort', 'weeknight-dinner'],
+		['  SOUP ', 'Weeknight Dinner', '']
+	);
+	assert.deepEqual(
+		activeNormalized.visible.map((entry) => ({ tag: entry.tag, active: entry.active })),
+		[
+			{ tag: 'soups', active: true },
+			{ tag: 'weeknight-dinner', active: true },
+			{ tag: 'quick', active: false },
+			{ tag: 'vegan', active: false }
+		]
+	);
+});
+
+test('saved filter helpers compute live Saved counts, build SearchPicker options and pills, and round-trip RecipeFilterState', async () => {
+	const {
+		buildSavedFilterCounts,
+		buildSavedFilterPickerOptions,
+		buildSavedFilterPills,
+		countActiveFilterCriteria,
+		createSavedRecipeFilterFromState,
+		doesRecipeFilterStateMatchSavedFilter,
+		savedFilterToRecipeFilterState
+	} = await import('#lib/recipe-collection.ts');
+
+	const savedFast: Recipe = {
+		...recipe('saved-fast'),
+		saved: true,
+		time: 25,
+		rating: 5,
+		tags: ['Weeknight', 'High-Protein'],
+		cuisine: 'Mediterranean',
+		nutrition: {
+			calories: 480,
+			fat: 14,
+			saturatedFat: 3,
+			sodium: 450,
+			carbs: 42,
+			fiber: 8,
+			sugar: 5,
+			protein: 32
+		}
+	};
+	const savedSlow: Recipe = {
+		...recipe('saved-slow'),
+		saved: true,
+		time: 55,
+		rating: 4,
+		tags: ['Weeknight', 'Vegetarian'],
+		cuisine: 'Italian',
+		nutrition: {
+			calories: 520,
+			fat: 18,
+			saturatedFat: 4,
+			sodium: 500,
+			carbs: 50,
+			fiber: 7,
+			sugar: 6,
+			protein: 28
+		}
+	};
+	const unsavedFast: Recipe = {
+		...recipe('unsaved-fast'),
+		saved: false,
+		time: 20,
+		rating: 5,
+		tags: ['Weeknight']
+	};
+
+	const activeState = {
+		filter: DEFAULT_RECIPE_FILTER,
+		query: '',
+		showHiddenRecipes: false,
+		tags: ['Weeknight'],
+		cuisine: '',
+		ratingFilter: '4+' as const,
+		maxTime: 30 as const,
+		pantryOnly: false,
+		presets: [],
+		cookStatus: 'all' as const,
+		hideConflictingRecipes: false
+	};
+
+	assert.equal(countActiveFilterCriteria(activeState), 3);
+
+	const preset = createSavedRecipeFilterFromState('  Weeknight 30m  ', activeState, 'sf-weeknight');
+	assert.ok(preset);
+	assert.deepEqual(preset, {
+		id: 'sf-weeknight',
+		name: 'Weeknight 30m',
+		tags: ['Weeknight'],
+		ratingFilter: '4+',
+		maxTime: 30
+	});
+
+	assert.equal(doesRecipeFilterStateMatchSavedFilter(activeState, preset), true);
+	assert.equal(
+		doesRecipeFilterStateMatchSavedFilter({ ...activeState, maxTime: 45 }, preset),
+		false
+	);
+
+	const restoredState = savedFilterToRecipeFilterState(preset);
+	assert.equal(restoredState.maxTime, 30);
+	assert.equal(restoredState.ratingFilter, '4+');
+	assert.deepEqual(restoredState.tags, ['Weeknight']);
+	assert.equal(doesRecipeFilterStateMatchSavedFilter(restoredState, preset), true);
+
+	const vegPreset = createSavedRecipeFilterFromState(
+		'High protein vegetarian',
+		{
+			...activeState,
+			tags: [],
+			maxTime: null,
+			ratingFilter: 'any',
+			presets: ['Plant-powered', 'High protein']
+		},
+		'sf-hpv'
+	);
+	assert.ok(vegPreset);
+
+	const counts = buildSavedFilterCounts([savedFast, savedSlow, unsavedFast], [preset, vegPreset]);
+	assert.equal(counts.get('sf-weeknight'), 1);
+	assert.equal(counts.get('sf-hpv'), 1);
+
+	const pickerOptions = buildSavedFilterPickerOptions([preset, vegPreset], counts, 'sf-weeknight');
+	assert.equal(pickerOptions.length, 2);
+	assert.equal(pickerOptions[0]?.label, 'Weeknight 30m');
+	assert.equal(pickerOptions[0]?.selected, true);
+	assert.equal(pickerOptions[0]?.removable, true);
+	assert.match(pickerOptions[0]?.detail ?? '', /1 recipe/);
+	assert.equal(pickerOptions[1]?.selected, false);
+
+	const pills = buildSavedFilterPills([preset, vegPreset], counts, 'sf-weeknight');
+	assert.deepEqual(pills, [
+		{ id: 'sf-weeknight', name: 'Weeknight 30m', count: 1, active: true },
+		{ id: 'sf-hpv', name: 'High protein vegetarian', count: 1, active: false }
+	]);
+});
+
 test('rankPantryRecipes filters by pantryReadiness threshold and reuses memoized pantryMatches across full and expiring stock', () => {
 	const now = new Date(2026, 9, 22, 12);
 	const preferences: Preferences = createInitialState().preferences;
