@@ -42,7 +42,7 @@ import * as recipeDraftMod from '../src/lib/recipe-draft.ts';
 import * as searchPickerMod from '../src/lib/search-picker.ts';
 import * as stateSchemaMod from '../src/lib/state-schema.ts';
 import * as statusMod from '../src/lib/status.ts';
-import type { AppState, Meal, Recipe, User } from '../src/lib/types.ts';
+import type { AppState, Meal, MealMenu, Recipe, User } from '../src/lib/types.ts';
 import * as voiceCaptureMod from '../src/lib/voice-capture.ts';
 import * as focusMod from '../src/lib/focus.ts';
 import {
@@ -508,6 +508,20 @@ function injectPlannerHook(svelteSource: string): string {
 		shopPlannerDefault,
 		get shoppingRangeMealCount() { return shoppingRangeMealCount; },
 		submitShoppingRange,
+		get menusPanelOpen() { return menusPanelOpen; },
+		set menusPanelOpen(value: boolean) { menusPanelOpen = value; },
+		get menuStartDateDraft() { return menuStartDateDraft; },
+		set menuStartDateDraft(value: string) { menuStartDateDraft = value; },
+		get menuStartDateTouched() { return menuStartDateTouched; },
+		set menuStartDateTouched(value: boolean) { menuStartDateTouched = value; },
+		get menuApplyMode() { return menuApplyMode; },
+		set menuApplyMode(value: MenuApplyConflictMode) { menuApplyMode = value; },
+		get menuApplyError() { return menuApplyError; },
+		set menuApplyError(value: string) { menuApplyError = value; },
+		get pickerTab() { return pickerTab; },
+		set pickerTab(value: 'recipes' | 'menus') { pickerTab = value; },
+		toggleMenusPanel,
+		applySavedMenu,
 		get sessionPickerServings() { return sessionPickerServings; },
 		set sessionPickerServings(value: number | null) { sessionPickerServings = value; },
 		get pickerServingsDraft() { return pickerServingsDraft; },
@@ -917,6 +931,22 @@ type PlannerHarnessApi = {
 	shopPlannerDefault: (now?: Date) => void;
 	readonly shoppingRangeMealCount: number;
 	submitShoppingRange: (event?: SubmitEvent, now?: Date) => void | Promise<void>;
+	menusPanelOpen: boolean;
+	menuStartDateDraft: string;
+	menuStartDateTouched: boolean;
+	menuApplyMode: 'keep' | 'replace';
+	menuApplyError: string;
+	pickerTab: 'recipes' | 'menus';
+	toggleMenusPanel: (now?: Date) => void;
+	applySavedMenu: (
+		menu: MealMenu,
+		options?: {
+			startDate?: string;
+			mode?: 'keep' | 'replace';
+			closePicker?: boolean;
+			now?: Date;
+		}
+	) => void;
 	sessionPickerServings: number | null;
 	readonly pickerServingsDraft: string;
 	readonly pickerServingsError: string;
@@ -12919,6 +12949,217 @@ test('reusable menus capture visible week, apply with keep/replace/guards, and u
 	if (capacityResult.ok) return;
 	assert.equal(capacityResult.reason, 'capacity');
 	assert.equal(capacityResult.error, plannerMod.MEAL_STORAGE_LIMIT_MESSAGE);
+	assert.doesNotMatch(plannerMod.MEAL_STORAGE_LIMIT_MESSAGE, /proposal/i);
+	assert.match(plannerMod.MEAL_STORAGE_LIMIT_MESSAGE, /meal plan/i);
+	assert.equal(
+		plannerMod.validatePlannerSlotPick({
+			date: '2026-12-14',
+			todayKey: '2026-12-08',
+			mealCount: 3,
+			maxMeals: 3
+		}),
+		plannerMod.MEAL_STORAGE_LIMIT_MESSAGE
+	);
+});
+
+test('partial-week menus normalize dayOffset to 0 and applyMenuToState rebases legacy non-zero offsets', () => {
+	const baseState = dataMod.createNewUserState();
+	const recipeA = baseState.recipes[0]!;
+	const recipeB = baseState.recipes[1]!;
+
+	// Week of Mon 2026-12-07: meals only on Thu 2026-12-10 (offset 3) and Sat 2026-12-12 (offset 5)
+	const captured = plannerMod.captureWeekAsMenu({
+		id: 'menu-partial',
+		name: 'Late-Week Dinners',
+		weekStart: '2026-12-07',
+		meals: [
+			{ id: 'thu-1', date: '2026-12-10', slot: 'Dinner', recipeId: recipeA.id, servings: 4 },
+			{ id: 'sat-1', date: '2026-12-12', slot: 'Dinner', recipeId: recipeB.id, servings: 2 }
+		],
+		recipes: baseState.recipes
+	});
+	assert.equal(captured.ok, true);
+	if (!captured.ok) return;
+	assert.equal(captured.menu.days, 2);
+	assert.deepEqual(
+		captured.menu.items.map((item) => [item.dayOffset, item.slot, item.recipeId]),
+		[
+			[0, 'Dinner', recipeA.id],
+			[2, 'Dinner', recipeB.id]
+		]
+	);
+
+	// Legacy saved menu with non-zero starting offsets (3 and 5) rebases onto startDate
+	const legacyMenu: MealMenu = {
+		id: 'menu-legacy',
+		name: 'Legacy Weekend',
+		days: 2,
+		items: [
+			{ dayOffset: 3, slot: 'Dinner', recipeId: recipeA.id, servings: 4 },
+			{ dayOffset: 5, slot: 'Dinner', recipeId: recipeB.id, servings: 2 }
+		]
+	};
+	let idSeq = 0;
+	const appliedLegacy = plannerMod.applyMenuToState(baseState, {
+		menu: legacyMenu,
+		startDate: '2026-12-09',
+		mode: 'keep',
+		todayKey: '2026-12-09',
+		now: new Date('2026-12-09T12:00:00Z'),
+		createId: () => `legacy-${++idSeq}`
+	});
+	assert.equal(appliedLegacy.ok, true);
+	if (!appliedLegacy.ok) return;
+	assert.equal(appliedLegacy.addedCount, 2);
+	assert.equal(appliedLegacy.skippedPastDates, 0);
+	assert.deepEqual(
+		appliedLegacy.state.meals.map((meal) => [meal.date, meal.recipeId]),
+		[
+			['2026-12-09', recipeA.id],
+			['2026-12-11', recipeB.id]
+		]
+	);
+
+	// Rebasing across valid entries still respects past-date protection
+	const pastLegacy = plannerMod.applyMenuToState(baseState, {
+		menu: legacyMenu,
+		startDate: '2026-12-08',
+		mode: 'keep',
+		todayKey: '2026-12-09',
+		now: new Date('2026-12-09T12:00:00Z'),
+		createId: () => `legacy-past-${++idSeq}`
+	});
+	assert.equal(pastLegacy.ok, true);
+	if (!pastLegacy.ok) return;
+	assert.equal(pastLegacy.skippedPastDates, 1);
+	assert.deepEqual(
+		pastLegacy.state.meals.map((meal) => meal.date),
+		['2026-12-10']
+	);
+});
+
+test('menus panel clamps mid-week default start date to todayKey and pickRecipe renders inline menuApplyError', () => {
+	const thursdayNow = new Date(2026, 11, 10, 12, 0, 0); // Thu 2026-12-10 (week starts Mon 2026-12-07)
+	class FakeThursdayDate extends Date {
+		constructor(...args: unknown[]) {
+			if (args.length === 0) {
+				super(thursdayNow.getTime());
+			} else {
+				super(...(args as [number]));
+			}
+		}
+		static override now() {
+			return thursdayNow.getTime();
+		}
+	}
+
+	const baseState = dataMod.createNewUserState();
+	const recipeA = baseState.recipes[0]!;
+	const savedMenu: MealMenu = {
+		id: 'menu-thu',
+		name: 'Midweek Favorites',
+		days: 2,
+		items: [
+			{ dayOffset: 0, slot: 'Dinner', recipeId: recipeA.id, servings: 4 },
+			{ dayOffset: 1, slot: 'Lunch', note: 'Leftovers' }
+		]
+	};
+
+	// 1. Mid-week SSR of #planner-menus-panel clamps start date to todayKey (2026-12-10)
+	const { html: thursdayPanelHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.kitchen = { ...baseState, meals: [], menus: [savedMenu] };
+		ssrApi.weekOffset = 0;
+		ssrApi.menusPanelOpen = true;
+	}, FakeThursdayDate);
+	assert.match(
+		thursdayPanelHtml,
+		/id="menu-apply-start-date"[^>]*min="2026-12-10"[^>]*value="2026-12-10"/
+	);
+	assert.match(thursdayPanelHtml, />Apply to week<\/button>/);
+	assert.doesNotMatch(thursdayPanelHtml, />Use visible week<\/button>/);
+	assert.doesNotMatch(thursdayPanelHtml, />Use today<\/button>/);
+
+	// 2. Touched start date on mid-week shows "Use today" reset button and "Apply menu" label
+	const { html: thursdayTouchedHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.kitchen = { ...baseState, meals: [], menus: [savedMenu] };
+		ssrApi.weekOffset = 0;
+		ssrApi.menusPanelOpen = true;
+		ssrApi.menuStartDateTouched = true;
+		ssrApi.menuStartDateDraft = '2026-12-12';
+	}, FakeThursdayDate);
+	assert.match(thursdayTouchedHtml, /id="menu-apply-start-date"[^>]*value="2026-12-12"/);
+	assert.match(thursdayTouchedHtml, />Use today<\/button>/);
+	assert.match(thursdayTouchedHtml, />Apply menu<\/button>/);
+
+	// 3. Future week defaults to that week's Monday (2026-12-14) and touched reset says "Use visible week"
+	const { html: futureWeekHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.kitchen = { ...baseState, meals: [], menus: [savedMenu] };
+		ssrApi.weekOffset = 1;
+		ssrApi.menusPanelOpen = true;
+	}, FakeThursdayDate);
+	assert.match(
+		futureWeekHtml,
+		/id="menu-apply-start-date"[^>]*min="2026-12-10"[^>]*value="2026-12-14"/
+	);
+	const { html: futureTouchedHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.kitchen = { ...baseState, meals: [], menus: [savedMenu] };
+		ssrApi.weekOffset = 1;
+		ssrApi.menusPanelOpen = true;
+		ssrApi.menuStartDateTouched = true;
+		ssrApi.menuStartDateDraft = '2026-12-16';
+	}, FakeThursdayDate);
+	assert.match(futureTouchedHtml, />Use visible week<\/button>/);
+
+	// 4. Behavioral harness: toggleMenusPanel + applySavedMenu on Thursday schedules starting 2026-12-10
+	const harness = createReactivePlanner({ customDate: FakeThursdayDate });
+	try {
+		const api = harness.api;
+		api.page = 'planner';
+		api.weekOffset = 0;
+		api.kitchen = { ...baseState, meals: [], menus: [savedMenu] };
+		api.toggleMenusPanel(thursdayNow);
+		assert.equal(api.menusPanelOpen, true);
+		assert.equal(api.menuStartDateDraft, '2026-12-10');
+		api.applySavedMenu(savedMenu, { now: thursdayNow });
+		assert.equal(api.menuApplyError, '');
+		assert.deepEqual(
+			api.kitchen.meals.map((meal) => meal.date),
+			['2026-12-10', '2026-12-11']
+		);
+
+		// 5. Failed menu apply inside pickRecipe keeps modal open and sets menuApplyError
+		const deletedRecipeMenu: MealMenu = {
+			id: 'menu-deleted',
+			name: 'Deleted Recipes Only',
+			days: 1,
+			items: [{ dayOffset: 0, slot: 'Dinner', recipeId: 'missing-recipe-id', servings: 2 }]
+		};
+		api.kitchen = { ...baseState, meals: [], menus: [deletedRecipeMenu] };
+		api.openRecipePicker({ date: '2026-12-10', slot: 'Dinner' });
+		api.pickerTab = 'menus';
+		api.applySavedMenu(deletedRecipeMenu, {
+			startDate: '2026-12-10',
+			closePicker: true,
+			now: thursdayNow
+		});
+		assert.equal(api.modal, 'pickRecipe');
+		assert.equal(api.menuApplyError, 'All recipes in this menu were deleted from your collection.');
+	} finally {
+		harness.dispose();
+		statusMod.resetStatus();
+	}
+
+	// 6. SSR of pickRecipe Saved menus tab renders menuApplyError inside .picker-menus-panel with role="alert"
+	const { html: pickerErrorHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.kitchen = { ...baseState, meals: [], menus: [savedMenu] };
+		ssrApi.modal = 'pickRecipe';
+		ssrApi.pickerTab = 'menus';
+		ssrApi.menuApplyError = plannerMod.MEAL_STORAGE_LIMIT_MESSAGE;
+	}, FakeThursdayDate);
+	assert.match(
+		pickerErrorHtml,
+		/<div class="picker-menus-panel\b[^"]*"[^>]*>[\s\S]*?<p class="error" role="alert">Your meal plan reached the kitchen storage limit\. Remove some meals to make room first\.<\/p>/
+	);
 });
 
 test('pickerQuery filters pre-ranked pickerBaseRecipes with zero rankRecipes or evaluateRecipeConflicts calls and refreshes on kitchen changes', () => {
