@@ -32,6 +32,8 @@
 		listPantryCategories,
 		sortPantryItems,
 		summarizePantryStock,
+		type PantryCategoryGroup,
+		type PantryCategoryOption,
 		type PantryDraft,
 		type PantrySort,
 		type PantryStockFilter
@@ -68,6 +70,10 @@
 		collapsedPantryCategories = $bindable<Record<string, boolean>>({}),
 		pantryCategoryTabs = $bindable<HTMLDivElement | null>(null),
 		pantryCategoryOverflow = $bindable(measureFilterTabsOverflow(null)),
+		filteredPantry: providedFilteredPantry,
+		groupedPantry: providedGroupedPantry,
+		visiblePantry: providedVisiblePantry,
+		pantryCategories: providedPantryCategories,
 		now = new Date(),
 		hasSampleRecords,
 		scanBusy,
@@ -106,6 +112,10 @@
 		collapsedPantryCategories?: Record<string, boolean>;
 		pantryCategoryTabs?: HTMLDivElement | null;
 		pantryCategoryOverflow?: { left: boolean; right: boolean };
+		filteredPantry?: AppState['pantry'];
+		groupedPantry?: PantryCategoryGroup[];
+		visiblePantry?: AppState['pantry'];
+		pantryCategories?: PantryCategoryOption[];
 		now?: Date;
 		hasSampleRecords: boolean;
 		scanBusy: boolean;
@@ -143,20 +153,28 @@
 	let pantryStockSummary = $derived(summarizePantryStock(pantry, now));
 	let stockOptions = $derived(buildPantryStockOptions(pantryStockSummary));
 	let filteredPantry = $derived(
-		filterPantryItems(
-			pantry,
-			{
-				query: pantryQuery,
-				category: pantryCategory,
-				expiry: pantryFilter,
-				stock: pantryStock
-			},
-			now
-		)
+		providedFilteredPantry ??
+			filterPantryItems(
+				pantry,
+				{
+					query: pantryQuery,
+					category: pantryCategory,
+					expiry: pantryFilter,
+					stock: pantryStock
+				},
+				now
+			)
 	);
-	let visiblePantry = $derived(sortPantryItems(filteredPantry, pantrySort));
 	let shouldGroupPantry = $derived(pantrySort === 'category' && pantryCategory === 'all');
-	let groupedPantry = $derived(shouldGroupPantry ? groupPantryByCategory(filteredPantry) : []);
+	let groupedPantry = $derived(
+		providedGroupedPantry ?? (shouldGroupPantry ? groupPantryByCategory(filteredPantry) : [])
+	);
+	let visiblePantry = $derived(
+		providedVisiblePantry ??
+			(shouldGroupPantry
+				? groupedPantry.flatMap((group) => group.items)
+				: sortPantryItems(filteredPantry, pantrySort))
+	);
 	let pantryRowLabels = $derived.by(() => {
 		const disambiguateUseFirst = createLabelDisambiguator();
 		const disambiguateRestock = createLabelDisambiguator();
@@ -224,7 +242,9 @@
 		}
 		return map;
 	});
-	let pantryCategories = $derived(listPantryCategories(pantry, pantryCategory));
+	let pantryCategories = $derived(
+		providedPantryCategories ?? listPantryCategories(pantry, pantryCategory)
+	);
 	let pantryCategorySuggestions = $derived(buildPantryCategorySuggestions(pantryCategories));
 	let expiryOptions = $derived(buildPantryExpiryOptions(pantry, now));
 	let expiredInStockCount = $derived(
@@ -1040,7 +1060,7 @@
 	{#if pantryDraft}<datalist id="pantry-category-suggestions">
 			{#each pantryCategorySuggestions as suggestion}<option value={suggestion}></option>{/each}
 		</datalist>{/if}
-	{#if visiblePantry.length}<div class="table-head" aria-hidden="true">
+	{#if filteredPantry.length}<div class="table-head" aria-hidden="true">
 			<span>INGREDIENT</span><span>AMOUNT</span><span>BEST BEFORE</span><span></span>
 		</div>
 		{#if shouldGroupPantry}<div class="pantry-sections">
@@ -1105,7 +1125,7 @@
 		<Carrot size={40} />
 		<h2>No ingredients yet</h2>
 		<p>Add a few things from your fridge to get started.</p>
-	</div>{:else if !visiblePantry.length}<div class="empty-state filtered-pantry-empty">
+	</div>{:else if !filteredPantry.length}<div class="empty-state filtered-pantry-empty">
 		<Carrot size={34} />
 		<h2>No matching ingredients</h2>
 		<p>Try another search, stock, category, or expiry filter.</p>
@@ -1410,12 +1430,13 @@
 		cursor: pointer;
 	}
 	.pantry-stock-toggle.in-stock {
-		border-color: color-mix(in srgb, var(--green) 42%, var(--line));
-		background: color-mix(in srgb, var(--green) 12%, var(--surface));
-		color: var(--green);
+		border-color: var(--chip-active-border);
+		background: var(--chip-active-bg);
+		color: var(--ink);
+		font-weight: 600;
 	}
 	.pantry-stock-toggle.in-stock:hover {
-		background: color-mix(in srgb, var(--green) 18%, var(--surface));
+		background: var(--wash);
 	}
 	.pantry-stock-toggle.out-of-stock:hover {
 		background: var(--wash);

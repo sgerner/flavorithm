@@ -17,8 +17,8 @@ import {
 	activeMealPlanScopes,
 	activeRecipeScopeIds,
 	convertCompatibleQuantity,
-	findPantryMergeDestination,
-	isShoppingItemDismissed,
+	createPantryMergeIndex,
+	createShoppingDismissalMatcher,
 	pantryAffectedMealPlanScopes,
 	refreshMealPlanScopes,
 	refreshRecipeShopping,
@@ -1656,11 +1656,12 @@ function mergeBackupIntoLiveKitchenDetailed(
 
 	const pantry = live.pantry;
 	const pantryIds = new Set(pantry.map((item) => item.id));
+	const pantryIndex = createPantryMergeIndex(pantry);
 	for (const item of backup.pantry) {
 		if (pantryIds.has(item.id)) continue;
 		const canConsolidate = !item.sample && !item.expires?.trim();
 		if (canConsolidate) {
-			const destination = findPantryMergeDestination(pantry, item.name, item.unit);
+			const destination = pantryIndex.find(item.name, item.unit);
 			if (destination) {
 				const converted = convertCompatibleQuantity(item.quantity, item.unit, destination.unit);
 				if (converted !== undefined) {
@@ -1702,6 +1703,7 @@ function mergeBackupIntoLiveKitchenDetailed(
 			}
 		}
 		pantry.push(item);
+		pantryIndex.add(item);
 		pantryIds.add(item.id);
 		addedCounts.pantry += 1;
 	}
@@ -1718,9 +1720,10 @@ function mergeBackupIntoLiveKitchenDetailed(
 
 	const shopping = live.shopping;
 	const shoppingIds = new Set(shopping.map((item) => item.id));
+	const isDismissed = createShoppingDismissalMatcher(live.dismissedShopping);
 	for (const item of backup.shopping) {
 		if (shoppingIds.has(item.id)) continue;
-		if (isShoppingItemDismissed(live.dismissedShopping, item)) continue;
+		if (isDismissed(item)) continue;
 		shopping.push(item);
 		shoppingIds.add(item.id);
 		addedCounts.shopping += 1;

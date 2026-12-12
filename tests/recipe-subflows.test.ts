@@ -646,7 +646,9 @@ test('layered Escape ignores defaultPrevented and dismisses modal, editingRecipe
 		shoppingVoiceActive: true,
 		shoppingEditActive: true,
 		shoppingNoteEditActive: true,
-		pantryDraft: pantryEdit
+		pantryDraft: pantryEdit,
+		renamingMenuId: 'menu-1',
+		menusPanelOpen: true
 	});
 
 	// Non-Escape keys and defaultPrevented Escape (e.g. ButlerChat or pantry input) are ignored.
@@ -744,8 +746,23 @@ test('layered Escape ignores defaultPrevented and dismisses modal, editingRecipe
 	assert.equal(step.dismissed, 'pantryDraft');
 	state = step.state;
 	assert.equal(state.pantryDraft, null);
+	assert.equal(state.renamingMenuId, 'menu-1');
+	assert.equal(state.menusPanelOpen, true);
 
-	// 10th Escape with nothing open is a no-op.
+	// 10th Escape cancels inline menu rename without closing menusPanel.
+	step = dismissEscapeLayer({ key: 'Escape' }, state);
+	assert.equal(step.dismissed, 'menuRename');
+	state = step.state;
+	assert.equal(state.renamingMenuId, '');
+	assert.equal(state.menusPanelOpen, true);
+
+	// 11th Escape closes menusPanel.
+	step = dismissEscapeLayer({ key: 'Escape' }, state);
+	assert.equal(step.dismissed, 'menusPanel');
+	state = step.state;
+	assert.equal(state.menusPanelOpen, false);
+
+	// 12th Escape with nothing open is a no-op.
 	step = dismissEscapeLayer({ key: 'Escape' }, state);
 	assert.equal(step.dismissed, 'none');
 });
