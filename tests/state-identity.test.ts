@@ -507,3 +507,74 @@ test('AI, models, recipe-import, connections, voice, state, and cover endpoints 
 	assert.equal(coverGet.status, 200);
 	assert.equal(coverGet.headers.get('cache-control'), 'private, no-store');
 });
+
+test('GET /api/state and GET /api/auth?hydrate=1 read state and ETag in one query and enforce stale household and missing user errors', async () => {
+	const { user } = await backend.registerUser(
+		'Hydrate Single Query',
+		'hydrate-single-query@example.test',
+		'hydrate single query password'
+	);
+	const expectedEtag = backend.getStateEtag(user);
+
+	const db = backend.getDatabase();
+	const originalPrepare = db.prepare.bind(db);
+	const countQueries = async <T>(
+		fn: () => Promise<T> | T
+	): Promise<{ result: T; queries: number }> => {
+		let queries = 0;
+		db.prepare = ((...args: Parameters<typeof originalPrepare>) => {
+			queries += 1;
+			return originalPrepare(...args);
+		}) as typeof db.prepare;
+		try {
+			return { result: await fn(), queries };
+		} finally {
+			db.prepare = originalPrepare;
+		}
+	};
+
+	const { result: stateRes, queries: stateQueries } = await countQueries(() =>
+		route.GET({ locals: { user } } as never)
+	);
+	assert.equal(stateQueries, 1);
+	assert.equal(stateRes.status, 200);
+	assert.equal(stateRes.headers.get('etag'), expectedEtag);
+	const stateBody = await stateRes.json();
+	assert.ok(stateBody.state);
+	assert.equal(stateBody.userId, user.id);
+	assert.equal(stateBody.householdId, user.householdId);
+
+	const { result: authRes, queries: authQueries } = await countQueries(() =>
+		authRoute.GET({
+			locals: { user, authMode: 'local' },
+			url: new URL('https://flavorithm.example/api/auth?hydrate=1')
+		} as never)
+	);
+	assert.equal(authQueries, 1);
+	assert.equal(authRes.status, 200);
+	assert.equal(authRes.headers.get('etag'), expectedEtag);
+	const authBody = await authRes.json();
+	assert.equal(authBody.etag, expectedEtag);
+	assert.deepEqual(authBody.state, stateBody.state);
+
+	// Stale household on locals.user returns 409 IDENTITY_MISMATCH_CODE from getStateWithEtag
+	const staleHouseholdRes = await route.GET({
+		locals: { user: { ...user, householdId: 'stale-household-id' } }
+	} as never);
+	assert.equal(staleHouseholdRes.status, 409);
+	assert.equal((await staleHouseholdRes.json()).code, IDENTITY_MISMATCH_CODE);
+
+	// Missing user on locals.user returns 401 Authentication required from getStateWithEtag
+	const missingUserRes = await route.GET({
+		locals: { user: { ...user, id: 'missing-user-id' } }
+	} as never);
+	assert.equal(missingUserRes.status, 401);
+	assert.deepEqual(await missingUserRes.json(), { error: 'Authentication required' });
+
+	// Missing household_state omits the ETag header
+	db.prepare('DELETE FROM household_state WHERE household_id = ?').run(user.householdId);
+	const emptyStateRes = await route.GET({ locals: { user } } as never);
+	assert.equal(emptyStateRes.status, 200);
+	assert.equal(emptyStateRes.headers.get('etag'), null);
+	assert.equal((await emptyStateRes.json()).state, null);
+});

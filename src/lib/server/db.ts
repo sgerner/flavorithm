@@ -19,7 +19,6 @@ import {
 	hasIdentityPreconditionMismatch
 } from '#lib/identity-headers.ts';
 import {
-	appStateSchema,
 	preferencesSchema,
 	validateKitchenState,
 	validateKitchenStateInPlace
@@ -1507,20 +1506,42 @@ function sanitizePersonalPreferences(preferences: Preferences): Preferences {
 		: rest;
 }
 
-export function getState(user: User): AppState | null {
-	assertCurrentHousehold(user);
+type StateWithEtagRow = {
+	household_id: string;
+	state_json: string | null;
+	household_version: number | null;
+	preferences_json: string | null;
+	preferences_version: number | null;
+};
+
+export function getStateWithEtag(user: User): { state: AppState | null; etag: string | null } {
 	const row = db
-		.prepare('SELECT state_json FROM household_state WHERE household_id = ?')
-		.get(user.householdId) as { state_json: string } | undefined;
-	if (!row) return null;
+		.prepare(
+			`SELECT users.household_id,
+			        household_state.state_json,
+			        household_state.version AS household_version,
+			        user_preferences.preferences_json,
+			        user_preferences.version AS preferences_version
+			 FROM users
+			 LEFT JOIN household_state ON household_state.household_id = users.household_id
+			 LEFT JOIN user_preferences ON user_preferences.user_id = users.id
+			 WHERE users.id = ?`
+		)
+		.get(user.id) as StateWithEtagRow | undefined;
+	if (!row) throw new ApiError(401, 'Authentication required');
+	if (row.household_id !== user.householdId) {
+		throw new ApiError(
+			409,
+			'Your household changed. Reload the latest kitchen and try again.',
+			IDENTITY_MISMATCH_CODE
+		);
+	}
+	if (row.state_json === null) return { state: null, etag: null };
 	try {
 		const shared = JSON.parse(row.state_json) as Omit<AppState, 'preferences'>;
-		const preferenceRow = db
-			.prepare('SELECT preferences_json FROM user_preferences WHERE user_id = ?')
-			.get(user.id) as { preferences_json: string } | undefined;
 		const preferences = sanitizePersonalPreferences(
-			preferenceRow
-				? (JSON.parse(preferenceRow.preferences_json) as Preferences)
+			row.preferences_json !== null
+				? (JSON.parse(row.preferences_json) as Preferences)
 				: DEFAULT_PREFERENCES
 		);
 		const rawRatings =
@@ -1534,11 +1555,24 @@ export function getState(user: User): AppState | null {
 				? householdRecipe
 				: { ...householdRecipe, rating: personalRating };
 		});
-		const parsed = appStateSchema.safeParse({ ...shared, recipes, preferences });
-		return parsed.success ? parsed.data : null;
+		const state = validateKitchenStateInPlace({ ...shared, recipes, preferences });
+		if (!state) return { state: null, etag: null };
+		return {
+			state,
+			etag: formatStateEtag(
+				user.householdId,
+				user.id,
+				row.household_version ?? 0,
+				row.preferences_version ?? 0
+			)
+		};
 	} catch {
-		return null;
+		return { state: null, etag: null };
 	}
+}
+
+export function getState(user: User): AppState | null {
+	return getStateWithEtag(user).state;
 }
 
 type StateVersionRow = {

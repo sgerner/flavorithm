@@ -2208,11 +2208,29 @@ export type IndexedPantryLot = {
 
 export type PantryLotIndex = Map<string, IndexedPantryLot[]>;
 
+export type PantryReadinessFilter = 'ready' | 'almost' | 'any';
+
 export type RecipePantryMatch = {
 	matchedCount: number;
 	available: number;
 	expiring: number;
+	totalRequired: number;
+	coveredCount: number;
+	missingCount: number;
 };
+
+export function matchesPantryReadiness(
+	match: RecipePantryMatch,
+	readiness: PantryReadinessFilter = 'any'
+): boolean {
+	if (readiness === 'ready') {
+		return match.totalRequired > 0 && match.missingCount === 0;
+	}
+	if (readiness === 'almost') {
+		return match.available > 0 && match.missingCount >= 1 && match.missingCount <= 2;
+	}
+	return match.available > 0;
+}
 
 function roundLotQuantity(value: number): number {
 	const rounded = Math.round(value * 1_000_000) / 1_000_000;
@@ -2271,10 +2289,13 @@ function allocateRecipePantry(
 	options: { servings?: number; now?: Date; trackConsumption?: boolean } = {}
 ): RecipePantryMatch & { consumedLots: WorkingLot[]; uncoveredByBucket: Map<string, number> } {
 	const trackConsumption = Boolean(options.trackConsumption);
-	const emptyResult = () => ({
+	const emptyResult = (totalRequired = 0) => ({
 		matchedCount: 0,
 		available: 0,
 		expiring: 0,
+		totalRequired,
+		coveredCount: 0,
+		missingCount: totalRequired,
 		consumedLots: trackConsumption ? [] : EMPTY_CONSUMED_LOTS,
 		uncoveredByBucket: trackConsumption ? new Map<string, number>() : EMPTY_UNCOVERED_BY_BUCKET
 	});
@@ -2288,7 +2309,21 @@ function allocateRecipePantry(
 		? indexUsablePantry(pantryOrIndex, safeNow)
 		: pantryOrIndex;
 	if (!trackConsumption && index.size === 0) {
-		return emptyResult();
+		const requiredBuckets = new Set<string>();
+		for (const ingredient of recipe.ingredients) {
+			if (
+				!Number.isFinite(ingredient.quantity) ||
+				!(ingredient.quantity > 0) ||
+				!ingredient.unit.trim()
+			) {
+				continue;
+			}
+			const normalizedName = normalizeName(ingredient.name);
+			if (!normalizedName) continue;
+			const unit = unitInfo(ingredient.unit);
+			requiredBuckets.add(`${normalizedName}\u0000${unit.dimension}`);
+		}
+		return emptyResult(requiredBuckets.size);
 	}
 	const scale =
 		options.servings !== undefined &&
@@ -2414,19 +2449,35 @@ function allocateRecipePantry(
 	}
 
 	if (!buckets.size) {
-		return { matchedCount, available: 0, expiring: 0, consumedLots, uncoveredByBucket };
+		return {
+			matchedCount,
+			available: 0,
+			expiring: 0,
+			totalRequired: 0,
+			coveredCount: 0,
+			missingCount: 0,
+			consumedLots,
+			uncoveredByBucket
+		};
 	}
 	let availabilitySum = 0;
 	let expiringSum = 0;
+	let missingCount = 0;
 	for (const bucket of buckets.values()) {
+		if (bucket.uncoveredBase > 0) missingCount += 1;
 		availabilitySum +=
 			bucket.uncoveredBase === 0 ? 1 : Math.min(1, bucket.allocatedBase / bucket.requiredBase);
 		expiringSum += Math.min(1, bucket.expiringBase / bucket.requiredBase);
 	}
+	const totalRequired = buckets.size;
+	const coveredCount = totalRequired - missingCount;
 	return {
 		matchedCount,
-		available: availabilitySum / buckets.size,
-		expiring: expiringSum / buckets.size,
+		available: availabilitySum / totalRequired,
+		expiring: expiringSum / totalRequired,
+		totalRequired,
+		coveredCount,
+		missingCount,
 		consumedLots,
 		uncoveredByBucket
 	};
@@ -2441,10 +2492,11 @@ export function matchRecipePantry(
 	pantryOrIndex: Ingredient[] | PantryLotIndex,
 	now: Date = new Date()
 ): RecipePantryMatch {
-	const { matchedCount, available, expiring } = allocateRecipePantry(recipe, pantryOrIndex, {
-		now
-	});
-	return { matchedCount, available, expiring };
+	const { matchedCount, available, expiring, totalRequired, coveredCount, missingCount } =
+		allocateRecipePantry(recipe, pantryOrIndex, {
+			now
+		});
+	return { matchedCount, available, expiring, totalRequired, coveredCount, missingCount };
 }
 
 /**
