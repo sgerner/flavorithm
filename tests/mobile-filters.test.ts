@@ -351,6 +351,17 @@ test('+page.svelte renders Filters DisclosureButton with aria-controls, badge, a
 	assert.ok(collapsedIds.get('recipe-rating-select'));
 	assert.ok(collapsedIds.get('recipe-sort-select'));
 
+	const randomBtn = queryAll(
+		collapsedDoc,
+		(el) => el.tag === 'button' && hasClass(el, 'recipe-random-button')
+	)[0];
+	assert.ok(randomBtn, 'expected .recipe-random-button to remain rendered in toolbar');
+	assert.equal(
+		queryAll(panel, (el) => el.tag === 'button' && hasClass(el, 'recipe-random-button')).length,
+		0,
+		'Pick random button should stay outside the collapsed #recipe-filters-panel'
+	);
+
 	const expandedDoc = renderWith((api) => {
 		api.mobileFiltersOpen = true;
 		api.ratingFilter = '4+';
