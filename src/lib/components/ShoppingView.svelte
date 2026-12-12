@@ -31,15 +31,11 @@
 	import {
 		countRemainingShoppingItems,
 		createShoppingAttributionIndex,
-		deleteShoppingItem,
 		deriveMealPlanScopeBarState,
 		deriveShoppingItemAttribution,
 		filterShoppingItems,
 		MAX_SHOPPING_RANGE_DAYS,
 		normalizeShoppingItem,
-		revertShoppingItem,
-		resolveShoppingFilter,
-		restoreShoppingItem,
 		setShoppingItemChecked,
 		sortShoppingItems,
 		validateShoppingDateRange,
@@ -53,12 +49,8 @@
 	} from '#lib/kitchen-workflows.ts';
 	import {
 		activeOptionId,
-		addQuickShoppingItems,
 		buildShoppingQuickAddIndex,
-		clearShoppingItemNote,
-		commitShoppingDraft,
 		commitShoppingNoteDraft,
-		formatPinnedQuickAddNotice,
 		rankShoppingQuickAddSuggestions,
 		resolveNextSurvivingRowId,
 		SHOPPING_SORT_OPTIONS,
@@ -66,8 +58,6 @@
 		shoppingProgressPercent,
 		shoppingSourceLabel,
 		stepPickerActive,
-		switchShoppingDraft,
-		switchShoppingNoteDraft,
 		type ShoppingDraftWithId,
 		type ShoppingNoteDraft,
 		type ShoppingQuickAddSelection,
@@ -108,7 +98,6 @@
 		showVoiceBanner = false,
 		voiceSession,
 		commitInlineEdits,
-		notify,
 		onAnnounceFilter,
 		onExportList,
 		onDictateShopping,
@@ -177,25 +166,24 @@
 		showVoiceBanner?: boolean;
 		voiceSession?: Snippet;
 		commitInlineEdits: () => void;
-		notify: (message: string, undo?: () => void) => void;
 		onAnnounceFilter?: (debounced?: boolean) => void;
 		onExportList: () => void;
 		onDictateShopping: () => void;
 		onMovePurchasedToPantry: (selectedIds?: string[]) => void;
 		onBrowseRecipes: () => void;
-		onAddQuickItem?: (selection?: ShoppingQuickAddSelection) => void;
+		onAddQuickItem: (selection?: ShoppingQuickAddSelection) => void;
 		onShoppingInput?: (value: string) => void;
-		onRemoveItem?: (item: AppState['shopping'][number]) => void | Promise<void>;
-		onStartEdit?: (
+		onRemoveItem: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onStartEdit: (
 			item: AppState['shopping'][number],
 			field?: 'name' | 'quantity' | 'unit'
 		) => void | Promise<void>;
-		onFinishEdit?: (item: AppState['shopping'][number]) => void | Promise<void>;
-		onCancelEdit?: (item: AppState['shopping'][number]) => void | Promise<void>;
-		onStartEditNote?: (item: AppState['shopping'][number]) => void | Promise<void>;
-		onFinishEditNote?: (item: AppState['shopping'][number]) => void | Promise<void>;
-		onClearNote?: (item: AppState['shopping'][number]) => void | Promise<void>;
-		onCancelEditNote?: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onFinishEdit: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onCancelEdit: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onStartEditNote: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onFinishEditNote: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onClearNote: (item: AppState['shopping'][number]) => void | Promise<void>;
+		onCancelEditNote: (item: AppState['shopping'][number]) => void | Promise<void>;
 		onSelectSource?: (sourceKey: string) => void;
 		onClearScope?: () => void;
 		onOpenAttributionRecipe?: (dish: ShoppingDishLink) => void;
@@ -452,12 +440,6 @@
 		if (!editingShoppingId) pinnedShoppingRow = null;
 	}
 
-	function capturePinnedShoppingRow(itemId: string) {
-		if (pinnedShoppingRow?.id === itemId) return;
-		const index = visibleShopping.findIndex((entry) => entry.id === itemId);
-		pinnedShoppingRow = index >= 0 ? { id: itemId, index } : null;
-	}
-
 	function computeSurvivingShoppingIds(): string[] {
 		const pinnedIds = [editingShoppingId, editingShoppingNoteId].filter(Boolean);
 		const filtered = filterShoppingItems(kitchen.shopping, shoppingFilter, shoppingSourceFilter, {
@@ -481,139 +463,31 @@
 		item: AppState['shopping'][number],
 		field: 'name' | 'quantity' | 'unit' = 'quantity'
 	) {
-		if (onStartEdit) {
-			await onStartEdit(item, field);
-			return;
-		}
-		capturePinnedShoppingRow(item.id);
-		if (editingShoppingNoteId) {
-			commitShoppingNoteDraft(kitchen.shopping, editingShoppingNoteId, editingShoppingNoteDraft);
-			editingShoppingNoteId = '';
-			editingShoppingNoteDraft = null;
-			editingShoppingNoteSnapshot = null;
-		}
-		const switched = switchShoppingDraft(
-			kitchen.shopping,
-			editingShoppingId,
-			editingShoppingDraft,
-			item
-		);
-		editingShoppingSnapshot = switched.snapshot;
-		editingShoppingId = switched.id;
-		editingShoppingDraft = switched.draft;
-		await tick();
-		focusFirstMatching(
-			[`[data-shopping-${field}="${escapeSelectorValue(item.id)}"]`],
-			activeFocusDoc()
-		);
+		await onStartEdit(item, field);
 	}
 
 	async function startEditingShoppingNote(item: AppState['shopping'][number]) {
-		if (onStartEditNote) {
-			await onStartEditNote(item);
-			return;
-		}
-		capturePinnedShoppingRow(item.id);
-		if (editingShoppingId) {
-			commitShoppingDraft(kitchen.shopping, editingShoppingId, editingShoppingDraft);
-			editingShoppingId = '';
-			editingShoppingDraft = null;
-			editingShoppingSnapshot = null;
-		}
-		const switched = switchShoppingNoteDraft(
-			kitchen.shopping,
-			editingShoppingNoteId,
-			editingShoppingNoteDraft,
-			item
-		);
-		editingShoppingNoteSnapshot = switched.snapshot;
-		editingShoppingNoteId = switched.id;
-		editingShoppingNoteDraft = switched.draft;
-		await tick();
-		focusFirstMatching(
-			[`[data-shopping-note="${escapeSelectorValue(item.id)}"]`],
-			activeFocusDoc()
-		);
+		await onStartEditNote(item);
 	}
 
 	async function finishEditingShoppingNote(item: AppState['shopping'][number]) {
-		if (onFinishEditNote) {
-			await onFinishEditNote(item);
-			return;
-		}
-		const id = item.id;
-		applyShoppingNoteEdit(item);
-		clearEditingShoppingNoteState();
-		await tick();
-		focusFirstMatching(shoppingFocusSelectors(id, 'note'), activeFocusDoc());
+		await onFinishEditNote(item);
 	}
 
 	async function clearShoppingNote(item: AppState['shopping'][number]) {
-		if (onClearNote) {
-			await onClearNote(item);
-			return;
-		}
-		const id = item.id;
-		const previousNote = (
-			(editingShoppingNoteId === id ? editingShoppingNoteSnapshot?.note : undefined) ??
-			item.note ??
-			''
-		).trim();
-		const cleared = clearShoppingItemNote(kitchen.shopping, id);
-		clearEditingShoppingNoteState();
-		if (cleared && previousNote) {
-			notify(`Note cleared for ${item.name}.`, () => {
-				const current = kitchen.shopping.find((entry) => entry.id === id);
-				if (!current) return;
-				if (editingShoppingNoteId === id) clearEditingShoppingNoteState();
-				normalizeShoppingItem(current, {
-					name: current.name,
-					quantity: current.quantity,
-					unit: current.unit,
-					note: previousNote
-				});
-			});
-		}
-		await tick();
-		focusFirstMatching(shoppingFocusSelectors(id, 'note'), activeFocusDoc());
+		await onClearNote(item);
 	}
 
 	async function cancelEditingShoppingNote(item: AppState['shopping'][number]) {
-		if (onCancelEditNote) {
-			await onCancelEditNote(item);
-			return;
-		}
-		const id = editingShoppingNoteId;
-		if (id !== item.id) return;
-		if (editingShoppingNoteSnapshot) revertShoppingItem(item, editingShoppingNoteSnapshot);
-		clearEditingShoppingNoteState();
-		await tick();
-		focusFirstMatching(shoppingFocusSelectors(id, 'note'), activeFocusDoc());
+		await onCancelEditNote(item);
 	}
 
 	async function finishEditingShoppingItem(item: AppState['shopping'][number]) {
-		if (onFinishEdit) {
-			await onFinishEdit(item);
-			return;
-		}
-		const id = item.id;
-		applyShoppingEdit(item);
-		clearEditingShoppingState();
-		await tick();
-		focusFirstMatching(shoppingFocusSelectors(id, 'edit'), activeFocusDoc());
+		await onFinishEdit(item);
 	}
 
 	async function cancelEditingShoppingItem(item: AppState['shopping'][number]) {
-		if (onCancelEdit) {
-			await onCancelEdit(item);
-			return;
-		}
-		const id = editingShoppingId;
-		if (id !== item.id) return;
-		if (editingShoppingSnapshot) revertShoppingItem(item, editingShoppingSnapshot);
-		clearEditingShoppingState();
-		await tick();
-		focusFirstMatching(shoppingFocusSelectors(id, 'edit'), activeFocusDoc());
+		await onCancelEdit(item);
 	}
 
 	async function toggleShoppingItemChecked(item: AppState['shopping'][number]) {
@@ -640,44 +514,7 @@
 	}
 
 	async function removeShoppingItem(item: AppState['shopping'][number]) {
-		if (onRemoveItem) {
-			await onRemoveItem(item);
-			return;
-		}
-		const previousIds = visibleShopping.map((entry) => entry.id);
-		if (editingShoppingId === item.id) clearEditingShoppingState();
-		if (editingShoppingNoteId === item.id) clearEditingShoppingNoteState();
-		if (recentlyAddedShoppingIds.includes(item.id)) {
-			recentlyAddedShoppingIds = recentlyAddedShoppingIds.filter((id) => id !== item.id);
-		}
-		const removed = structuredClone($state.snapshot(item));
-		kitchen.shopping = deleteShoppingItem(kitchen, removed.id);
-		if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-			clearEditingShoppingState();
-		if (
-			editingShoppingNoteId &&
-			!kitchen.shopping.some((entry) => entry.id === editingShoppingNoteId)
-		)
-			clearEditingShoppingNoteState();
-		shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
-		if (kitchen.shopping.length === 0 && shoppingQuery) shoppingQuery = '';
-		notify(`${item.name} removed.`, () => {
-			if (editingShoppingId === removed.id) clearEditingShoppingState();
-			if (editingShoppingNoteId === removed.id) clearEditingShoppingNoteState();
-			kitchen.shopping = restoreShoppingItem(kitchen, removed);
-			if (editingShoppingId && !kitchen.shopping.some((entry) => entry.id === editingShoppingId))
-				clearEditingShoppingState();
-			if (
-				editingShoppingNoteId &&
-				!kitchen.shopping.some((entry) => entry.id === editingShoppingNoteId)
-			)
-				clearEditingShoppingNoteState();
-			shoppingFilter = resolveShoppingFilter(kitchen.shopping, shoppingFilter);
-		});
-		const survivingIds = computeSurvivingShoppingIds();
-		const nextRowId = resolveNextSurvivingRowId(previousIds, removed.id, survivingIds);
-		await tick();
-		focusFirstMatching(shoppingFocusSelectors(nextRowId, 'remove'), activeFocusDoc());
+		await onRemoveItem(item);
 	}
 
 	const quickAddComboboxId = $props.id();
@@ -769,51 +606,7 @@
 
 	function addShoppingQuickItem(selection?: ShoppingQuickAddSelection) {
 		closeQuickAddSuggestions();
-		if (onAddQuickItem) {
-			onAddQuickItem(selection);
-			return;
-		}
-		const result = addQuickShoppingItems(
-			kitchen.shopping,
-			shoppingText,
-			shoppingVoiceInput,
-			selection
-		);
-		if (result.cleared) {
-			shoppingText = '';
-			shoppingVoiceInput = false;
-		}
-		if (result.addedIds.length > 0) {
-			const addedIdSet = new Set(result.addedIds);
-			const addedItems = kitchen.shopping.filter((entry) => addedIdSet.has(entry.id));
-			const visibleAddedIds = new Set(
-				filterShoppingItems(addedItems, shoppingFilter, shoppingSourceFilter, {
-					query: shoppingQuery,
-					recipesById,
-					meals: kitchen.meals,
-					attributionIndex
-				}).map((entry) => entry.id)
-			);
-			const hiddenAdded = addedItems.filter((entry) => !visibleAddedIds.has(entry.id));
-			if (hiddenAdded.length > 0) {
-				const mergedPinned = new Set(recentlyAddedShoppingIds);
-				for (const entry of hiddenAdded) mergedPinned.add(entry.id);
-				recentlyAddedShoppingIds = [...mergedPinned];
-				const sourceLabel =
-					shoppingSourceFilter !== 'all'
-						? activeSourceOption?.shortLabel || shoppingSourceLabel(shoppingSourceFilter)
-						: undefined;
-				notify(
-					formatPinnedQuickAddNotice(hiddenAdded, {
-						query: shoppingQuery,
-						sourceLabel,
-						capped: Boolean(result.notice)
-					})
-				);
-				return;
-			}
-		}
-		if (result.notice) notify(result.notice);
+		onAddQuickItem(selection);
 	}
 
 	async function handleMovePurchased() {
