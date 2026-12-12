@@ -551,6 +551,9 @@ function injectPlannerHook(svelteSource: string): string {
 		applyWeekServingsPreset,
 		stepWeekServingsDraft,
 		submitWeekServings,
+		get clearableVisibleWeekEntries() { return clearableVisibleWeekEntries; },
+		clearVisibleWeek,
+		clearPlannerDay,
 		shareMealPlan,
 		expandActiveShoppingRange,
 		get mealPlanScopeBar() { return mealPlanScopeBar; },
@@ -964,6 +967,9 @@ type PlannerHarnessApi = {
 	applyWeekServingsPreset: (servings: number) => void;
 	stepWeekServingsDraft: (delta: -1 | 1) => void;
 	submitWeekServings: (event?: SubmitEvent, now?: Date) => void | Promise<void>;
+	readonly clearableVisibleWeekEntries: ReturnType<typeof plannerMod.scheduledMealsForWeek>;
+	clearVisibleWeek: (now?: Date) => void;
+	clearPlannerDay: (dayKey: string, now?: Date) => void;
 	shareMealPlan: () => Promise<void>;
 	expandActiveShoppingRange: (now?: Date) => void;
 	readonly mealPlanScopeBar: ReturnType<typeof workflowsMod.deriveMealPlanScopeBarState>;
@@ -13152,6 +13158,200 @@ test('menus panel clamps mid-week default start date to todayKey and pickRecipe 
 		pickerErrorHtml,
 		/<div class="picker-menus-panel\b[^"]*"[^>]*>[\s\S]*?<p class="error" role="alert">Your meal plan reached the kitchen storage limit\. Remove some meals to make room first\.<\/p>/
 	);
+});
+
+test('Clear week and Clear day bulk actions preserve cooked meals, reconcile shopping, support 3-way Undo, and toggle SSR disabled/visibility states', () => {
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		api.page = 'planner';
+		const monday = api.dateKey(api.week[0]!);
+		const tuesday = api.dateKey(api.week[1]!);
+		const wednesday = api.dateKey(api.week[2]!);
+		const nextMondayDate = new Date(api.week[0]!);
+		nextMondayDate.setDate(nextMondayDate.getDate() + 7);
+		const nextMonday = api.dateKey(nextMondayDate);
+		const fixedNow = new Date(`${monday}T12:00:00.000Z`);
+
+		const pasta = makeRecipe('rec-pasta', 'Herb Lemon Pasta');
+		pasta.servings = 2;
+		pasta.ingredients = [{ name: 'spaghetti', quantity: 200, unit: 'g' }];
+		const bowl = makeRecipe('rec-bowl', 'Roasted Veggie Bowl');
+		bowl.servings = 2;
+		bowl.ingredients = [{ name: 'chickpeas', quantity: 1, unit: 'can' }];
+
+		let seeded: AppState = {
+			...dataMod.createNewUserState(),
+			recipes: [pasta, bowl],
+			meals: [
+				{ id: 'm-mon-pasta', date: monday, slot: 'Dinner', recipeId: 'rec-pasta', servings: 2 },
+				{ id: 'm-mon-note', date: monday, slot: 'Lunch', note: 'Prep dressing' },
+				{
+					id: 'm-mon-cooked',
+					date: monday,
+					slot: 'Breakfast',
+					recipeId: 'rec-pasta',
+					servings: 2,
+					completedAt: `${monday}T08:00:00.000Z`
+				},
+				{ id: 'm-tue-bowl', date: tuesday, slot: 'Lunch', recipeId: 'rec-bowl', servings: 2 },
+				{
+					id: 'm-wed-unscheduled',
+					date: wednesday,
+					slot: 'Unscheduled',
+					recipeId: 'rec-bowl',
+					servings: 2,
+					completedAt: `${wednesday}T14:00:00.000Z`
+				},
+				{ id: 'm-next-mon', date: nextMonday, slot: 'Dinner', recipeId: 'rec-bowl', servings: 2 }
+			]
+		};
+		seeded = workflowsMod.shopMealPlanScope(seeded, `week:${monday}`, fixedNow).state;
+		api.kitchen = seeded;
+
+		assert.equal(api.clearableVisibleWeekEntries.length, 3);
+
+		// 1. Clear Monday removes Monday's planned meal and note, preserves cooked meal + Tuesday + Unscheduled + next week, and updates shopping
+		api.clearPlannerDay(monday, fixedNow);
+		assert.match(api.toast, /Cleared 1 planned meal and 1 note\./);
+		assert.deepEqual(
+			api.kitchen.meals.map((m) => m.id),
+			['m-mon-cooked', 'm-tue-bowl', 'm-wed-unscheduled', 'm-next-mon']
+		);
+		assert.equal(
+			api.kitchen.shopping.some((i) => i.sourceKey === `week:${monday}` && i.name === 'spaghetti'),
+			false
+		);
+		assert.equal(
+			api.kitchen.shopping.some((i) => i.sourceKey === `week:${monday}` && i.name === 'chickpeas'),
+			true
+		);
+
+		// 2. Disjoint pantry edit before Undo is preserved by mergeKitchenUndo while Monday's entries and shopping revert
+		api.kitchen = workflowsMod.addPantryItems(api.kitchen, [
+			{ name: 'sea salt', quantity: 1, unit: 'jar', category: 'Spices' }
+		]);
+		api.runToastAction();
+		assert.equal(
+			api.kitchen.meals.some((m) => m.id === 'm-mon-pasta'),
+			true
+		);
+		assert.equal(
+			api.kitchen.meals.some((m) => m.id === 'm-mon-note'),
+			true
+		);
+		assert.equal(
+			api.kitchen.pantry.some((i) => i.name === 'sea salt'),
+			true
+		);
+		assert.equal(
+			api.kitchen.shopping.some((i) => i.sourceKey === `week:${monday}` && i.name === 'spaghetti'),
+			true
+		);
+
+		// 3. Clear week removes all 3 uncompleted scheduled entries across the visible week and reconciles shopping
+		api.clearVisibleWeek(fixedNow);
+		assert.match(api.toast, /Cleared 2 planned meals and 1 note\./);
+		assert.deepEqual(
+			api.kitchen.meals.map((m) => m.id),
+			['m-mon-cooked', 'm-wed-unscheduled', 'm-next-mon']
+		);
+		assert.equal(api.clearableVisibleWeekEntries.length, 0);
+		assert.equal(
+			api.kitchen.shopping.some((i) => i.sourceKey === `week:${monday}`),
+			false
+		);
+
+		// 4. Undo restores all cleared week entries and shopping items
+		api.runToastAction();
+		assert.equal(api.clearableVisibleWeekEntries.length, 3);
+		assert.equal(
+			api.kitchen.shopping.some((i) => i.sourceKey === `week:${monday}` && i.name === 'spaghetti'),
+			true
+		);
+		assert.equal(
+			api.kitchen.shopping.some((i) => i.sourceKey === `week:${monday}` && i.name === 'chickpeas'),
+			true
+		);
+
+		// 5. Conflicting edit on a cleared meal blocks Undo cleanly with KITCHEN_CHANGED_MESSAGE
+		api.clearPlannerDay(tuesday, fixedNow);
+		api.kitchen = workflowsMod.upsertMeal(api.kitchen, {
+			id: 'm-tue-bowl',
+			date: tuesday,
+			slot: 'Dinner',
+			recipeId: 'rec-bowl',
+			servings: 6
+		});
+		api.runToastAction();
+		assert.equal(api.toast, plannerMod.KITCHEN_CHANGED_MESSAGE);
+		assert.equal(api.kitchen.meals.find((m) => m.id === 'm-tue-bowl')?.servings, 6);
+
+		// 6. Bulk clear composes with jumpToDate (#416) and pickRandomPlannerRecipe (#418)
+		api.jumpToDate(nextMonday, fixedNow);
+		assert.deepEqual(
+			api.clearableVisibleWeekEntries.map((entry) => entry.meal.id),
+			['m-next-mon']
+		);
+		api.openRecipePicker({ date: nextMonday, slot: 'Lunch' });
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.clearableVisibleWeekEntries.length, 2);
+		api.clearVisibleWeek(fixedNow);
+		assert.equal(api.clearableVisibleWeekEntries.length, 0);
+		assert.equal(
+			api.kitchen.meals.some((m) => m.id === 'm-mon-pasta'),
+			true
+		);
+		api.runToastAction();
+		assert.equal(api.clearableVisibleWeekEntries.length, 2);
+	} finally {
+		harness.dispose();
+	}
+
+	// 6. SSR: Clear week is disabled and day Clear buttons are hidden when only cooked meals exist
+	const { html: cookedOnlyHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'planner';
+		const monday = ssrApi.dateKey(ssrApi.week[0]!);
+		ssrApi.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [makeRecipe('rec-cooked', 'Cooked Soup')],
+			meals: [
+				{
+					id: 'm-cooked-only',
+					date: monday,
+					slot: 'Dinner',
+					recipeId: 'rec-cooked',
+					servings: 2,
+					completedAt: `${monday}T18:00:00.000Z`
+				}
+			]
+		};
+	});
+	assert.match(cookedOnlyHtml, /Clear week/);
+	assert.match(cookedOnlyHtml, /<button[^>]*disabled=""[^>]*aria-label="Clear week,[^"]*"/);
+	assert.doesNotMatch(cookedOnlyHtml, /class="day-clear-button"/);
+
+	// 7. SSR: Clear week is enabled and day Clear button renders only on populated uncompleted days
+	const { html: populatedHtml } = renderPlannerHtml((ssrApi) => {
+		ssrApi.page = 'planner';
+		const monday = ssrApi.dateKey(ssrApi.week[0]!);
+		ssrApi.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [makeRecipe('rec-open', 'Planned Salad')],
+			meals: [
+				{
+					id: 'm-open-mon',
+					date: monday,
+					slot: 'Lunch',
+					recipeId: 'rec-open',
+					servings: 2
+				}
+			]
+		};
+	});
+	assert.doesNotMatch(populatedHtml, /<button[^>]*disabled=""[^>]*aria-label="Clear week,[^"]*"/);
+	const dayClearButtons = populatedHtml.match(/class="day-clear-button"/g) ?? [];
+	assert.equal(dayClearButtons.length, 1);
 });
 
 test('scheduled meal notes render in RecipeDetail and Mark meal cooked, hide when completeTodaysPlan is unchecked, and Reopen hands off focus inside .recipe-dialog', async () => {
