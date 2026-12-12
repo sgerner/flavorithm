@@ -807,8 +807,10 @@
 						void submitDraft({
 							prefer: 'household',
 							...(activeRemoval ? { resave: true } : {})
-						})}>Use household values</button
+						})}
 				>
+					Use household values
+				</button>
 				<button
 					class="primary"
 					type="button"
@@ -817,17 +819,19 @@
 						void submitDraft({
 							prefer: 'draft',
 							...(activeRemoval ? { resave: true } : {})
-						})}><Check size={18} />Keep my draft</button
+						})}
 				>
+					<Check size={18} />Keep my draft
+				</button>
 			</div>
 		</section>
 	{:else if activeRemoval}
 		<section class="editor-alert" role="alert" bind:this={alertBox}>
-			<strong
-				>{activeRemoval === 'deleted'
+			<strong>
+				{activeRemoval === 'deleted'
 					? 'A household member deleted this recipe'
-					: 'A household member unsaved this recipe'}</strong
-			>
+					: 'A household member unsaved this recipe'}
+			</strong>
 			<p>
 				{activeRemoval === 'deleted'
 					? 'This recipe was removed from your household while you were editing. Your draft and cover photo are still here — re-save to keep it, or discard your draft.'
@@ -840,8 +844,9 @@
 					type="button"
 					disabled={uploading}
 					onclick={() => void submitDraft({ resave: true })}
-					><Check size={18} />Re-save recipe</button
 				>
+					<Check size={18} />Re-save recipe
+				</button>
 			</div>
 		</section>
 	{/if}
@@ -958,8 +963,10 @@
 						use:busyAction={uploading}
 						onclick={() => {
 							if (!uploading) photoInput?.click();
-						}}>{uploading ? 'Uploading…' : 'Upload cover photo'}</button
-					>{/if}
+						}}
+					>
+						{uploading ? 'Uploading…' : 'Upload cover photo'}
+					</button>{/if}
 				{#if draft.image}<button
 						type="button"
 						class="text-button"
@@ -973,8 +980,10 @@
 							if (uploading) return;
 							confirmingDiscard = false;
 							draft.image = '';
-						}}>Remove cover</button
-					>{/if}
+						}}
+					>
+						Remove cover
+					</button>{/if}
 				<p class="muted" id="editor-cover-help">
 					{canUploadCover
 						? 'JPG, PNG, or WebP up to 10 MB. Photos are resized and shared with your household.'
@@ -1078,8 +1087,9 @@
 										fallback: '#editor-tags'
 									}}
 									onclick={() => toggleEditorTag(tag)}
-									><span>{tag}</span><X size={13} aria-hidden="true" /></button
-								>{/each}
+								>
+									<span>{tag}</span><X size={13} aria-hidden="true" />
+								</button>{/each}
 						</div>{/if}
 					{#if suggestedEditorTags.length > 0}<div
 							class="draft-tag-chips"
@@ -1098,8 +1108,9 @@
 										fallback: '#editor-tags'
 									}}
 									onclick={() => toggleEditorTag(tag)}
-									><Plus size={13} aria-hidden="true" /><span>{tag}</span></button
-								>{/each}
+								>
+									<Plus size={13} aria-hidden="true" /><span>{tag}</span>
+								</button>{/each}
 						</div>{/if}
 				</div>{/if}
 		</div>
@@ -1110,8 +1121,10 @@
 				type="button"
 				aria-label={DRAFT_ADD_INGREDIENT_LABEL}
 				disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
-				onclick={() => void addIngredient()}><Plus size={17} />Add</button
+				onclick={() => void addIngredient()}
 			>
+				<Plus size={17} />Add
+			</button>
 		</div>
 		<details class="import-notes" bind:open={pasteIngredientsOpen}>
 			<summary>Paste ingredient lines</summary>
@@ -1137,8 +1150,10 @@
 					class="secondary"
 					type="button"
 					disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
-					onclick={() => void addPastedIngredients()}>Add ingredients</button
+					onclick={() => void addPastedIngredients()}
 				>
+					Add ingredients
+				</button>
 			</div>
 		</details>
 		{#if validation.ingredientsList}<p class="error" id="editor-ingredients-error">
@@ -1209,28 +1224,36 @@
 							type="button"
 							aria-label={`Move ingredient ${i + 1} up`}
 							disabled={i === 0}
-							onclick={() => void moveIngredient(i, -1)}><ArrowUp size={17} /></button
+							onclick={() => void moveIngredient(i, -1)}
 						>
+							<ArrowUp size={17} />
+						</button>
 						<button
 							class="icon-button"
 							type="button"
 							aria-label={`Move ingredient ${i + 1} down`}
 							disabled={i === draft.ingredients.length - 1}
-							onclick={() => void moveIngredient(i, 1)}><ArrowDown size={17} /></button
+							onclick={() => void moveIngredient(i, 1)}
 						>
+							<ArrowDown size={17} />
+						</button>
 						<button
 							class="icon-button"
 							type="button"
 							aria-label={`Insert below ingredient ${i + 1}`}
 							disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
-							onclick={() => void addIngredient(i)}><Plus size={17} /></button
+							onclick={() => void addIngredient(i)}
 						>
+							<Plus size={17} />
+						</button>
 						<button
 							class="icon-button"
 							type="button"
 							aria-label={`Remove ingredient ${i + 1}`}
-							onclick={() => void removeIngredient(i)}><X size={18} /></button
+							onclick={() => void removeIngredient(i)}
 						>
+							<X size={18} />
+						</button>
 					</div>
 				</div>
 				{#if rowError?.name}<p class="error draft-row-error" id={nameAria.errorId}>
@@ -1250,8 +1273,10 @@
 			type="button"
 			aria-label={DRAFT_ADD_INGREDIENT_ROW_LABEL}
 			disabled={draft.ingredients.length >= MAX_DRAFT_INGREDIENTS}
-			onclick={() => void addIngredient()}><Plus size={17} />Add ingredient</button
+			onclick={() => void addIngredient()}
 		>
+			<Plus size={17} />Add ingredient
+		</button>
 		<div class="draft-section-heading">
 			<h3>Steps</h3>
 			<button
@@ -1259,8 +1284,10 @@
 				type="button"
 				aria-label={DRAFT_ADD_STEP_LABEL}
 				disabled={draft.steps.length >= MAX_DRAFT_STEPS}
-				onclick={() => void addStep()}><Plus size={17} />Add</button
+				onclick={() => void addStep()}
 			>
+				<Plus size={17} />Add
+			</button>
 		</div>
 		<details class="import-notes" bind:open={pasteStepsOpen}>
 			<summary>Paste steps</summary>
@@ -1286,8 +1313,10 @@
 					class="secondary"
 					type="button"
 					disabled={draft.steps.length >= MAX_DRAFT_STEPS}
-					onclick={() => void commitPastedSteps()}>Add steps</button
+					onclick={() => void commitPastedSteps()}
 				>
+					Add steps
+				</button>
 			</div>
 		</details>
 		{#if validation.stepsList}<p class="error" id="editor-steps-error">
@@ -1322,28 +1351,36 @@
 							type="button"
 							aria-label={`Move step ${i + 1} up`}
 							disabled={i === 0}
-							onclick={() => void moveStep(i, -1)}><ArrowUp size={17} /></button
+							onclick={() => void moveStep(i, -1)}
 						>
+							<ArrowUp size={17} />
+						</button>
 						<button
 							class="icon-button"
 							type="button"
 							aria-label={`Move step ${i + 1} down`}
 							disabled={i === draft.steps.length - 1}
-							onclick={() => void moveStep(i, 1)}><ArrowDown size={17} /></button
+							onclick={() => void moveStep(i, 1)}
 						>
+							<ArrowDown size={17} />
+						</button>
 						<button
 							class="icon-button"
 							type="button"
 							aria-label={`Insert below step ${i + 1}`}
 							disabled={draft.steps.length >= MAX_DRAFT_STEPS}
-							onclick={() => void addStep(i)}><Plus size={17} /></button
+							onclick={() => void addStep(i)}
 						>
+							<Plus size={17} />
+						</button>
 						<button
 							class="icon-button"
 							type="button"
 							aria-label={`Remove step ${i + 1}`}
-							onclick={() => void removeStep(i)}><X size={18} /></button
+							onclick={() => void removeStep(i)}
 						>
+							<X size={18} />
+						</button>
 					</div>
 				</div>
 				{#if stepSectionError}<p class="error draft-row-error" id={stepSectionAria.errorId}>
@@ -1357,8 +1394,10 @@
 			type="button"
 			aria-label={DRAFT_ADD_STEP_ROW_LABEL}
 			disabled={draft.steps.length >= MAX_DRAFT_STEPS}
-			onclick={() => void addStep()}><Plus size={17} />Add step</button
+			onclick={() => void addStep()}
 		>
+			<Plus size={17} />Add step
+		</button>
 		<details class="import-notes" bind:open={nutritionOpen}>
 			<summary>Nutrition estimates</summary>
 			<p id="editor-nutrition-help">
@@ -1399,11 +1438,13 @@
 						class="secondary"
 						type="button"
 						bind:this={keepEditingButton}
-						onclick={() => void keepEditing()}>Keep editing</button
+						onclick={() => void keepEditing()}
 					>
-					<button class="primary danger-button" type="button" onclick={abortAndCancel}
-						>Discard changes</button
-					>
+						Keep editing
+					</button>
+					<button class="primary danger-button" type="button" onclick={abortAndCancel}>
+						Discard changes
+					</button>
 				</div>
 			{:else}
 				{#if uploading}
@@ -1415,23 +1456,27 @@
 							target: 'button[type="submit"]',
 							fallback: '#recipe-editor-title'
 						}}
-						onclick={cancelCoverUpload}>Cancel upload</button
+						onclick={cancelCoverUpload}
 					>
+						Cancel upload
+					</button>
 				{:else}
 					<button
 						class="secondary"
 						type="button"
 						bind:this={cancelButton}
-						onclick={() => void requestCancel()}>Cancel</button
+						onclick={() => void requestCancel()}
 					>
+						Cancel
+					</button>
 				{/if}
-				<button class="primary" type="submit" aria-busy={uploading} use:busyAction={uploading}
-					><Check size={18} />{uploading
+				<button class="primary" type="submit" aria-busy={uploading} use:busyAction={uploading}>
+					<Check size={18} />{uploading
 						? 'Uploading cover…'
 						: mode === 'create'
 							? 'Save recipe'
-							: 'Save changes'}</button
-				>
+							: 'Save changes'}
+				</button>
 			{/if}
 		</div>
 	</form>

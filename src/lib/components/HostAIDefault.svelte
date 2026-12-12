@@ -47,9 +47,9 @@
 				/>
 				<span>
 					<b>Use a personal AI connection instead</b>
-					<small id="ai-host-override-help"
-						>Unlock your own API key or ChatGPT subscription without changing shared host settings.</small
-					>
+					<small id="ai-host-override-help">
+						Unlock your own API key or ChatGPT subscription without changing shared host settings.
+					</small>
 				</span>
 			</label>
 		{/if}

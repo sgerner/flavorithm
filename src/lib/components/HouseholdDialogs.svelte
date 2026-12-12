@@ -223,8 +223,10 @@
 				disabled={Boolean(resolvedHouseholdName) &&
 					householdNameDraft.trim() === resolvedHouseholdName}
 				use:busyAction={householdBusy}
-				onclick={(e) => onRenameHousehold(e)}>Save household name</button
+				onclick={(e) => onRenameHousehold(e)}
 			>
+				Save household name
+			</button>
 		</div>
 	{/if}
 	<div class="household-members">
@@ -234,9 +236,9 @@
 				<div class="member-copy">
 					<b>{member.name}{member.id === user?.id ? ' · You' : ''}</b><span>{member.email}</span>
 				</div>
-				<span class="member-role" class:owner-role={member.role === 'owner'}
-					>{member.role === 'owner' ? 'Owner' : 'Member'}</span
-				>
+				<span class="member-role" class:owner-role={member.role === 'owner'}>
+					{member.role === 'owner' ? 'Owner' : 'Member'}
+				</span>
 				{#if canManageHousehold && member.role !== 'owner' && member.id !== user?.id}
 					<button
 						class="text-button danger member-remove"
@@ -244,8 +246,10 @@
 						use:busyAction={householdBusy}
 						onclick={() => {
 							if (!householdBusy) onAskRemoveMember(member);
-						}}>Remove</button
+						}}
 					>
+						Remove
+					</button>
 				{/if}
 			</div>
 		{/each}
@@ -259,10 +263,9 @@
 						{@const inviteLabel = householdInviteLabels.get(invite.inviteId)}
 						{@const confirmingRevoke = confirmingInviteId === invite.inviteId}
 						<div class="invite-row" class:confirming={confirmingRevoke}>
-							<span
-								>Expires {inviteLabel?.expiryText ??
-									inviteExpiryFormatter.format(invite.expiresAt)}</span
-							>{#if confirmingRevoke}
+							<span>
+								Expires {inviteLabel?.expiryText ?? inviteExpiryFormatter.format(invite.expiresAt)}
+							</span>{#if confirmingRevoke}
 								<div class="unsynced-exit-confirm" role="status">
 									<p>
 										Revoke this invitation? Anyone with this one-time code will no longer be able to
@@ -287,8 +290,10 @@
 											}}
 											onclick={() => {
 												if (!householdBusy) confirmingInviteId = '';
-											}}>Keep invitation</button
-										><button
+											}}
+										>
+											Keep invitation
+										</button><button
 											type="button"
 											class="primary danger-action"
 											aria-label={inviteLabel?.revoke}
@@ -309,8 +314,10 @@
 											}}
 											onclick={() => {
 												if (!householdBusy) onRevokeInvite(invite.inviteId);
-											}}>Revoke invitation</button
+											}}
 										>
+											Revoke invitation
+										</button>
 									</div>
 								</div>
 							{:else}<button
@@ -328,17 +335,19 @@
 											onClearError();
 											confirmingInviteId = invite.inviteId;
 										}
-									}}>Revoke</button
-								>{/if}
+									}}
+								>
+									Revoke
+								</button>{/if}
 						</div>
 					{/each}
 				</div>
 			{:else}
 				<p class="muted">No active invitations.</p>
 			{/if}
-			<button class="primary full" use:busyAction={householdBusy} onclick={onCreateInvite}
-				><Plus size={17} /> Create invitation</button
-			>
+			<button class="primary full" use:busyAction={householdBusy} onclick={onCreateInvite}>
+				<Plus size={17} /> Create invitation
+			</button>
 			{#if inviteCode}
 				<div class="invite-code">
 					<code>{inviteCode}</code><button
@@ -346,8 +355,10 @@
 						class="icon-button"
 						aria-label={inviteCopied ? 'Invitation copied' : 'Copy invitation'}
 						aria-describedby="household-invite-help"
-						onclick={onCopyInvite}><Copy size={17} /></button
+						onclick={onCopyInvite}
 					>
+						<Copy size={17} />
+					</button>
 				</div>
 				<p class="field-help" id="household-invite-help">
 					{inviteCopied
@@ -366,21 +377,25 @@
 							permanently.
 						</p>
 						<div class="unsynced-exit-actions">
-							<button type="button" class="secondary" onclick={onCopyInvite}
-								><Copy size={16} aria-hidden="true" /> Copy invitation</button
-							><button
+							<button type="button" class="secondary" onclick={onCopyInvite}>
+								<Copy size={16} aria-hidden="true" /> Copy invitation
+							</button><button
 								type="button"
 								class="secondary"
 								use:focusHandoff={{
 									target: '.invite-code .icon-button',
 									fallback: '.dialog-close'
 								}}
-								onclick={onKeepInviteOpen}>Keep open</button
-							><button
+								onclick={onKeepInviteOpen}
+							>
+								Keep open
+							</button><button
 								type="button"
 								class="primary danger-action"
-								onclick={onCloseWithoutCopyingInvite}>Close without copying</button
+								onclick={onCloseWithoutCopyingInvite}
 							>
+								Close without copying
+							</button>
 						</div>
 					</div>
 				{/if}
@@ -411,9 +426,9 @@
 				/>
 			{/snippet}
 		</FormField>
-		<button type="submit" class="secondary full" use:busyAction={householdBusy}
-			>Join household <ArrowRight size={17} /></button
-		>
+		<button type="submit" class="secondary full" use:busyAction={householdBusy}>
+			Join household <ArrowRight size={17} />
+		</button>
 	</form>
 	{#if error}<p class="error" id="household-form-error" role="alert">{error}</p>{/if}
 	{#if pendingUnsyncedExit?.kind === 'join'}
@@ -433,8 +448,10 @@
 					}}
 					onclick={() => {
 						if (!householdBusy) onExportKitchen();
-					}}><Download size={16} /> Export backup</button
-				><button
+					}}
+				>
+					<Download size={16} /> Export backup
+				</button><button
 					type="button"
 					class="primary danger-action"
 					use:busyAction={householdBusy}
@@ -444,16 +461,20 @@
 					}}
 					onclick={() => {
 						if (!householdBusy) onDiscardAndJoin();
-					}}>Discard changes and join</button
-				><button
+					}}
+				>
+					Discard changes and join
+				</button><button
 					type="button"
 					class="text-button"
 					use:busyAction={householdBusy}
 					use:focusHandoff={{ target: '#household-join-code', fallback: '.dialog-close' }}
 					onclick={() => {
 						if (!householdBusy) onCancelUnsyncedExit();
-					}}>Cancel</button
+					}}
 				>
+					Cancel
+				</button>
 			</div>
 		</div>
 	{/if}
@@ -463,8 +484,10 @@
 			use:busyAction={householdBusy}
 			onclick={() => {
 				if (!householdBusy) onOpenLeave();
-			}}>Leave this household</button
+			}}
 		>
+			Leave this household
+		</button>
 	{:else if showSoloHouseholdHelp}
 		<p class="field-help" id="household-solo-help">
 			You already have your own personal kitchen. Invite someone above to share it, or enter an
@@ -493,8 +516,10 @@
 		use:busyAction={householdBusy}
 		onclick={() => {
 			if (!householdBusy) onExportKitchen();
-		}}><Download size={17} /> Export backup</button
+		}}
 	>
+		<Download size={17} /> Export backup
+	</button>
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
 	{#if pendingUnsyncedExit?.kind === 'join'}
 		<div class="unsynced-exit-confirm" role="alert">
@@ -510,16 +535,20 @@
 					use:focusHandoff={{ target: '.dialog-actions .danger-action', fallback: '.dialog-close' }}
 					onclick={() => {
 						if (!householdBusy) onDiscardAndConfirmJoin();
-					}}>Discard changes and replace</button
-				><button
+					}}
+				>
+					Discard changes and replace
+				</button><button
 					type="button"
 					class="text-button"
 					use:busyAction={householdBusy}
 					use:focusHandoff={{ target: '.dialog-actions .secondary', fallback: '.dialog-close' }}
 					onclick={() => {
 						if (!householdBusy) onCancelUnsyncedExit();
-					}}>Cancel</button
+					}}
 				>
+					Cancel
+				</button>
 			</div>
 		</div>
 	{/if}
@@ -529,10 +558,16 @@
 			use:busyAction={householdBusy}
 			onclick={() => {
 				if (!householdBusy) onCancelSubdialog();
-			}}>Cancel</button
-		><button class="primary danger-action" use:busyAction={householdBusy} onclick={onConfirmJoin}
-			>{householdBusy ? 'Joining…' : 'Replace kitchen'}</button
+			}}
 		>
+			Cancel
+		</button><button
+			class="primary danger-action"
+			use:busyAction={householdBusy}
+			onclick={onConfirmJoin}
+		>
+			{householdBusy ? 'Joining…' : 'Replace kitchen'}
+		</button>
 	</div>
 {:else if modal === 'removeMember'}
 	<h2>Remove household member?</h2>
@@ -546,12 +581,16 @@
 			use:busyAction={householdBusy}
 			onclick={() => {
 				if (!householdBusy) onCancelRemoveMember();
-			}}>Keep member</button
-		><button
+			}}
+		>
+			Keep member
+		</button><button
 			class="primary danger-action"
 			use:busyAction={householdBusy}
-			onclick={onConfirmRemoveMember}>{householdBusy ? 'Removing…' : 'Remove member'}</button
+			onclick={onConfirmRemoveMember}
 		>
+			{householdBusy ? 'Removing…' : 'Remove member'}
+		</button>
 	</div>
 {:else if modal === 'leave'}
 	{@const nextHouseholdOwner = canManageHousehold
@@ -585,24 +624,30 @@
 					}}
 					onclick={() => {
 						if (!busy && !householdBusy) onExportKitchen();
-					}}><Download size={16} /> Export backup</button
-				><button
+					}}
+				>
+					<Download size={16} /> Export backup
+				</button><button
 					type="button"
 					class="primary danger-action"
 					use:busyAction={busy || householdBusy}
 					use:focusHandoff={{ target: '.dialog-actions .danger-action', fallback: '.dialog-close' }}
 					onclick={() => {
 						if (!busy && !householdBusy) onDiscardAndLeave();
-					}}>Discard changes and leave</button
-				><button
+					}}
+				>
+					Discard changes and leave
+				</button><button
 					type="button"
 					class="text-button"
 					use:busyAction={busy || householdBusy}
 					use:focusHandoff={{ target: '.dialog-actions .secondary', fallback: '.dialog-close' }}
 					onclick={() => {
 						if (!busy && !householdBusy) onCancelUnsyncedExit();
-					}}>Cancel</button
+					}}
 				>
+					Cancel
+				</button>
 			</div>
 		</div>
 	{/if}
@@ -612,13 +657,17 @@
 			use:busyAction={busy || householdBusy}
 			onclick={() => {
 				if (!busy && !householdBusy) onCancelSubdialog();
-			}}>Stay in household</button
-		><button
+			}}
+		>
+			Stay in household
+		</button><button
 			class="primary danger-action"
 			aria-describedby={nextHouseholdOwner ? 'leave-owner-help' : undefined}
 			use:busyAction={busy || householdBusy}
-			onclick={onLeaveHousehold}>{busy || householdBusy ? 'Leaving…' : 'Leave household'}</button
+			onclick={onLeaveHousehold}
 		>
+			{busy || householdBusy ? 'Leaving…' : 'Leave household'}
+		</button>
 	</div>
 {/if}
 

@@ -23,16 +23,20 @@
 				href={node.href}
 				target="_blank"
 				rel="noopener noreferrer"
-				class:stacked-link={node.stacked}><span>{@render renderInline(node.children)}</span></a
+				class:stacked-link={node.stacked}
 			>
+				<span>{@render renderInline(node.children)}</span>
+			</a>
 		{:else if node.type === 'image'}
 			{#if node.href}<a
 					href={node.href}
 					target="_blank"
 					rel="noopener noreferrer"
 					class="image-link"
-					class:stacked-link={node.stacked}>{node.alt || imageLinkLabel(node.href)}</a
+					class:stacked-link={node.stacked}
 				>
+					{node.alt || imageLinkLabel(node.href)}
+				</a>
 			{:else if node.alt}<span class="image-alt">{node.alt}</span>{/if}
 		{/if}
 	{/each}
@@ -42,9 +46,9 @@
 	{#if item.checked !== undefined}
 		<li class="task-item">
 			<div class="task-row">
-				<span class="task-check" class:checked={item.checked} aria-hidden="true"
-					>{item.checked ? '✓' : ''}</span
-				><span class="visually-hidden">{item.checked ? 'Completed: ' : 'Incomplete: '}</span>
+				<span class="task-check" class:checked={item.checked} aria-hidden="true">
+					{item.checked ? '✓' : ''}
+				</span><span class="visually-hidden">{item.checked ? 'Completed: ' : 'Incomplete: '}</span>
 				<div class="task-body">{@render renderBlocks(item.children)}</div>
 			</div>
 		</li>
@@ -73,21 +77,23 @@
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable tables need keyboard focus.) -->
 			<div class="table-scroll" tabindex="0" role="region" aria-label={node.label}>
 				<table>
-					<thead
-						><tr
-							>{#each node.header as cell, i}{#if inlineText(cell)}<th
+					<thead>
+						<tr>
+							{#each node.header as cell, i}{#if inlineText(cell)}<th
 										scope="col"
-										style:text-align={node.align[i] ?? undefined}>{@render renderInline(cell)}</th
-									>{:else}<td style:text-align={node.align[i] ?? undefined}></td>{/if}{/each}</tr
-						></thead
-					>
-					<tbody
-						>{#each node.rows as row}<tr
-								>{#each row as cell, i}<td style:text-align={node.align[i] ?? undefined}
-										>{@render renderInline(cell)}</td
-									>{/each}</tr
-							>{/each}</tbody
-					>
+										style:text-align={node.align[i] ?? undefined}
+									>
+										{@render renderInline(cell)}
+									</th>{:else}<td style:text-align={node.align[i] ?? undefined}></td>{/if}{/each}
+						</tr>
+					</thead>
+					<tbody>
+						{#each node.rows as row}<tr>
+								{#each row as cell, i}<td style:text-align={node.align[i] ?? undefined}>
+										{@render renderInline(cell)}
+									</td>{/each}
+							</tr>{/each}
+					</tbody>
 				</table>
 			</div>
 		{:else if node.type === 'text-block'}<p>{node.text}</p>

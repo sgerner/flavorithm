@@ -423,11 +423,16 @@
 							class="cuisine-badge"
 							class:active={isCuisineActive(recipe.cuisine)}
 							aria-pressed={isCuisineActive(recipe.cuisine)}
-							onclick={() => filterByCuisine(recipe.cuisine)}>{recipe.cuisine}</button
-						>{:else}<span class="cuisine-badge">{recipe.cuisine}</span
-						>{/if}{/if}{#if recipe.cuisine.trim() && recipe.difficulty}<span aria-hidden="true"
-						>·</span
-					>{/if}{#if recipe.difficulty}<span>{recipe.difficulty}</span>{/if}
+							onclick={() => filterByCuisine(recipe.cuisine)}
+						>
+							{recipe.cuisine}
+						</button>{:else}<span class="cuisine-badge">
+							{recipe.cuisine}
+						</span>{/if}{/if}{#if recipe.cuisine.trim() && recipe.difficulty}<span
+						aria-hidden="true"
+					>
+						·
+					</span>{/if}{#if recipe.difficulty}<span>{recipe.difficulty}</span>{/if}
 			</div>{/if}
 		<h2>{recipe.title}</h2>
 		<p class="muted">{recipe.description}</p>
@@ -438,17 +443,20 @@
 				</ul>
 			</details>{/if}
 		<div class="detail-meta">
-			{#each recipeDetailTimeBadges(recipe) as badge}<span><Clock size={16} />{badge}</span
-				>{/each}<span><Users size={16} />{recipe.servings} servings</span
-			>{#if recipe.difficulty}<span><ChefHat size={16} />{recipe.difficulty}</span>{/if}<span
+			{#each recipeDetailTimeBadges(recipe) as badge}<span>
+					<Clock size={16} />{badge}
+				</span>{/each}<span>
+				<Users size={16} />{recipe.servings} servings
+			</span>{#if recipe.difficulty}<span><ChefHat size={16} />{recipe.difficulty}</span>{/if}<span
 				class="detail-cook-history"
-				><RotateCcwClock size={16} aria-hidden="true" />{formatRecipeCookDetailSummary(
-					cookSummary
-				)}</span
-			>{#if cookSummary && cookSummary.recentMeals.length > 1}{@const recentDates =
+			>
+				<RotateCcwClock size={16} aria-hidden="true" />{formatRecipeCookDetailSummary(cookSummary)}
+			</span>{#if cookSummary && cookSummary.recentMeals.length > 1}{@const recentDates =
 					formatRecentCookDates(cookSummary.recentMeals)}{#if recentDates}<span
-						class="detail-recent-cooks">Recent: {recentDates}</span
-					>{/if}{/if}
+						class="detail-recent-cooks"
+					>
+						Recent: {recentDates}
+					</span>{/if}{/if}
 		</div>
 		{#if recipe.hidden || recipe.tags.length || canEditTags}<div class="detail-tags-bar">
 				{#if recipe.hidden || recipe.tags.length}<ul class="recipe-tags">
@@ -459,8 +467,10 @@
 										class="recipe-badge"
 										class:active={isTagActive(tag)}
 										aria-pressed={isTagActive(tag)}
-										onclick={() => filterByTag(tag)}>{tag}</button
-									>{:else}<span class="recipe-badge">{tag}</span>{/if}
+										onclick={() => filterByTag(tag)}
+									>
+										{tag}
+									</button>{:else}<span class="recipe-badge">{tag}</span>{/if}
 							</li>{/each}
 					</ul>{/if}
 				{#if canEditTags}<button
@@ -470,10 +480,9 @@
 						aria-expanded={editingTags}
 						aria-controls={editingTags ? 'recipe-detail-tags-editor' : undefined}
 						onclick={() => void toggleTagEditor()}
-						><Tag size={14} aria-hidden="true" />{editingTags
-							? 'Done editing tags'
-							: 'Edit tags'}</button
-					>{/if}
+					>
+						<Tag size={14} aria-hidden="true" />{editingTags ? 'Done editing tags' : 'Edit tags'}
+					</button>{/if}
 			</div>{/if}
 		{#if editingTags && canEditTags}<div
 				id="recipe-detail-tags-editor"
@@ -481,9 +490,9 @@
 				role="region"
 				aria-label="Edit recipe tags"
 			>
-				<label class="detail-tag-search-label" for="recipe-detail-tag-query"
-					>Search or add tags</label
-				>
+				<label class="detail-tag-search-label" for="recipe-detail-tag-query">
+					Search or add tags
+				</label>
 				<div class="detail-tag-search-row">
 					<input
 						bind:this={tagSearchInput}
@@ -499,8 +508,9 @@
 							class="secondary detail-add-tag-button"
 							disabled={!canAddMoreTags}
 							onclick={() => commitTagToggle(newTagCandidate, true)}
-							><Plus size={15} aria-hidden="true" />Add "{newTagCandidate}"</button
-						>{/if}
+						>
+							<Plus size={15} aria-hidden="true" />Add "{newTagCandidate}"
+						</button>{/if}
 				</div>
 				{#if filteredChecklistTags.length > 0}<div
 						class="detail-tag-checklist"
@@ -520,11 +530,12 @@
 									fallback: '#recipe-detail-tag-query'
 								}}
 								onclick={() => commitTagToggle(tag, false)}
-								>{#if selected}<Check size={14} aria-hidden="true" />{:else}<Plus
+							>
+								{#if selected}<Check size={14} aria-hidden="true" />{:else}<Plus
 										size={14}
 										aria-hidden="true"
-									/>{/if}<span>{tag}</span></ToggleButton
-							>{/each}
+									/>{/if}<span>{tag}</span>
+							</ToggleButton>{/each}
 					</div>{:else if !newTagCandidate}<p class="muted detail-tag-empty">
 						Type a tag name above to add your first tag.
 					</p>{/if}
@@ -535,10 +546,11 @@
 		{#if scheduledMeal}{@const scheduledMealNote = scheduledMeal.note?.trim() ?? ''}
 			<div class="detail-scheduled-strip">
 				<div class="detail-scheduled-copy">
-					<span class="detail-scheduled-label">{scheduledMeal.label}</span
-					>{#if scheduledMeal.cookedLabel}<span class="detail-scheduled-badge"
-							>{scheduledMeal.cookedLabel}</span
-						>{/if}{#if scheduledMealNote}<p class="detail-scheduled-note">
+					<span class="detail-scheduled-label">
+						{scheduledMeal.label}
+					</span>{#if scheduledMeal.cookedLabel}<span class="detail-scheduled-badge">
+							{scheduledMeal.cookedLabel}
+						</span>{/if}{#if scheduledMealNote}<p class="detail-scheduled-note">
 							{scheduledMealNote}
 						</p>{/if}
 				</div>
@@ -551,8 +563,10 @@
 							target: '.detail-actions button.primary',
 							fallback: '.close-detail'
 						}}
-						onclick={() => onreopen()}>Reopen</button
-					>{/if}
+						onclick={() => onreopen()}
+					>
+						Reopen
+					</button>{/if}
 			</div>{/if}
 		<div class="detail-actions">
 			<button
@@ -563,8 +577,10 @@
 					: undefined}
 				onclick={() => {
 					if (isValidServings(servingCount)) cook(servingCount);
-				}}><Check size={17} /> Mark cooked</button
-			><button
+				}}
+			>
+				<Check size={17} /> Mark cooked
+			</button><button
 				class="secondary"
 				disabled={!validServings}
 				aria-describedby={!validServings
@@ -572,8 +588,10 @@
 					: undefined}
 				onclick={() => {
 					if (isValidServings(servingCount)) plan(servingCount);
-				}}><CalendarPlus size={17} /> Plan a meal</button
-			><button
+				}}
+			>
+				<CalendarPlus size={17} /> Plan a meal
+			</button><button
 				class="secondary"
 				disabled={!validServings}
 				aria-describedby={!validServings
@@ -581,8 +599,10 @@
 					: undefined}
 				onclick={() => {
 					if (isValidServings(servingCount)) shop(servingCount);
-				}}><ShoppingBasket size={17} /> Shopping list</button
-			><button
+				}}
+			>
+				<ShoppingBasket size={17} /> Shopping list
+			</button><button
 				class="secondary recipe-manage-button"
 				disabled={!validServings}
 				aria-describedby={!validServings
@@ -590,8 +610,10 @@
 					: undefined}
 				onclick={() => {
 					if (isValidServings(servingCount)) share(servingCount);
-				}}><Share2 size={17} /> Share</button
-			><button
+				}}
+			>
+				<Share2 size={17} /> Share
+			</button><button
 				class="secondary recipe-manage-button"
 				disabled={!validServings}
 				aria-describedby={!validServings
@@ -599,26 +621,30 @@
 					: undefined}
 				onclick={() => {
 					if (isValidServings(servingCount)) duplicate(servingCount);
-				}}><Copy size={17} /> Duplicate</button
-			><button
+				}}
+			>
+				<Copy size={17} /> Duplicate
+			</button><button
 				type="button"
 				class="secondary recipe-manage-button"
 				data-dialog-initial-focus={!focusRating && resumeFocusTarget === 'ask-basil'
 					? 'prevent-scroll'
 					: undefined}
 				onclick={() => onaskbasil?.(activeServings)}
-				><MessageSquare size={17} aria-hidden="true" /> Ask Basil</button
-			><button
+			>
+				<MessageSquare size={17} aria-hidden="true" /> Ask Basil
+			</button><button
 				class:active={recipe.saved}
 				class="icon-button"
 				onclick={save}
 				aria-pressed={Boolean(recipe.saved)}
 				aria-label={bookmarkLabel(recipe.saved)}
-				><Bookmark size={19} fill={recipe.saved ? 'currentColor' : 'none'} /></button
 			>
-			<button class="secondary recipe-manage-button" onclick={toggleHidden}
-				>{recipe.hidden ? 'Restore' : 'Hide'}</button
-			>
+				<Bookmark size={19} fill={recipe.saved ? 'currentColor' : 'none'} />
+			</button>
+			<button class="secondary recipe-manage-button" onclick={toggleHidden}>
+				{recipe.hidden ? 'Restore' : 'Hide'}
+			</button>
 			<button class="secondary recipe-manage-button" onclick={edit}>Edit</button>
 			<button class="text-button recipe-manage-button" onclick={remove}>Delete</button>
 		</div>
@@ -656,8 +682,10 @@
 				tabindex={tab === 'recipe' ? 0 : -1}
 				class:active={tab === 'recipe'}
 				onclick={() => (tab = 'recipe')}
-				onkeydown={handleTabKeydown}>The recipe</button
-			><button
+				onkeydown={handleTabKeydown}
+			>
+				The recipe
+			</button><button
 				bind:this={nutritionTabButton}
 				type="button"
 				id="recipe-tab-nutrition"
@@ -667,8 +695,10 @@
 				tabindex={tab === 'nutrition' ? 0 : -1}
 				class:active={tab === 'nutrition'}
 				onclick={() => (tab = 'nutrition')}
-				onkeydown={handleTabKeydown}>Nutrition facts</button
+				onkeydown={handleTabKeydown}
 			>
+				Nutrition facts
+			</button>
 		</div>
 		{#if tab === 'recipe'}<div
 				id="recipe-panel-recipe"
@@ -685,8 +715,10 @@
 								<label for={servingsAria.id}>Servings</label><button
 									type="button"
 									aria-label="Decrease servings"
-									onclick={() => adjustServings(-1)}>-</button
-								><input
+									onclick={() => adjustServings(-1)}
+								>
+									-
+								</button><input
 									type="number"
 									inputmode="decimal"
 									min={MIN_RECIPE_SERVINGS}
@@ -697,8 +729,10 @@
 								/><button
 									type="button"
 									aria-label="Increase servings"
-									onclick={() => adjustServings(1)}>+</button
+									onclick={() => adjustServings(1)}
 								>
+									+
+								</button>
 							</div>
 							<div class="servings-multipliers" role="group" aria-label="Servings multipliers">
 								{#each SERVING_MULTIPLIERS as multiplier}{@const active =
@@ -708,8 +742,10 @@
 										class:active
 										aria-pressed={active}
 										aria-label={`Scale recipe by ${multiplier}×`}
-										onclick={() => applyMultiplier(multiplier)}>{multiplier}×</button
-									>{/each}
+										onclick={() => applyMultiplier(multiplier)}
+									>
+										{multiplier}×
+									</button>{/each}
 							</div>
 						</div>
 					</div>
@@ -719,20 +755,18 @@
 							{#each group.items as item, itemIdx}{@const idx =
 									group.startIndex + itemIdx}{@const reasons = conflict?.ingredientReasons[idx]}
 								<li class:conflict-ingredient={Boolean(reasons)}>
-									<span
-										>{formatScaledIngredientQuantity(
-											item.quantity,
-											recipe.servings,
-											activeServings
-										)}
-										{item.unit}</span
-									>
+									<span>
+										{formatScaledIngredientQuantity(item.quantity, recipe.servings, activeServings)}
+										{item.unit}
+									</span>
 									<div class="ingredient-line-body">
-										<span class="ingredient-line-name"
-											>{item.name}{#if reasons?.length}<small class="ingredient-conflict-tag"
-													>{reasons.join(', ')}</small
-												>{/if}</span
-										>{#if item.note}{' '}<small class="ingredient-note">{item.note}</small>{/if}
+										<span class="ingredient-line-name">
+											{item.name}{#if reasons?.length}<small class="ingredient-conflict-tag">
+													{reasons.join(', ')}
+												</small>{/if}
+										</span>{#if item.note}{' '}<small class="ingredient-note">
+												{item.note}
+											</small>{/if}
 									</div>
 								</li>{/each}
 						</ul>
@@ -759,12 +793,16 @@
 											(completedSteps = isDone
 												? completed.filter((n) => n !== i)
 												: [...completed, i])}
-										><span class="visually-hidden">{`Step ${stepNumber}`}</span>{#if isDone}<span
-												transition:fadeMotion
-												aria-hidden="true"><Check size={16} /></span
-											>{:else}<span transition:fadeMotion aria-hidden="true">{stepNumber}</span
-											>{/if}</ToggleButton
 									>
+										<span class="visually-hidden">{`Step ${stepNumber}`}</span>{#if isDone}<span
+												transition:fadeMotion
+												aria-hidden="true"
+											>
+												<Check size={16} />
+											</span>{:else}<span transition:fadeMotion aria-hidden="true">
+												{stepNumber}
+											</span>{/if}
+									</ToggleButton>
 									<p class:muted={isDone}>{entry.text}</p>
 								</li>{/each}
 						</ol>
@@ -783,16 +821,17 @@
 							? 'Nutrition values have not been entered yet. Edit the recipe or refresh this estimate before relying on it.'
 							: 'Ingredients or servings changed. Refresh this estimate before relying on it.'}
 					</p>{/if}
-				<label class="servings nutrition-selector" for="recipe-nutrition-mode"
-					>Show nutrition for<select
+				<label class="servings nutrition-selector" for="recipe-nutrition-mode">
+					Show nutrition for<select
 						id="recipe-nutrition-mode"
 						aria-invalid="false"
 						bind:value={nutritionMode}
-						><option value="serving">One serving</option><option value="scaled"
-							>Scaled servings</option
-						><option value="recipe">Whole recipe</option></select
-					></label
-				>
+					>
+						<option value="serving">One serving</option><option value="scaled">
+							Scaled servings
+						</option><option value="recipe">Whole recipe</option>
+					</select>
+				</label>
 				{#if pendingNutrition && !busy}<section
 						class="nutrition-diff"
 						aria-labelledby="nutrition-diff-heading"
@@ -813,12 +852,12 @@
 								)}
 								<li class="nutrition-diff-row">
 									<b>{row.label}</b>
-									<span class="nutrition-diff-values"
-										>{currentVal}{row.unit} → <strong>{estimatedVal}{row.unit}</strong></span
-									>
-									<span class="nutrition-diff-delta"
-										>{formatNutritionDelta(currentVal, estimatedVal, row.unit)}</span
-									>
+									<span class="nutrition-diff-values">
+										{currentVal}{row.unit} → <strong>{estimatedVal}{row.unit}</strong>
+									</span>
+									<span class="nutrition-diff-delta">
+										{formatNutritionDelta(currentVal, estimatedVal, row.unit)}
+									</span>
 								</li>{/each}
 						</ul>
 						<div class="nutrition-diff-actions">
@@ -829,16 +868,20 @@
 									within: '.nutrition-panel',
 									target: '.nutrition-refresh-button'
 								}}
-								onclick={applyNutrition}>Apply estimate</button
-							><button
+								onclick={applyNutrition}
+							>
+								Apply estimate
+							</button><button
 								type="button"
 								class="secondary"
 								use:focusHandoff={{
 									within: '.nutrition-panel',
 									target: '.nutrition-refresh-button'
 								}}
-								onclick={discardNutrition}>Discard</button
+								onclick={discardNutrition}
 							>
+								Discard
+							</button>
 						</div>
 					</section>{/if}
 				<div class="nutrition-label">
@@ -849,44 +892,44 @@
 					</div>
 					<b class="small">{nutritionAmountHeading(nutritionMode, activeServings)}</b>
 					<div class="calories">
-						<b>Calories</b><strong
-							>{scaleNutritionValue(recipe.nutrition.calories, nutritionMultiplier)}</strong
-						>
+						<b>Calories</b><strong>
+							{scaleNutritionValue(recipe.nutrition.calories, nutritionMultiplier)}
+						</strong>
 					</div>
 					<div class="nutrition-row">
-						<b>Total Fat</b><span
-							>{scaleNutritionValue(recipe.nutrition.fat, nutritionMultiplier)}g</span
-						>
+						<b>Total Fat</b><span>
+							{scaleNutritionValue(recipe.nutrition.fat, nutritionMultiplier)}g
+						</span>
 					</div>
 					<div class="nutrition-row">
-						<span>Saturated Fat</span><span
-							>{scaleNutritionValue(recipe.nutrition.saturatedFat, nutritionMultiplier)}g</span
-						>
+						<span>Saturated Fat</span><span>
+							{scaleNutritionValue(recipe.nutrition.saturatedFat, nutritionMultiplier)}g
+						</span>
 					</div>
 					<div class="nutrition-row">
-						<b>Sodium</b><span
-							>{scaleNutritionValue(recipe.nutrition.sodium, nutritionMultiplier)}mg</span
-						>
+						<b>Sodium</b><span>
+							{scaleNutritionValue(recipe.nutrition.sodium, nutritionMultiplier)}mg
+						</span>
 					</div>
 					<div class="nutrition-row">
-						<b>Total Carbohydrate</b><span
-							>{scaleNutritionValue(recipe.nutrition.carbs, nutritionMultiplier)}g</span
-						>
+						<b>Total Carbohydrate</b><span>
+							{scaleNutritionValue(recipe.nutrition.carbs, nutritionMultiplier)}g
+						</span>
 					</div>
 					<div class="nutrition-row">
-						<span>Dietary Fiber</span><span
-							>{scaleNutritionValue(recipe.nutrition.fiber, nutritionMultiplier)}g</span
-						>
+						<span>Dietary Fiber</span><span>
+							{scaleNutritionValue(recipe.nutrition.fiber, nutritionMultiplier)}g
+						</span>
 					</div>
 					<div class="nutrition-row">
-						<span>Total Sugars</span><span
-							>{scaleNutritionValue(recipe.nutrition.sugar, nutritionMultiplier)}g</span
-						>
+						<span>Total Sugars</span><span>
+							{scaleNutritionValue(recipe.nutrition.sugar, nutritionMultiplier)}g
+						</span>
 					</div>
 					<div class="nutrition-row thick">
-						<b>Protein</b><span
-							>{scaleNutritionValue(recipe.nutrition.protein, nutritionMultiplier)}g</span
-						>
+						<b>Protein</b><span>
+							{scaleNutritionValue(recipe.nutrition.protein, nutritionMultiplier)}g
+						</span>
 					</div>
 					<p>
 						Estimated values. Actual nutrition varies with ingredients and preparation. Not a lab
@@ -902,10 +945,9 @@
 						onclick={() => {
 							if (!busy) nutrition();
 						}}
-						>{busy
-							? 'Refreshing nutrition estimate…'
-							: 'Refresh nutrition estimate with AI'}</button
 					>
+						{busy ? 'Refreshing nutrition estimate…' : 'Refresh nutrition estimate with AI'}
+					</button>
 					{#if busy && cancelHandler}<button
 							type="button"
 							class="secondary nutrition-cancel-button"
@@ -913,8 +955,10 @@
 								within: '.nutrition-actions',
 								target: '.nutrition-refresh-button'
 							}}
-							onclick={cancelHandler}>Cancel</button
-						>{/if}
+							onclick={cancelHandler}
+						>
+							Cancel
+						</button>{/if}
 				</div>
 			</div>{/if}
 		<div class="rating-box">
@@ -936,8 +980,9 @@
 							aria-label={starRatingLabel(n)}
 							onclick={() => rate(toggleRecipeRating(recipe.rating, n))}
 							onkeydown={(event) => handleRatingKeydown(event, n)}
-							><Star size={25} fill={(recipe.rating ?? 0) >= n ? 'currentColor' : 'none'} /></button
-						>{/each}
+						>
+							<Star size={25} fill={(recipe.rating ?? 0) >= n ? 'currentColor' : 'none'} />
+						</button>{/each}
 				</div>
 				{#if recipe.rating !== undefined}<button
 						type="button"
@@ -945,14 +990,16 @@
 						onclick={() => {
 							rate(undefined);
 							starButtons[0]?.focus();
-						}}>Clear rating</button
-					>{/if}
+						}}
+					>
+						Clear rating
+					</button>{/if}
 			</div>
 		</div>
 		{#if sourceName}<p class="muted recipe-source-credit">Source: {sourceName}</p>{/if}
-		{#if sourceUrl}<a class="source-link" href={sourceUrl} target="_blank" rel="noreferrer"
-				>View original recipe <ArrowUpRight size={15} /></a
-			>{/if}
+		{#if sourceUrl}<a class="source-link" href={sourceUrl} target="_blank" rel="noreferrer">
+				View original recipe <ArrowUpRight size={15} />
+			</a>{/if}
 		<StatusRegion modal />
 	</div>
 </ModalDialog>

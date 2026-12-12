@@ -720,8 +720,11 @@
 			target: '.empty-state button',
 			fallback: '.inline-add input'
 		}}
-		onclick={() => void handleMovePurchased()}>{transferPlan.label} <ArrowRight size={16} /></button
+		onclick={() => void handleMovePurchased()}
 	>
+		{transferPlan.label}
+		<ArrowRight size={16} />
+	</button>
 {/snippet}
 
 <section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
@@ -732,9 +735,9 @@
 			remains, and deleted rows stay dismissed until that list is rebuilt.
 		</p>
 	</div>
-	<button class="secondary" disabled={!visibleShopping.length} onclick={onExportList}
-		><Share2 size={17} /> Share list</button
-	>
+	<button class="secondary" disabled={!visibleShopping.length} onclick={onExportList}>
+		<Share2 size={17} /> Share list
+	</button>
 </section>
 <div class="shopping-layout" class:has-store-rail={kitchen.shopping.length > 0}>
 	{#if kitchen.shopping.length > 0}
@@ -795,8 +798,10 @@
 								shoppingQuery = '';
 								if (recentlyAddedShoppingIds.length > 0) recentlyAddedShoppingIds = [];
 								onAnnounceFilter?.();
-							}}><X size={16} aria-hidden="true" /></button
-						>{/if}
+							}}
+						>
+							<X size={16} aria-hidden="true" />
+						</button>{/if}
 				</div>
 				<div class="shopping-sort">
 					<label class="shopping-sort-label" for="shopping-sort-select">Sort by</label><select
@@ -805,9 +810,9 @@
 						bind:value={shoppingSort}
 						onchange={() => onAnnounceFilter?.()}
 					>
-						{#each SHOPPING_SORT_OPTIONS as option (option.id)}<option value={option.id}
-								>{option.label}</option
-							>{/each}
+						{#each SHOPPING_SORT_OPTIONS as option (option.id)}<option value={option.id}>
+								{option.label}
+							</option>{/each}
 					</select>
 				</div>
 			</div>
@@ -836,8 +841,10 @@
 								}
 								shoppingFilter = option.id;
 								onAnnounceFilter?.();
-							}}>{option.label}<span class="filter-count">{option.count}</span></button
-						>{/each}
+							}}
+						>
+							{option.label}<span class="filter-count">{option.count}</span>
+						</button>{/each}
 				</div>
 				<select
 					id="shopping-store-select"
@@ -846,9 +853,9 @@
 					value={shoppingStoreFilter}
 					onchange={(event) => selectStore(event.currentTarget.value)}
 				>
-					{#each resolvedStoreOptions as option (option.key)}<option value={option.key}
-							>Store: {option.label} ({option.count})</option
-						>{/each}
+					{#each resolvedStoreOptions as option (option.key)}<option value={option.key}>
+							Store: {option.label} ({option.count})
+						</option>{/each}
 				</select>
 				{#if sourceOptions.length > 1}<div class="shopping-scope-controls">
 						<select
@@ -858,17 +865,19 @@
 							value={shoppingSourceFilter}
 							onchange={(event) => selectSource(event.currentTarget.value)}
 						>
-							{#each sourceOptions as option (option.key)}<option value={option.key}
-									>{option.optionLabel}</option
-								>{/each}
+							{#each sourceOptions as option (option.key)}<option value={option.key}>
+									{option.optionLabel}
+								</option>{/each}
 						</select>
 						{#if activeSourceOption?.clearable}<button
 								type="button"
 								class="text-button shopping-clear-scope"
 								disabled={!activeSourceOption.uncheckedCount}
 								aria-label={`Clear scope ${activeSourceOption.shortLabel}`}
-								onclick={clearSourceScope}>Clear scope</button
-							>{/if}
+								onclick={clearSourceScope}
+							>
+								Clear scope
+							</button>{/if}
 					</div>{/if}
 			</div>
 		{/if}
@@ -897,10 +906,11 @@
 								fallback: '#kitchen-content'
 							}}
 							onclick={() => onExpandScopeRange()}
-							>Include {scopeBar.expansion.outsideMealCount}
-							{scopeBar.expansion.outsideMealCount === 1 ? 'meal' : 'meals'} ({scopeBar.expansion
-								.dateLabel})</button
 						>
+							Include {scopeBar.expansion.outsideMealCount}
+							{scopeBar.expansion.outsideMealCount === 1 ? 'meal' : 'meals'} ({scopeBar.expansion
+								.dateLabel})
+						</button>
 					{/if}
 					{#if onToggleScopePicker}
 						<button
@@ -910,8 +920,10 @@
 							aria-expanded={scopeRangeOpen}
 							aria-controls={scopeRangeOpen ? 'shopping-scope-range' : undefined}
 							bind:this={scopeRangeToggleEl}
-							onclick={() => onToggleScopePicker()}><CalendarDays size={15} /> Date range</button
+							onclick={() => onToggleScopePicker()}
 						>
+							<CalendarDays size={15} /> Date range
+						</button>
 					{/if}
 				</div>
 			</div>
@@ -931,20 +943,26 @@
 								type="button"
 								class:active={activeScopePreset === 'upcoming'}
 								aria-pressed={activeScopePreset === 'upcoming'}
-								onclick={() => onApplyScopePreset('upcoming')}>Upcoming this week</button
+								onclick={() => onApplyScopePreset('upcoming')}
 							>
+								Upcoming this week
+							</button>
 							<button
 								type="button"
 								class:active={activeScopePreset === 'next7'}
 								aria-pressed={activeScopePreset === 'next7'}
-								onclick={() => onApplyScopePreset('next7')}>Next 7 days</button
+								onclick={() => onApplyScopePreset('next7')}
 							>
+								Next 7 days
+							</button>
 							<button
 								type="button"
 								class:active={activeScopePreset === 'visibleWeek'}
 								aria-pressed={activeScopePreset === 'visibleWeek'}
-								onclick={() => onApplyScopePreset('visibleWeek')}>Visible week</button
+								onclick={() => onApplyScopePreset('visibleWeek')}
 							>
+								Visible week
+							</button>
 						</div>
 					{/if}
 					<div class="shopping-range-fields">
@@ -973,11 +991,12 @@
 							/>
 						</label>
 						<div class="shopping-range-actions">
-							<button type="submit" class="primary"><ShoppingBasket size={16} /> Update list</button
-							>
-							<button type="button" class="text-button" onclick={() => onCloseScopePicker?.(true)}
-								>Close</button
-							>
+							<button type="submit" class="primary">
+								<ShoppingBasket size={16} /> Update list
+							</button>
+							<button type="button" class="text-button" onclick={() => onCloseScopePicker?.(true)}>
+								Close
+							</button>
 						</div>
 					</div>
 					<p
@@ -1082,8 +1101,10 @@
 								</span>
 								<span
 									class="shopping-suggestion-source"
-									class:on-list={suggestion.source === 'on-list'}>{suggestion.sourceLabel}</span
+									class:on-list={suggestion.source === 'on-list'}
 								>
+									{suggestion.sourceLabel}
+								</span>
 							</button>
 						{/each}
 						{#if showAddNewFallback}
@@ -1102,8 +1123,9 @@
 								}}
 							>
 								<Plus size={15} aria-hidden="true" />
-								<span class="shopping-suggestion-name">Add “{trimmedQuickAddText}” as new item</span
-								>
+								<span class="shopping-suggestion-name">
+									Add “{trimmedQuickAddText}” as new item
+								</span>
 							</button>
 						{/if}
 					</div>
@@ -1133,8 +1155,10 @@
 						closeQuickAddSuggestions();
 						onDictateShopping();
 					}
-				}}><Mic size={18} /></button
-			><button type="submit" class="text-button">Add</button>
+				}}
+			>
+				<Mic size={18} />
+			</button><button type="submit" class="text-button">Add</button>
 		</form>
 		<datalist id="shopping-store-suggestions">
 			{#each storeSuggestions as storeName (storeName)}<option value={storeName}></option>{/each}
@@ -1168,8 +1192,9 @@
 							'[data-shopping-reset-search], [data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
 					}}
 					onclick={() => void toggleShoppingItemChecked(item)}
-					>{#if item.checked}<Check size={16} />{/if}</button
 				>
+					{#if item.checked}<Check size={16} />{/if}
+				</button>
 				{#if editingShoppingId === item.id && editingShoppingDraft?.id === item.id}<form
 						class="shopping-edit-form"
 						novalidate
@@ -1180,10 +1205,9 @@
 					>
 						<div class="shopping-edit-fields" role="group" aria-label={item.name}>
 							<div class="shopping-edit-field shopping-edit-name">
-								<label for={`shopping-name-${item.id}`}
-									><span>Item</span><span class="visually-hidden">{` name for ${item.name}`}</span
-									></label
-								>
+								<label for={`shopping-name-${item.id}`}>
+									<span>Item</span><span class="visually-hidden">{` name for ${item.name}`}</span>
+								</label>
 								<input
 									id={`shopping-name-${item.id}`}
 									aria-label={labels?.editName}
@@ -1200,10 +1224,9 @@
 								/>
 							</div>
 							<div class="shopping-edit-field">
-								<label for={`shopping-quantity-${item.id}`}
-									><span>Quantity</span><span class="visually-hidden">{` of ${item.name}`}</span
-									></label
-								>
+								<label for={`shopping-quantity-${item.id}`}>
+									<span>Quantity</span><span class="visually-hidden">{` of ${item.name}`}</span>
+								</label>
 								<input
 									id={`shopping-quantity-${item.id}`}
 									aria-label={labels?.editQuantity}
@@ -1223,10 +1246,9 @@
 								/>
 							</div>
 							<div class="shopping-edit-field shopping-edit-unit">
-								<label for={`shopping-unit-${item.id}`}
-									><span>Unit</span><span class="visually-hidden">{` for ${item.name}`}</span
-									></label
-								>
+								<label for={`shopping-unit-${item.id}`}>
+									<span>Unit</span><span class="visually-hidden">{` for ${item.name}`}</span>
+								</label>
 								<input
 									id={`shopping-unit-${item.id}`}
 									aria-label={labels?.editUnit}
@@ -1242,10 +1264,9 @@
 								/>
 							</div>
 							<div class="shopping-edit-field shopping-edit-store">
-								<label for={`shopping-store-${item.id}`}
-									><span>Store</span><span class="visually-hidden">{` for ${item.name}`}</span
-									></label
-								>
+								<label for={`shopping-store-${item.id}`}>
+									<span>Store</span><span class="visually-hidden">{` for ${item.name}`}</span>
+								</label>
 								<input
 									id={`shopping-store-${item.id}`}
 									aria-label={labels?.editStore}
@@ -1263,24 +1284,28 @@
 								/>
 							</div>
 						</div>
-						<small class="shopping-source"
-							>{#if row.attribution.qualifier}<i class="shopping-qualifier"
-									>{row.attribution.qualifier}</i
-								>{' · '}{/if}{row.attribution.label}</small
-						>
+						<small class="shopping-source">
+							{#if row.attribution.qualifier}<i class="shopping-qualifier">
+									{row.attribution.qualifier}
+								</i>{' · '}{/if}{row.attribution.label}
+						</small>
 						<div class="shopping-edit-actions">
 							<button type="submit" class="text-button shopping-done-button">Done</button>
 							<button
 								type="button"
 								class="text-button shopping-cancel-button"
-								onclick={() => void cancelEditingShoppingItem(item)}>Cancel</button
+								onclick={() => void cancelEditingShoppingItem(item)}
 							>
+								Cancel
+							</button>
 							<button
 								type="button"
 								class="icon-button shopping-remove-button"
 								aria-label={labels?.remove}
-								onclick={() => void removeShoppingItem(item)}><X size={15} /></button
+								onclick={() => void removeShoppingItem(item)}
 							>
+								<X size={15} />
+							</button>
 						</div>
 					</form>
 				{:else}
@@ -1290,8 +1315,10 @@
 							tabindex="-1"
 							class="shopping-name"
 							aria-label={labels?.toggle}
-							onclick={() => void toggleShoppingItemChecked(item)}>{item.name}</button
-						>{#if isEditingNote}<form
+							onclick={() => void toggleShoppingItemChecked(item)}
+						>
+							{item.name}
+						</button>{#if isEditingNote}<form
 								class="shopping-note-form"
 								novalidate
 								onsubmit={(e) => {
@@ -1299,9 +1326,9 @@
 									void finishEditingShoppingNote(item);
 								}}
 							>
-								<label class="visually-hidden" for={`shopping-note-${item.id}`}
-									>{noteLabels?.noteInput ?? `Shopper note for ${item.name}`}</label
-								><input
+								<label class="visually-hidden" for={`shopping-note-${item.id}`}>
+									{noteLabels?.noteInput ?? `Shopper note for ${item.name}`}
+								</label><input
 									id={`shopping-note-${item.id}`}
 									aria-label={noteLabels?.noteInput}
 									class="shopping-note-input"
@@ -1325,44 +1352,58 @@
 								/><button
 									type="submit"
 									class="text-button shopping-note-save"
-									aria-label={noteLabels?.noteSave}>Save</button
-								><button
+									aria-label={noteLabels?.noteSave}
+								>
+									Save
+								</button><button
 									type="button"
 									class="text-button shopping-note-cancel"
 									aria-label={noteLabels?.noteCancel}
-									onclick={() => void cancelEditingShoppingNote(item)}>Cancel</button
-								><button
+									onclick={() => void cancelEditingShoppingNote(item)}
+								>
+									Cancel
+								</button><button
 									type="button"
 									class="text-button shopping-note-clear"
 									aria-label={noteLabels?.noteClear}
-									onclick={() => void clearShoppingNote(item)}>Clear</button
+									onclick={() => void clearShoppingNote(item)}
 								>
+									Clear
+								</button>
 							</form>{:else if item.note}<span
 								class="shopping-note"
-								data-shopping-saved-note={item.id}>{item.note}</span
-							>{/if}<small class="shopping-source"
-							>{#if item.store}<span
+								data-shopping-saved-note={item.id}
+							>
+								{item.note}
+							</span>{/if}<small class="shopping-source">
+							{#if item.store}<span
 									class="shopping-store-badge"
-									data-shopping-store-badge={item.id}>{item.store}</span
-								>{' · '}{/if}{#if row.attribution.qualifier}<i class="shopping-qualifier"
-									>{row.attribution.qualifier}</i
-								>{' · '}{/if}{#if row.attribution.kind === 'recipe' && row.dishes.length > 0}Recipe
+									data-shopping-store-badge={item.id}
+								>
+									{item.store}
+								</span>{' · '}{/if}{#if row.attribution.qualifier}<i class="shopping-qualifier">
+									{row.attribution.qualifier}
+								</i>{' · '}{/if}{#if row.attribution.kind === 'recipe' && row.dishes.length > 0}Recipe
 								· <button
 									type="button"
 									class="shopping-dish-link"
 									aria-label={row.dishes[0].ariaLabel}
-									onclick={() => openAttributionRecipe(row.dishes[0])}>{row.dishes[0].title}</button
-								>{:else if row.attribution.kind === 'meal-plan' && row.dishes.length > 0}Meal plan · {row
-									.attribution.dateLabel} · From {#each row.dishes as dish, index (dish.id)}{#if index > 0}{', '}{/if}<button
+									onclick={() => openAttributionRecipe(row.dishes[0])}
+								>
+									{row.dishes[0].title}
+								</button>{:else if row.attribution.kind === 'meal-plan' && row.dishes.length > 0}Meal
+								plan · {row.attribution.dateLabel} · From {#each row.dishes as dish, index (dish.id)}{#if index > 0}{', '}{/if}<button
 										type="button"
 										class="shopping-dish-link"
 										aria-label={dish.ariaLabel}
-										onclick={() => openAttributionRecipe(dish)}>{dish.title}</button
-									>{/each}{:else}{row.attribution.label}{/if}</small
-						>
+										onclick={() => openAttributionRecipe(dish)}
+									>
+										{dish.title}
+									</button>{/each}{:else}{row.attribution.label}{/if}
+						</small>
 					</div>
-					{#if isEditingNote}<span class="shopping-quantity"
-							>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
+					{#if isEditingNote}<span class="shopping-quantity">
+							{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
 								type="button"
 								class="text-button"
 								data-shopping-edit={item.id}
@@ -1371,10 +1412,12 @@
 									within: '.shopping-row',
 									target: 'input.shopping-name'
 								}}
-								onclick={() => void startEditingShoppingItem(item)}>Edit</button
-							></span
-						>{:else}<span class="shopping-quantity"
-							>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
+								onclick={() => void startEditingShoppingItem(item)}
+							>
+								Edit
+							</button>
+						</span>{:else}<span class="shopping-quantity">
+							{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}<button
 								type="button"
 								class="text-button shopping-note-toggle"
 								data-shopping-note-toggle={item.id}
@@ -1384,8 +1427,9 @@
 									target: 'input.shopping-note-input'
 								}}
 								onclick={() => void startEditingShoppingNote(item)}
-								>{item.note ? 'Edit note' : 'Add note'}</button
-							><button
+							>
+								{item.note ? 'Edit note' : 'Add note'}
+							</button><button
 								type="button"
 								class="text-button"
 								data-shopping-edit={item.id}
@@ -1394,9 +1438,11 @@
 									within: '.shopping-row',
 									target: 'input.shopping-name'
 								}}
-								onclick={() => void startEditingShoppingItem(item)}>Edit</button
-							></span
-						>{/if}
+								onclick={() => void startEditingShoppingItem(item)}
+							>
+								Edit
+							</button>
+						</span>{/if}
 					<button
 						type="button"
 						class="icon-button"
@@ -1408,16 +1454,18 @@
 							fallback:
 								'[data-shopping-reset-search], [data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
 						}}
-						onclick={() => void removeShoppingItem(item)}><X size={15} /></button
+						onclick={() => void removeShoppingItem(item)}
 					>
+						<X size={15} />
+					</button>
 				{/if}
 			</div>{/each}{#if !kitchen.shopping.length}<div class="empty-state">
 				<ShoppingBasket size={40} />
 				<h2>Your shopping list is empty</h2>
 				<p>Add a recipe or shop your meal plan to make a list.</p>
-				<button class="secondary" data-shopping-browse onclick={onBrowseRecipes}
-					>Browse recipes <ArrowRight size={16} /></button
-				>
+				<button class="secondary" data-shopping-browse onclick={onBrowseRecipes}>
+					Browse recipes <ArrowRight size={16} />
+				</button>
 			</div>{:else if !visibleShopping.length}{#if showShoppingComplete}<div
 					class="shopping-complete"
 				>
@@ -1452,8 +1500,10 @@
 							onclick={() => {
 								resetShoppingFilters();
 								onAnnounceFilter?.();
-							}}>Reset all filters</button
-						>{#if hasShoppingQuery && hasAdditionalShoppingFilters}<button
+							}}
+						>
+							Reset all filters
+						</button>{#if hasShoppingQuery && hasAdditionalShoppingFilters}<button
 								type="button"
 								class="text-button"
 								data-shopping-clear-search
@@ -1465,8 +1515,10 @@
 									shoppingQuery = '';
 									if (recentlyAddedShoppingIds.length > 0) recentlyAddedShoppingIds = [];
 									onAnnounceFilter?.();
-								}}>Clear search</button
-							>{/if}
+								}}
+							>
+								Clear search
+							</button>{/if}
 					</div>
 				</div>{/if}{/if}
 		{#if (visibleShopping.length || (shoppingStoreFilter === 'all' ? checkedCount > 0 : scopedCheckedCount > 0)) && !showShoppingComplete}{@render shoppingTransferButton(

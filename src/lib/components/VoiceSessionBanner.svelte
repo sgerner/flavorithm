@@ -97,16 +97,20 @@
 						target: 'button',
 						fallback: '.dialog-close, #kitchen-content'
 					}}
-					onclick={onstop}>Stop recording</button
+					onclick={onstop}
 				>
+					Stop recording
+				</button>
 			{/if}
 			<button
 				bind:this={cancelButton}
 				type="button"
 				class="secondary"
 				use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
-				onclick={oncancel}>Cancel voice</button
+				onclick={oncancel}
 			>
+				Cancel voice
+			</button>
 		</div>
 	</div>
 {:else if retained || error}
@@ -139,20 +143,24 @@
 				}}
 				onclick={() => {
 					if (!busy && !retryDisabled) onretry();
-				}}><RefreshCw size={16} />{retained ? 'Retry transcription' : 'Try again'}</button
+				}}
 			>
-			<button class="secondary" type="button" onclick={onsettings}
-				><Settings size={16} /> Open Settings</button
-			>
-			{#if showSignin && onsignin}<button class="secondary" type="button" onclick={onsignin}
-					>Sign in</button
-				>{/if}
+				<RefreshCw size={16} />{retained ? 'Retry transcription' : 'Try again'}
+			</button>
+			<button class="secondary" type="button" onclick={onsettings}>
+				<Settings size={16} /> Open Settings
+			</button>
+			{#if showSignin && onsignin}<button class="secondary" type="button" onclick={onsignin}>
+					Sign in
+				</button>{/if}
 			<button
 				class="text-button"
 				type="button"
 				use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
-				onclick={ondiscard}>Discard recording</button
+				onclick={ondiscard}
 			>
+				Discard recording
+			</button>
 		</div>
 	</div>
 {/if}

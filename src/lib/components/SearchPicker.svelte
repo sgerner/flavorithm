@@ -226,9 +226,9 @@
 								onpointerdown={(event) => event.preventDefault()}
 								onclick={() => choose(option)}
 							>
-								<span
-									><b>{option.label}</b>{#if option.detail}<small>{option.detail}</small>{/if}</span
-								>
+								<span>
+									<b>{option.label}</b>{#if option.detail}<small>{option.detail}</small>{/if}
+								</span>
 								{#if isSelected}<Check size={17} aria-hidden="true" />{/if}
 							</button>
 							<button
@@ -255,9 +255,9 @@
 							onpointerdown={(event) => event.preventDefault()}
 							onclick={() => choose(option)}
 						>
-							<span
-								><b>{option.label}</b>{#if option.detail}<small>{option.detail}</small>{/if}</span
-							>
+							<span>
+								<b>{option.label}</b>{#if option.detail}<small>{option.detail}</small>{/if}
+							</span>
 							{#if isSelected}<Check size={17} aria-hidden="true" />{/if}
 						</button>
 					{/if}

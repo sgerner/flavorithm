@@ -727,15 +727,15 @@
 		>
 			<div class="pantry-edit-header">
 				<div class="pantry-ingredient pantry-edit-name-wrap">
-					<span class="ingredient-symbol" aria-hidden="true"
-						>{ingredientEmoji(pantryDraft?.name?.trim() || item.name)}</span
-					>
+					<span class="ingredient-symbol" aria-hidden="true">
+						{ingredientEmoji(pantryDraft?.name?.trim() || item.name)}
+					</span>
 					<div class="pantry-field pantry-name-field">
-						<label class="pantry-field-label" for={`pantry-name-${itemDomId}`}
-							><span>Ingredient name</span><span class="visually-hidden"
-								>{` for `}<span id={`pantry-item-${itemDomId}`}>{item.name}</span></span
-							></label
-						><input
+						<label class="pantry-field-label" for={`pantry-name-${itemDomId}`}>
+							<span>Ingredient name</span><span class="visually-hidden">
+								{` for `}<span id={`pantry-item-${itemDomId}`}>{item.name}</span>
+							</span>
+						</label><input
 							{...fieldAria(`pantry-name-${itemDomId}`, { error: pantryEditErrors?.name }).props}
 							class="pantry-name-input"
 							type="text"
@@ -754,17 +754,19 @@
 							onkeydown={handlePantryInputKeydown}
 						/>{#if pantryEditErrors?.name}<small
 								class="field-error"
-								id={`pantry-name-${itemDomId}-error`}>{pantryEditErrors.name}</small
-							>{/if}
+								id={`pantry-name-${itemDomId}-error`}
+							>
+								{pantryEditErrors.name}
+							</small>{/if}
 					</div>
 					{#if item.sample}<small class="sample-badge">Sample</small>{/if}
 				</div>
 			</div>
 			<div class="pantry-edit-fields" role="group" aria-labelledby={`pantry-item-${itemDomId}`}>
 				<div class="pantry-field">
-					<label class="pantry-field-label" for={`pantry-amount-${itemDomId}`}
-						><span>Amount</span><span class="visually-hidden">{` of ${item.name}`}</span></label
-					><input
+					<label class="pantry-field-label" for={`pantry-amount-${itemDomId}`}>
+						<span>Amount</span><span class="visually-hidden">{` of ${item.name}`}</span>
+					</label><input
 						{...fieldAria(`pantry-amount-${itemDomId}`, {
 							error: pantryEditErrors?.quantity
 						}).props}
@@ -786,13 +788,15 @@
 						onkeydown={handlePantryInputKeydown}
 					/>{#if pantryEditErrors?.quantity}<small
 							class="field-error"
-							id={`pantry-amount-${itemDomId}-error`}>{pantryEditErrors.quantity}</small
-						>{/if}
+							id={`pantry-amount-${itemDomId}-error`}
+						>
+							{pantryEditErrors.quantity}
+						</small>{/if}
 				</div>
 				<div class="pantry-field">
-					<label class="pantry-field-label" for={`pantry-min-stock-${itemDomId}`}
-						><span>Min stock</span><span class="visually-hidden">{` for ${item.name}`}</span></label
-					><input
+					<label class="pantry-field-label" for={`pantry-min-stock-${itemDomId}`}>
+						<span>Min stock</span><span class="visually-hidden">{` for ${item.name}`}</span>
+					</label><input
 						{...fieldAria(`pantry-min-stock-${itemDomId}`, {
 							error: pantryEditErrors?.minQuantity
 						}).props}
@@ -815,13 +819,15 @@
 						onkeydown={handlePantryInputKeydown}
 					/>{#if pantryEditErrors?.minQuantity}<small
 							class="field-error"
-							id={`pantry-min-stock-${itemDomId}-error`}>{pantryEditErrors.minQuantity}</small
-						>{/if}
+							id={`pantry-min-stock-${itemDomId}-error`}
+						>
+							{pantryEditErrors.minQuantity}
+						</small>{/if}
 				</div>
 				<div class="pantry-field">
-					<label class="pantry-field-label" for={`pantry-unit-${itemDomId}`}
-						><span>Unit</span><span class="visually-hidden">{` for ${item.name}`}</span></label
-					><input
+					<label class="pantry-field-label" for={`pantry-unit-${itemDomId}`}>
+						<span>Unit</span><span class="visually-hidden">{` for ${item.name}`}</span>
+					</label><input
 						{...fieldAria(`pantry-unit-${itemDomId}`, { error: pantryEditErrors?.unit }).props}
 						type="text"
 						maxlength="40"
@@ -839,13 +845,15 @@
 						onkeydown={handlePantryInputKeydown}
 					/>{#if pantryEditErrors?.unit}<small
 							class="field-error"
-							id={`pantry-unit-${itemDomId}-error`}>{pantryEditErrors.unit}</small
-						>{/if}
+							id={`pantry-unit-${itemDomId}-error`}
+						>
+							{pantryEditErrors.unit}
+						</small>{/if}
 				</div>
 				<div class="pantry-field">
-					<label class="pantry-field-label" for={`pantry-category-${itemDomId}`}
-						><span>Category</span><span class="visually-hidden">{` for ${item.name}`}</span></label
-					><input
+					<label class="pantry-field-label" for={`pantry-category-${itemDomId}`}>
+						<span>Category</span><span class="visually-hidden">{` for ${item.name}`}</span>
+					</label><input
 						{...fieldAria(`pantry-category-${itemDomId}`, {
 							error: pantryEditErrors?.category
 						}).props}
@@ -866,14 +874,15 @@
 						onkeydown={handlePantryInputKeydown}
 					/>{#if pantryEditErrors?.category}<small
 							class="field-error"
-							id={`pantry-category-${itemDomId}-error`}>{pantryEditErrors.category}</small
-						>{/if}
+							id={`pantry-category-${itemDomId}-error`}
+						>
+							{pantryEditErrors.category}
+						</small>{/if}
 				</div>
 				<div class="pantry-field">
-					<label class="pantry-field-label" for={`pantry-location-${itemDomId}`}
-						><span>Storage location</span><span class="visually-hidden">{` for ${item.name}`}</span
-						></label
-					><input
+					<label class="pantry-field-label" for={`pantry-location-${itemDomId}`}>
+						<span>Storage location</span><span class="visually-hidden">{` for ${item.name}`}</span>
+					</label><input
 						{...fieldAria(`pantry-location-${itemDomId}`, {
 							error: pantryEditErrors?.location
 						}).props}
@@ -895,14 +904,15 @@
 						onkeydown={handlePantryInputKeydown}
 					/>{#if pantryEditErrors?.location}<small
 							class="field-error"
-							id={`pantry-location-${itemDomId}-error`}>{pantryEditErrors.location}</small
-						>{/if}
+							id={`pantry-location-${itemDomId}-error`}
+						>
+							{pantryEditErrors.location}
+						</small>{/if}
 				</div>
 				<div class="pantry-field">
-					<label class="pantry-field-label" for={`pantry-expiry-${itemDomId}`}
-						><span>Best before</span><span class="visually-hidden">{` for ${item.name}`}</span
-						></label
-					><input
+					<label class="pantry-field-label" for={`pantry-expiry-${itemDomId}`}>
+						<span>Best before</span><span class="visually-hidden">{` for ${item.name}`}</span>
+					</label><input
 						{...fieldAria(`pantry-expiry-${itemDomId}`, {
 							error: pantryEditErrors?.expires
 						}).props}
@@ -921,8 +931,10 @@
 						onkeydown={handlePantryInputKeydown}
 					/>{#if pantryEditErrors?.expires}<small
 							class="field-error"
-							id={`pantry-expiry-${itemDomId}-error`}>{pantryEditErrors.expires}</small
-						>{/if}
+							id={`pantry-expiry-${itemDomId}-error`}
+						>
+							{pantryEditErrors.expires}
+						</small>{/if}
 				</div>
 			</div>
 			<div class="pantry-edit-actions">
@@ -933,8 +945,10 @@
 						row: '.pantry-row',
 						target: '.pantry-edit-button',
 						fallback: pantryEditFallback
-					}}>Done</button
-				><button
+					}}
+				>
+					Done
+				</button><button
 					type="button"
 					class="secondary pantry-cancel-button"
 					use:focusHandoff={{
@@ -942,8 +956,10 @@
 						target: '.pantry-edit-button',
 						fallback: pantryEditFallback
 					}}
-					onclick={() => void cancelPantryEdit()}>Cancel</button
-				><button
+					onclick={() => void cancelPantryEdit()}
+				>
+					Cancel
+				</button><button
 					type="button"
 					class="icon-button pantry-remove-button"
 					data-pantry-remove={item.id}
@@ -953,29 +969,35 @@
 						target: '.pantry-edit-button, .pantry-remove-button',
 						fallback: pantryRemoveFallback
 					}}
-					onclick={() => void removePantryItem(item)}><X size={16} aria-hidden="true" /></button
+					onclick={() => void removePantryItem(item)}
 				>
+					<X size={16} aria-hidden="true" />
+				</button>
 			</div>
-		</form>{:else}{#if selectingPantry}<label class="pantry-select-cell"
-				><input
+		</form>{:else}{#if selectingPantry}<label class="pantry-select-cell">
+				<input
 					type="checkbox"
 					data-pantry-select={item.id}
 					checked={Boolean(selectedPantryIds[item.id])}
 					aria-label={rowLabels?.select ?? prefixSafeLabel('Select', item.name)}
 					onchange={() => togglePantryItemSelection(item.id)}
-				/><span class="pantry-select-box" aria-hidden="true"
-					>{#if selectedPantryIds[item.id]}<Check size={13} />{/if}</span
-				></label
-			>{/if}<span class="pantry-ingredient">
+				/><span class="pantry-select-box" aria-hidden="true">
+					{#if selectedPantryIds[item.id]}<Check size={13} />{/if}
+				</span>
+			</label>{/if}<span class="pantry-ingredient">
 			<span class="ingredient-symbol" aria-hidden="true">{ingredientEmoji(item.name)}</span><span
 				class="ingredient-meta"
-				><span class="ingredient-title-line"
-					><b id={`pantry-item-${itemDomId}`} class="pantry-name">{item.name}</b
-					>{#if item.sample}<small class="sample-badge">Sample</small>{/if}</span
-				><span class="ingredient-tags"
-					><span class="category-badge">{item.category.trim() || 'Pantry'}</span
-					>{#if item.location?.trim()}<span class="location-badge">{item.location.trim()}</span
-						>{/if}{#if depleted}<button
+			>
+				<span class="ingredient-title-line">
+					<b id={`pantry-item-${itemDomId}`} class="pantry-name">
+						{item.name}
+					</b>{#if item.sample}<small class="sample-badge">Sample</small>{/if}
+				</span><span class="ingredient-tags">
+					<span class="category-badge">
+						{item.category.trim() || 'Pantry'}
+					</span>{#if item.location?.trim()}<span class="location-badge">
+							{item.location.trim()}
+						</span>{/if}{#if depleted}<button
 							type="button"
 							class="text-button restock-item"
 							data-pantry-restock={item.id}
@@ -985,8 +1007,10 @@
 								target: '.restock-item, .pantry-edit-button',
 								fallback: pantryRestockFallback
 							}}
-							onclick={() => void onRestock([item.id])}><ShoppingBasket size={14} />Restock</button
-						>{:else if expiry === 'expired' && item.quantity > 0}<button
+							onclick={() => void onRestock([item.id])}
+						>
+							<ShoppingBasket size={14} />Restock
+						</button>{:else if expiry === 'expired' && item.quantity > 0}<button
 							type="button"
 							class="text-button restock-item"
 							data-pantry-restock={item.id}
@@ -998,8 +1022,9 @@
 								fallback: pantryRestockFallback
 							}}
 							onclick={() => void onRestockExpired?.([item.id])}
-							><ShoppingBasket size={14} aria-hidden="true" />Discard &amp; restock</button
-						>{:else}{#if lowStock}<button
+						>
+							<ShoppingBasket size={14} aria-hidden="true" />Discard &amp; restock
+						</button>{:else}{#if lowStock}<button
 								type="button"
 								class="text-button restock-item"
 								data-pantry-restock={item.id}
@@ -1010,8 +1035,9 @@
 									fallback: pantryRestockFallback
 								}}
 								onclick={() => void onRestockLowStock?.([item.id])}
-								><ShoppingBasket size={14} aria-hidden="true" />Restock</button
-							>{/if}{#if expiry === 'soon' && item.quantity > 0}<button
+							>
+								<ShoppingBasket size={14} aria-hidden="true" />Restock
+							</button>{/if}{#if expiry === 'soon' && item.quantity > 0}<button
 								type="button"
 								class="text-button use-first"
 								aria-label={rowLabels?.useFirst ?? prefixSafeLabel('Use first', item.name)}
@@ -1020,10 +1046,11 @@
 									fallback: '#kitchen-content'
 								}}
 								onclick={() => onUseFirst([item])}
-								><Sparkles size={14} aria-hidden="true" />Use first</button
-							>{/if}{/if}</span
-				></span
-			>
+							>
+								<Sparkles size={14} aria-hidden="true" />Use first
+							</button>{/if}{/if}
+				</span>
+			</span>
 		</span>
 		<div class="pantry-amount-stepper">
 			<button
@@ -1034,28 +1061,34 @@
 				aria-label={decLabel}
 				title={decLabel}
 				onclick={() => void adjustPantryQuantity(item, -step)}
-				><Minus size={14} aria-hidden="true" /></button
-			><span class="pantry-amount" class:depleted
-				>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
-			><button
+			>
+				<Minus size={14} aria-hidden="true" />
+			</button><span class="pantry-amount" class:depleted>
+				{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}
+			</span><button
 				type="button"
 				class="pantry-step-button"
 				data-pantry-inc={item.id}
 				aria-label={incLabel}
 				title={incLabel}
 				onclick={() => void adjustPantryQuantity(item, step)}
-				><Plus size={14} aria-hidden="true" /></button
 			>
+				<Plus size={14} aria-hidden="true" />
+			</button>
 		</div>
-		<span class="pantry-expiry"
-			>{#if depleted}<small class="expiry-badge depleted">Depleted</small
-				>{:else}{#if lowStock}<small class="expiry-badge low-stock">Low stock</small
-					>{/if}{#if !lowStock || expiry === 'soon' || expiry === 'expired'}<small
+		<span class="pantry-expiry">
+			{#if depleted}<small class="expiry-badge depleted">Depleted</small>{:else}{#if lowStock}<small
+						class="expiry-badge low-stock"
+					>
+						Low stock
+					</small>{/if}{#if !lowStock || expiry === 'soon' || expiry === 'expired'}<small
 						class="expiry-badge"
 						class:expired={expiry === 'expired'}
-						class:soon={expiry === 'soon'}>{expiryBadgeLabel(expiry)}</small
-					>{/if}{/if}{#if item.expires}<small class="pantry-date">{item.expires}</small>{/if}</span
-		>
+						class:soon={expiry === 'soon'}
+					>
+						{expiryBadgeLabel(expiry)}
+					</small>{/if}{/if}{#if item.expires}<small class="pantry-date">{item.expires}</small>{/if}
+		</span>
 		<div class="pantry-row-actions" role="group" aria-labelledby={`pantry-item-${itemDomId}`}>
 			<button
 				type="button"
@@ -1072,8 +1105,9 @@
 					fallback: pantryEditFallback
 				}}
 				onclick={() => void togglePantryStock(item)}
-				>{depleted ? 'Out of stock' : 'In stock'}</button
-			><button
+			>
+				{depleted ? 'Out of stock' : 'In stock'}
+			</button><button
 				type="button"
 				class="text-button pantry-edit-button"
 				data-pantry-edit={item.id}
@@ -1082,8 +1116,10 @@
 					within: '.pantry-row',
 					target: '.pantry-name-input, input[type="number"]'
 				}}
-				onclick={() => void startPantryEdit(item)}>Edit</button
-			><button
+				onclick={() => void startPantryEdit(item)}
+			>
+				Edit
+			</button><button
 				type="button"
 				class="icon-button pantry-remove-button"
 				data-pantry-remove={item.id}
@@ -1093,8 +1129,10 @@
 					target: '.pantry-edit-button, .pantry-remove-button',
 					fallback: pantryRemoveFallback
 				}}
-				onclick={() => void removePantryItem(item)}><X size={16} aria-hidden="true" /></button
+				onclick={() => void removePantryItem(item)}
 			>
+				<X size={16} aria-hidden="true" />
+			</button>
 		</div>{/if}
 {/snippet}
 
@@ -1103,62 +1141,79 @@
 		<h1>Your pantry<span class="heading-spark" aria-hidden="true">✳</span></h1>
 		<p>Track ingredients and quantities you have on hand.</p>
 	</div>
-	<button class="primary" data-pantry-add onclick={onAddIngredients}
-		><Plus size={18} aria-hidden="true" /> {ACTION_LABELS.addIngredients}</button
-	>
+	<button class="primary" data-pantry-add onclick={onAddIngredients}>
+		<Plus size={18} aria-hidden="true" />
+		{ACTION_LABELS.addIngredients}
+	</button>
 </section>
 <div class="pantry-summary">
-	<span class="pantry-summary-meta"
-		><span class="pantry-summary-counts"
-			><span><b>{pantryStockSummary.inStock}</b> in stock</span
-			>{#if pantryStockSummary.lowStock > 0}<span class="pantry-summary-divider" aria-hidden="true"
-					>·</span
-				><span><b>{pantryStockSummary.lowStock}</b> low stock</span>{/if}<span
-				class="pantry-summary-divider"
-				aria-hidden="true">·</span
-			><span><b>{pantryStockSummary.depleted}</b> depleted</span>{#if expiredInStockCount > 0}<span
+	<span class="pantry-summary-meta">
+		<span class="pantry-summary-counts">
+			<span>
+				<b>{pantryStockSummary.inStock}</b> in stock
+			</span>{#if pantryStockSummary.lowStock > 0}<span
 					class="pantry-summary-divider"
-					aria-hidden="true">·</span
-				><span><b>{expiredInStockCount}</b> expired</span>{/if}</span
-		>{#if pantryStockSummary.lowStock > 0}<span class="low-stock-actions"
-				><button
+					aria-hidden="true"
+				>
+					·
+				</span><span><b>{pantryStockSummary.lowStock}</b> low stock</span>{/if}<span
+				class="pantry-summary-divider"
+				aria-hidden="true"
+			>
+				·
+			</span><span>
+				<b>{pantryStockSummary.depleted}</b> depleted
+			</span>{#if expiredInStockCount > 0}<span class="pantry-summary-divider" aria-hidden="true">
+					·
+				</span><span><b>{expiredInStockCount}</b> expired</span>{/if}
+		</span>{#if pantryStockSummary.lowStock > 0}<span class="low-stock-actions">
+				<button
 					type="button"
 					class="text-button restock-low-stock"
 					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
 					onclick={() => void onRestockLowStock?.()}
-					><ShoppingBasket size={16} aria-hidden="true" />Restock low stock</button
-				></span
-			>{/if}{#if pantryStockSummary.depleted > 0}<span class="depleted-actions"
-				><button
+				>
+					<ShoppingBasket size={16} aria-hidden="true" />Restock low stock
+				</button>
+			</span>{/if}{#if pantryStockSummary.depleted > 0}<span class="depleted-actions">
+				<button
 					class="text-button restock-depleted"
 					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
 					onclick={() => void onRestock()}
-					><ShoppingBasket size={16} />Restock depleted items</button
-				><button
+				>
+					<ShoppingBasket size={16} />Restock depleted items
+				</button><button
 					class="text-button"
 					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
-					onclick={() => void clearDepletedItems()}>Clear depleted items</button
-				></span
-			>{/if}{#if expiredInStockCount > 0}<span class="expired-actions"
-				><button
+					onclick={() => void clearDepletedItems()}
+				>
+					Clear depleted items
+				</button>
+			</span>{/if}{#if expiredInStockCount > 0}<span class="expired-actions">
+				<button
 					type="button"
 					class="text-button restock-expired"
 					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
 					onclick={() => void onRestockExpired?.()}
-					><ShoppingBasket size={16} aria-hidden="true" />Restock expired items</button
-				><button
+				>
+					<ShoppingBasket size={16} aria-hidden="true" />Restock expired items
+				</button><button
 					type="button"
 					class="text-button discard-expired"
 					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
-					onclick={() => void onDiscardExpired?.()}>Discard expired items</button
-				></span
-			>{/if}{#if hasSampleRecords}<button
+					onclick={() => void onDiscardExpired?.()}
+				>
+					Discard expired items
+				</button>
+			</span>{/if}{#if hasSampleRecords}<button
 				class="text-button"
 				aria-label={prefixSafeLabel('Clear sample data', 'across the kitchen')}
 				use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
-				onclick={onFreshKitchen}>Clear sample data</button
-			>{/if}</span
-	>
+				onclick={onFreshKitchen}
+			>
+				Clear sample data
+			</button>{/if}
+	</span>
 	<div>
 		<button
 			class="secondary"
@@ -1167,15 +1222,21 @@
 			use:busyAction={scanBusy || busy || voiceBusy}
 			onclick={() => {
 				if (!scanBusy && !busy && !voiceBusy) onScanClick();
-			}}><Camera size={17} aria-hidden="true" /> {scanIngredientsLabel(scanBusy)}</button
-		><button
+			}}
+		>
+			<Camera size={17} aria-hidden="true" />
+			{scanIngredientsLabel(scanBusy)}
+		</button><button
 			class="secondary"
 			type="button"
 			use:busyAction={scanBusy || busy || voiceBusy}
 			onclick={() => {
 				if (!scanBusy && !busy && !voiceBusy) onDictate();
-			}}><Mic size={17} aria-hidden="true" /> {ACTION_LABELS.dictateIngredients}</button
-		>{#if pantry.length > 0}<button
+			}}
+		>
+			<Mic size={17} aria-hidden="true" />
+			{ACTION_LABELS.dictateIngredients}
+		</button>{#if pantry.length > 0}<button
 				bind:this={selectPantryButton}
 				class="secondary select-pantry-button"
 				class:active={selectingPantry}
@@ -1183,8 +1244,9 @@
 				data-pantry-select-toggle
 				aria-pressed={selectingPantry}
 				onclick={() => void toggleSelectingPantry()}
-				><SquareCheck size={17} aria-hidden="true" /> Select</button
-			>{/if}
+			>
+				<SquareCheck size={17} aria-hidden="true" /> Select
+			</button>{/if}
 	</div>
 </div>
 <div class="pantry-controls">
@@ -1204,8 +1266,10 @@
 					onclick={() => {
 						pantryQuery = '';
 						onAnnounceFilter?.();
-					}}><X size={16} aria-hidden="true" /></button
-				>{/if}
+					}}
+				>
+					<X size={16} aria-hidden="true" />
+				</button>{/if}
 		</div>
 		<div class="pantry-sort">
 			<label class="pantry-sort-label" for="pantry-sort-select">Sort by</label><select
@@ -1214,9 +1278,9 @@
 				bind:value={pantrySort}
 				onchange={() => onAnnounceFilter?.()}
 			>
-				{#each PANTRY_SORT_OPTIONS as option (option.id)}<option value={option.id}
-						>{option.label}</option
-					>{/each}
+				{#each PANTRY_SORT_OPTIONS as option (option.id)}<option value={option.id}>
+						{option.label}
+					</option>{/each}
 			</select>
 		</div>
 	</div>
@@ -1229,13 +1293,15 @@
 						pantryStock = option.id;
 						onAnnounceFilter?.();
 					}}
-					><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
+				>
+					<span>{option.label}</span><span class="visually-hidden">{', '}</span><span
 						class="filter-count"
-						>{option.count}<span class="visually-hidden"
-							>{` ${option.count === 1 ? 'item' : 'items'}`}</span
-						></span
-					></ToggleButton
-				>{/each}
+					>
+						{option.count}<span class="visually-hidden">
+							{` ${option.count === 1 ? 'item' : 'items'}`}
+						</span>
+					</span>
+				</ToggleButton>{/each}
 		</div>
 		<div class="expiry-filters" role="group" aria-label="Filter pantry by expiry">
 			{#each expiryOptions as option (option.id)}<ToggleButton
@@ -1245,13 +1311,15 @@
 						pantryFilter = option.id;
 						onAnnounceFilter?.();
 					}}
-					><span>{option.label}</span><span class="visually-hidden">{', '}</span><span
+				>
+					<span>{option.label}</span><span class="visually-hidden">{', '}</span><span
 						class="filter-count"
-						>{option.count}<span class="visually-hidden"
-							>{` ${option.count === 1 ? 'item' : 'items'}`}</span
-						></span
-					></ToggleButton
-				>{/each}
+					>
+						{option.count}<span class="visually-hidden">
+							{` ${option.count === 1 ? 'item' : 'items'}`}
+						</span>
+					</span>
+				</ToggleButton>{/each}
 		</div>
 	</div>
 	{#if pantryLocations.length}<div
@@ -1273,8 +1341,10 @@
 					onclick={() => {
 						pantryLocation = 'all';
 						onAnnounceFilter?.();
-					}}>All locations</ToggleButton
-				>{#each pantryLocations as location (location.key)}<ToggleButton
+					}}
+				>
+					All locations
+				</ToggleButton>{#each pantryLocations as location (location.key)}<ToggleButton
 						data-location={location.key}
 						class={{ active: pantryLocation.toLowerCase() === location.key }}
 						pressed={pantryLocation.toLowerCase() === location.key}
@@ -1283,13 +1353,15 @@
 								pantryLocation.toLowerCase() === location.key ? 'all' : location.label;
 							onAnnounceFilter?.();
 						}}
-						><span>{location.label}</span><span class="visually-hidden">{', '}</span><span
+					>
+						<span>{location.label}</span><span class="visually-hidden">{', '}</span><span
 							class="filter-count"
-							>{location.count}<span class="visually-hidden"
-								>{` ${location.count === 1 ? 'item' : 'items'}`}</span
-							></span
-						></ToggleButton
-					>{/each}
+						>
+							{location.count}<span class="visually-hidden">
+								{` ${location.count === 1 ? 'item' : 'items'}`}
+							</span>
+						</span>
+					</ToggleButton>{/each}
 			</div>
 		</div>{/if}
 	{#if pantryCategories.length}<div
@@ -1311,8 +1383,10 @@
 					onclick={() => {
 						pantryCategory = 'all';
 						onAnnounceFilter?.();
-					}}>All categories</ToggleButton
-				>{#each pantryCategories as category (category.key)}<ToggleButton
+					}}
+				>
+					All categories
+				</ToggleButton>{#each pantryCategories as category (category.key)}<ToggleButton
 						data-category={category.key}
 						class={{ active: pantryCategory.toLowerCase() === category.key }}
 						pressed={pantryCategory.toLowerCase() === category.key}
@@ -1321,13 +1395,15 @@
 								pantryCategory.toLowerCase() === category.key ? 'all' : category.label;
 							onAnnounceFilter?.();
 						}}
-						><span>{category.label}</span><span class="visually-hidden">{', '}</span><span
+					>
+						<span>{category.label}</span><span class="visually-hidden">{', '}</span><span
 							class="filter-count"
-							>{category.count}<span class="visually-hidden"
-								>{` ${category.count === 1 ? 'item' : 'items'}`}</span
-							></span
-						></ToggleButton
-					>{/each}
+						>
+							{category.count}<span class="visually-hidden">
+								{` ${category.count === 1 ? 'item' : 'items'}`}
+							</span>
+						</span>
+					</ToggleButton>{/each}
 			</div>
 		</div>{/if}
 </div>
@@ -1338,14 +1414,14 @@
 	>
 		<div class="batch-pantry-summary">
 			<span class="batch-count-badge" aria-hidden="true">{selectedPantryCount}</span>
-			<strong
-				>{selectedPantryCount > 0
+			<strong>
+				{selectedPantryCount > 0
 					? `${selectedPantryCount} pantry ${selectedPantryCount === 1 ? 'item' : 'items'} selected`
-					: 'Select pantry items below to add to shopping, move category, change stock, or delete'}</strong
-			>
-			{#if hiddenSelectedPantryCount > 0}<span class="batch-hidden-note"
-					>· {hiddenSelectedPantryCount} hidden by filters</span
-				>{/if}
+					: 'Select pantry items below to add to shopping, move category, change stock, or delete'}
+			</strong>
+			{#if hiddenSelectedPantryCount > 0}<span class="batch-hidden-note">
+					· {hiddenSelectedPantryCount} hidden by filters
+				</span>{/if}
 		</div>
 		<div class="batch-pantry-actions">
 			{#if hiddenSelectedPantryCount > 0}<button
@@ -1356,8 +1432,10 @@
 						target: '.batch-action-button',
 						fallback: '.batch-cancel-selection'
 					}}
-					onclick={dropHiddenPantrySelection}>Drop hidden</button
-				>{/if}
+					onclick={dropHiddenPantrySelection}
+				>
+					Drop hidden
+				</button>{/if}
 			{#if visiblePantry.length > 0 && visiblePantry.some((item) => !selectedPantryIds[item.id])}<button
 					type="button"
 					class="text-button batch-select-visible"
@@ -1366,14 +1444,18 @@
 						target: '.batch-action-button',
 						fallback: '.batch-cancel-selection'
 					}}
-					onclick={selectAllVisiblePantry}>Select visible ({visiblePantry.length})</button
-				>{/if}
+					onclick={selectAllVisiblePantry}
+				>
+					Select visible ({visiblePantry.length})
+				</button>{/if}
 			<button
 				type="button"
 				class="secondary batch-action-button"
 				disabled={selectedPantryCount === 0}
-				onclick={() => void runBatchRestock()}>Add to shopping</button
+				onclick={() => void runBatchRestock()}
 			>
+				Add to shopping
+			</button>
 			<div class="batch-category-menu-anchor" bind:this={batchCategoryMenuAnchor}>
 				<button
 					bind:this={batchMoveCategoryButton}
@@ -1385,8 +1467,10 @@
 					aria-controls={batchPantryCategoryMenuOpen && selectedPantryCount > 0
 						? 'batch-pantry-category-popover'
 						: undefined}
-					onclick={() => void openOrToggleBatchCategoryMenu()}>Move category</button
+					onclick={() => void openOrToggleBatchCategoryMenu()}
 				>
+					Move category
+				</button>
 				{#if batchPantryCategoryMenuOpen && selectedPantryCount > 0}<div
 						id="batch-pantry-category-popover"
 						class="batch-tag-popover batch-category-popover"
@@ -1400,12 +1484,13 @@
 								class="icon-button batch-tag-popover-close"
 								aria-label="Close move category menu"
 								onclick={() => closeBatchCategoryMenu(true)}
-								><X size={18} aria-hidden="true" /></button
 							>
+								<X size={18} aria-hidden="true" />
+							</button>
 						</div>
-						<label class="visually-hidden" for="batch-pantry-category-input"
-							>Search or enter a category</label
-						>
+						<label class="visually-hidden" for="batch-pantry-category-input">
+							Search or enter a category
+						</label>
 						<div class="batch-tag-search-box">
 							<Search size={15} aria-hidden="true" /><input
 								bind:this={batchCategoryInput}
@@ -1421,8 +1506,9 @@
 								type="button"
 								class="secondary batch-add-new-tag"
 								onclick={() => void runBatchRecategorize(customCategoryCandidate)}
-								><Plus size={14} aria-hidden="true" />Move to "{customCategoryCandidate}"</button
-							>{/if}
+							>
+								<Plus size={14} aria-hidden="true" />Move to "{customCategoryCandidate}"
+							</button>{/if}
 						<div class="batch-tag-section-label">Categories</div>
 						{#if filteredCategorySuggestions.length > 0}<div
 								class="batch-tag-chips"
@@ -1433,8 +1519,9 @@
 										type="button"
 										class="batch-tag-chip"
 										onclick={() => void runBatchRecategorize(suggestion)}
-										><span>{suggestion}</span></button
-									>{/each}
+									>
+										<span>{suggestion}</span>
+									</button>{/each}
 							</div>{:else if !customCategoryCandidate}<p class="muted batch-tag-empty">
 								Type a category name above to move selected items.
 							</p>{/if}
@@ -1445,19 +1532,24 @@
 				class="secondary batch-action-button"
 				disabled={selectedPantryCount === 0}
 				onclick={() => void runBatchSetStock()}
-				>{allSelectedOutOfStock ? 'Mark in stock' : 'Mark out of stock'}</button
 			>
+				{allSelectedOutOfStock ? 'Mark in stock' : 'Mark out of stock'}
+			</button>
 			<button
 				type="button"
 				class="secondary batch-action-button batch-delete-button"
 				disabled={selectedPantryCount === 0}
-				onclick={() => void runBatchDelete()}>Delete</button
+				onclick={() => void runBatchDelete()}
 			>
+				Delete
+			</button>
 			<button
 				type="button"
 				class="text-button batch-cancel-selection"
-				onclick={() => cancelPantrySelection(true)}>Cancel selection</button
+				onclick={() => cancelPantrySelection(true)}
 			>
+				Cancel selection
+			</button>
 		</div>
 	</div>{/if}
 <!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable pantry table needs keyboard focus at tablet widths.) -->
@@ -1478,9 +1570,9 @@
 			class:selecting={selectingPantry}
 			aria-hidden="true"
 		>
-			{#if selectingPantry}<span></span>{/if}<span>INGREDIENT</span><span>AMOUNT</span><span
-				>BEST BEFORE</span
-			><span></span>
+			{#if selectingPantry}<span></span>{/if}<span>INGREDIENT</span><span>AMOUNT</span><span>
+				BEST BEFORE
+			</span><span></span>
 		</div>
 		{#if shouldGroupPantry}<div class="pantry-sections">
 				{#each groupedPantry as group (group.key)}{@const hasEditingItem = group.items.some(
@@ -1502,13 +1594,15 @@
 										? togglePantryLocationSection(group.key)
 										: togglePantryCategorySection(group.key)}
 							>
-								<span class="pantry-section-title">{group.label}</span><span class="visually-hidden"
-									>{', '}</span
-								><span class="pantry-section-count"
-									>{group.count}<span class="visually-hidden"
-										>{` ${group.count === 1 ? 'item' : 'items'} section`}</span
-									></span
-								><ChevronDown
+								<span class="pantry-section-title">{group.label}</span><span
+									class="visually-hidden"
+								>
+									{', '}
+								</span><span class="pantry-section-count">
+									{group.count}<span class="visually-hidden">
+										{` ${group.count === 1 ? 'item' : 'items'} section`}
+									</span>
+								</span><ChevronDown
 									size={16}
 									aria-hidden="true"
 									class={`pantry-section-chevron${isExpanded ? ' expanded' : ''}`}
@@ -1569,8 +1663,10 @@
 			onclick={() => {
 				onResetFilters();
 				onAnnounceFilter?.();
-			}}>Reset filters</button
+			}}
 		>
+			Reset filters
+		</button>
 	</div>{/if}
 <div class="pantry-footer">
 	<button
@@ -1579,8 +1675,10 @@
 			target: '.discover-pantry-bar button, .filter-tabs button.active',
 			fallback: '#kitchen-content'
 		}}
-		onclick={onCookFromPantry}><Sparkles size={17} /> Cook from my pantry</button
+		onclick={onCookFromPantry}
 	>
+		<Sparkles size={17} /> Cook from my pantry
+	</button>
 </div>
 
 <style>

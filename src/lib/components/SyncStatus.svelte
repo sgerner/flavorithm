@@ -293,57 +293,57 @@
 		>
 			{#if saved}
 				<span>Kitchen saved</span>
-			{:else if !online}<CloudOff size={18} aria-hidden="true" /><span
-					>Offline{pending
+			{:else if !online}<CloudOff size={18} aria-hidden="true" /><span>
+					Offline{pending
 						? ' · Changes pending on this device'
 						: detachedRecovery
 							? ' · Previous household recovery data saved on this device'
 							: ''}{coverPendingCount > 0
 						? ` · ${coverPendingCount} cover photo${coverPendingCount === 1 ? '' : 's'} pending on this device`
-						: ''}</span
-				>
-			{:else if sessionExpired}<span
-					>{pending
+						: ''}
+				</span>
+			{:else if sessionExpired}<span>
+					{pending
 						? 'Session expired · Changes saved on this device'
 						: 'Session expired · Sign in again to sync'}{coverPendingCount > 0
 						? ` · ${coverPendingCount} cover photo${coverPendingCount === 1 ? '' : 's'} pending on this device`
-						: ''}</span
-				>
+						: ''}
+				</span>
 			{:else if conflicts.length}<span>Some kitchen changes need your review.</span>
 			{:else if coverSyncActive && coverSyncTotal > 0}<RefreshCw
 					size={18}
 					aria-hidden="true"
 				/><span>Uploading cover photos ({coverSyncUploaded} of {coverSyncTotal})…</span>
-			{:else if busySyncing}<RefreshCw size={18} aria-hidden="true" /><span
-					>Syncing your kitchen…</span
-				>
-			{:else if pending}<span
-					>{error
+			{:else if busySyncing}<RefreshCw size={18} aria-hidden="true" /><span>
+					Syncing your kitchen…
+				</span>
+			{:else if pending}<span>
+					{error
 						? 'Kitchen sync failed. Your changes are pending.'
-						: 'Changes pending on this device. Waiting to sync.'}</span
-				>
-			{:else if error}<span
-					>{error.includes('invalid')
+						: 'Changes pending on this device. Waiting to sync.'}
+				</span>
+			{:else if error}<span>
+					{error.includes('invalid')
 						? 'That kitchen change was rejected. No pending changes are queued.'
 						: !ready
 							? 'Kitchen sync failed. No pending changes are queued.'
-							: 'Kitchen storage or sync needs attention. No pending changes are queued.'}</span
-				>
+							: 'Kitchen storage or sync needs attention. No pending changes are queued.'}
+				</span>
 			{:else if !ready}<span>Kitchen sync has not finished. Retry sync to load your kitchen.</span>
-			{:else if detachedRecovery}<span
-					>Unsynced data from a previous household is saved on this device. Back it up or discard it
-					when ready.</span
-				>
-			{:else if coverIssues.length > 0}<span
-					>{coverIssues.length === 1
+			{:else if detachedRecovery}<span>
+					Unsynced data from a previous household is saved on this device. Back it up or discard it
+					when ready.
+				</span>
+			{:else if coverIssues.length > 0}<span>
+					{coverIssues.length === 1
 						? '1 recipe cover photo could not be synced.'
-						: `${coverIssues.length} recipe cover photos could not be synced.`}</span
-				>
-			{:else if coverPendingCount > 0}<span
-					>{coverPendingCount === 1
+						: `${coverIssues.length} recipe cover photos could not be synced.`}
+				</span>
+			{:else if coverPendingCount > 0}<span>
+					{coverPendingCount === 1
 						? '1 cover photo pending on this device.'
-						: `${coverPendingCount} cover photos pending on this device.`}</span
-				>
+						: `${coverPendingCount} cover photos pending on this device.`}
+				</span>
 			{:else}<span>Kitchen saved</span>{/if}
 		</div>
 		{#if lastCheckedCopy}
@@ -358,8 +358,10 @@
 			use:busyAction={busySyncing}
 			onclick={() => {
 				if (online && !busySyncing) (syncNow ?? retry)();
-			}}>Sync now</button
+			}}
 		>
+			Sync now
+		</button>
 	{/if}
 	{#if !saved}
 		{#if sessionExpired && signIn}
@@ -375,8 +377,10 @@
 						coverReview = false;
 						recoveryReview = false;
 					}
-				}}>Review changes</DisclosureButton
+				}}
 			>
+				Review changes
+			</DisclosureButton>
 		{:else if !sessionExpired && !showSyncNow && (!ready || pending || Boolean(error))}<button
 				class="secondary"
 				type="button"
@@ -385,8 +389,10 @@
 				use:focusHandoff={{ fallback: '#kitchen-content' }}
 				onclick={() => {
 					if (online && !busySyncing) retry();
-				}}>Retry sync</button
+				}}
 			>
+				Retry sync
+			</button>
 		{/if}
 		{#if !sessionExpired && hasCoverWork}
 			<DisclosureButton
@@ -399,8 +405,10 @@
 						review = false;
 						recoveryReview = false;
 					}
-				}}>Review cover uploads</DisclosureButton
+				}}
 			>
+				Review cover uploads
+			</DisclosureButton>
 		{/if}
 		{#if error && (!sessionExpired || error !== 'Authentication required')}<p
 				class="error"
@@ -409,9 +417,9 @@
 				{error}
 			</p>{/if}
 		{#if !sessionExpired && (pending || quarantined || conflicts.length > 0 || detachedRecovery || (Boolean(error) && (ready || error !== 'Could not load your kitchen.')) || error.includes('quarantined')) && !reviewOpen && !coverReviewOpen && !recoveryReviewOpen}
-			<button class="secondary" type="button" onclick={exportPending}
-				><Download size={16} /> Back up my changes</button
-			>
+			<button class="secondary" type="button" onclick={exportPending}>
+				<Download size={16} /> Back up my changes
+			</button>
 		{/if}
 		{#if !sessionExpired && detachedRecovery}
 			<DisclosureButton
@@ -424,8 +432,10 @@
 						review = false;
 						coverReview = false;
 					}
-				}}>Review recovery data</DisclosureButton
+				}}
 			>
+				Review recovery data
+			</DisclosureButton>
 		{/if}
 		{#if coverReviewOpen}
 			<div id={coverReviewPanelId} class="sync-review">
@@ -469,9 +479,9 @@
 					<p>Your recipe changes are still pending on this device.</p>
 				{/if}
 				<div class="sync-actions">
-					<button class="secondary" type="button" onclick={exportPending}
-						><Download size={16} /> Back up my changes</button
-					>
+					<button class="secondary" type="button" onclick={exportPending}>
+						<Download size={16} /> Back up my changes
+					</button>
 					{#if retryCovers && hasRetryableCoverIssues}
 						<button
 							class="primary"
@@ -480,13 +490,15 @@
 							use:busyAction={coverSyncActive}
 							onclick={() => {
 								if (online && !coverSyncActive && hasRetryableCoverIssues) retryCovers();
-							}}>Retry covers</button
+							}}
 						>
+							Retry covers
+						</button>
 					{/if}
 					{#if dismissMissingCovers && coverIssues.some((issue) => issue.kind === 'missing-local')}
-						<button class="secondary" type="button" onclick={dismissMissingCovers}
-							>Dismiss missing covers</button
-						>
+						<button class="secondary" type="button" onclick={dismissMissingCovers}>
+							Dismiss missing covers
+						</button>
 					{/if}
 				</div>
 			</div>
@@ -505,9 +517,9 @@
 					</p>
 				{/if}
 				<div class="sync-actions">
-					<button class="secondary" type="button" onclick={exportPending}
-						><Download size={16} /> Back up my changes</button
-					>
+					<button class="secondary" type="button" onclick={exportPending}>
+						<Download size={16} /> Back up my changes
+					</button>
 					{#if hasDiscardRecovery}
 						<button
 							class="primary danger-button"
@@ -515,8 +527,10 @@
 							onclick={() => {
 								recoveryReview = false;
 								discardRecovery?.();
-							}}>Discard recovery data</button
+							}}
 						>
+							Discard recovery data
+						</button>
 					{/if}
 				</div>
 			</div>
@@ -543,8 +557,7 @@
 								<div>
 									Household value: {valueText(conflict.remote)?.slice(0, 180)}
 								</div>
-								{#if (valueText(conflict.local)?.length || 0) > 180 || (valueText(conflict.remote)?.length || 0) > 180}<details
-									>
+								{#if (valueText(conflict.local)?.length || 0) > 180 || (valueText(conflict.remote)?.length || 0) > 180}<details>
 										<summary>Show complete values</summary>
 										<p>Your value</p>
 										<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable conflict value needs keyboard focus.) -->
@@ -562,9 +575,9 @@
 					</ul>
 				</div>
 				<div class="sync-actions">
-					<button class="secondary" type="button" onclick={exportPending}
-						><Download size={16} /> Back up my changes</button
-					>
+					<button class="secondary" type="button" onclick={exportPending}>
+						<Download size={16} /> Back up my changes
+					</button>
 					<button
 						class="secondary"
 						type="button"
@@ -573,8 +586,10 @@
 						use:focusHandoff={{ fallback: '#kitchen-content' }}
 						onclick={() => {
 							if (!busySyncing && online) resolve('remote');
-						}}>Use household values</button
+						}}
 					>
+						Use household values
+					</button>
 					<button
 						class="primary"
 						type="button"
@@ -583,8 +598,10 @@
 						use:focusHandoff={{ fallback: '#kitchen-content' }}
 						onclick={() => {
 							if (!busySyncing && online) resolve('local');
-						}}>Use my values</button
+						}}
 					>
+						Use my values
+					</button>
 				</div>
 			</div>
 		{/if}

@@ -64,7 +64,9 @@
 			tabindex={index === activeIndex ? 0 : -1}
 			class:active={selected}
 			onclick={() => onChange(option.value)}
-			onkeydown={(event) => handleKeydown(event, index)}>{option.label}</button
+			onkeydown={(event) => handleKeydown(event, index)}
 		>
+			{option.label}
+		</button>
 	{/each}
 </div>

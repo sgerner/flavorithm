@@ -9865,7 +9865,7 @@ test('calendar openCookDialog unlocks #cook-servings, updates meal.servings befo
 		{ withFormField: true }
 	);
 	assert.match(cookModalHtml, /id="cook-servings"/);
-	assert.match(cookModalHtml, /Uses 5 cooked servings and available matching stock\./);
+	assert.match(cookModalHtml, /Uses 5 cooked servings and\s+available matching stock\./);
 	assert.match(cookModalHtml, /Enter a whole number from 0 to 5 servings\./);
 	assert.equal(cookModalHtml.includes('id="cook-todays-plan"'), false);
 
