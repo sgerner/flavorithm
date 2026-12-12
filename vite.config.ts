@@ -126,5 +126,23 @@ export default defineConfig(({ command }) => ({
 		failOnBundlerWarnings(command)
 	],
 	build: { chunkSizeWarningLimit: 600 },
+	environments: {
+		client: {
+			build: {
+				rolldownOptions: {
+					output: {
+						codeSplitting: {
+							groups: [
+								{
+									name: 'pantry-view',
+									test: /[\\/]src[\\/]lib[\\/]components[\\/]PantryView\.svelte$/
+								}
+							]
+						}
+					}
+				}
+			}
+		}
+	},
 	server: { host: '0.0.0.0' }
 }));

@@ -368,6 +368,72 @@ test('menus schema validates optional menus, fast-path parity, duplicate ids, an
 	assert.equal(appStateSchema.safeParse(missingServings).success, false);
 });
 
+test('pantry item location validates optional trimmed strings up to 100 chars with fast-path parity and backward compatibility', () => {
+	const base = buildFullNormalizedState();
+	// Existing payloads without location continue to pass fast-path and Zod parsing.
+	assert.equal('location' in base.pantry[0]!, false);
+	assert.equal(isStrictlyNormalizedKitchenState(base), true);
+
+	const withLocation: AppState = {
+		...base,
+		pantry: [
+			{
+				...base.pantry[0]!,
+				location: 'Pantry'
+			},
+			{
+				id: 'p-2',
+				name: 'Greek yogurt',
+				quantity: 1,
+				unit: 'tub',
+				category: 'Dairy & eggs',
+				location: 'Fridge'
+			},
+			{
+				id: 'p-3',
+				name: 'Olive oil',
+				quantity: 1,
+				unit: 'bottle',
+				category: 'Oils & condiments'
+			}
+		]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(withLocation), true);
+	const fastParsed = appStateSchema.safeParse(withLocation);
+	const zodParsed = appStateSchema.safeParse(withLocation, {});
+	assert.equal(fastParsed.success, true);
+	assert.equal(zodParsed.success, true);
+	if (!fastParsed.success || !zodParsed.success) return;
+	assert.deepEqual(fastParsed.data, zodParsed.data);
+	assert.equal(fastParsed.data.pantry[0]?.location, 'Pantry');
+	assert.equal(fastParsed.data.pantry[1]?.location, 'Fridge');
+	assert.equal('location' in fastParsed.data.pantry[2]!, false);
+
+	// Untrimmed or blank location falls off fast-path and is normalized/omitted by Zod.
+	const untrimmed = {
+		...base,
+		pantry: [
+			{ ...base.pantry[0]!, location: '  Freezer  ' },
+			{ id: 'p-blank', name: 'Salt', quantity: 1, unit: 'box', category: 'Spices', location: '   ' }
+		]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(untrimmed), false);
+	const normalized = appStateSchema.safeParse(untrimmed);
+	assert.equal(normalized.success, true);
+	if (normalized.success) {
+		assert.equal(normalized.data.pantry[0]?.location, 'Freezer');
+		assert.equal('location' in normalized.data.pantry[1]!, false);
+	}
+
+	// Location longer than 100 chars is rejected.
+	const tooLong = {
+		...base,
+		pantry: [{ ...base.pantry[0]!, location: 'L'.repeat(101) }]
+	};
+	assert.equal(isStrictlyNormalizedKitchenState(tooLong), false);
+	assert.equal(appStateSchema.safeParse(tooLong).success, false);
+});
+
 test('savedFilters schema validates, normalizes, enforces fast-path parity, and rejects invalid values or > 20 entries', () => {
 	const base = buildFullNormalizedState();
 	const withSavedFilters: AppState = {

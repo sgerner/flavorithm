@@ -10,6 +10,8 @@ import type {
 import {
 	buildScopedShoppingLists,
 	buildShoppingList,
+	CANONICAL_PANTRY_LOCATIONS,
+	canonicalizePantryLocation,
 	consumeRecipeFromPantry,
 	dateOrdinal,
 	expiryStatus,
@@ -36,7 +38,9 @@ import { seedPantry, seedRecipes } from './data.ts';
 export {
 	buildScopedShoppingLists,
 	CANONICAL_PANTRY_CATEGORIES,
+	CANONICAL_PANTRY_LOCATIONS,
 	canonicalizePantryCategory,
+	canonicalizePantryLocation,
 	consumeRecipeFromPantry,
 	deductRecipeFromPantry,
 	expiryStatus,
@@ -510,8 +514,11 @@ export function clearScopeDismissals(
 	return Object.keys(nextScopes).length > 0 ? nextScopes : undefined;
 }
 
-export type PantrySort = 'category' | 'expires' | 'name' | 'added';
+export type PantrySort = 'category' | 'location' | 'expires' | 'name' | 'added';
 export type PantryStockFilter = 'all' | 'in-stock' | 'out-of-stock';
+
+export const UNASSIGNED_PANTRY_LOCATION_KEY = 'unassigned';
+export const UNASSIGNED_PANTRY_LOCATION_LABEL = 'Unassigned';
 
 export type PantryDraft = {
 	id: string;
@@ -520,6 +527,7 @@ export type PantryDraft = {
 	quantity: number | string | null;
 	unit: string;
 	category: string;
+	location?: string;
 	expires: string;
 };
 
@@ -541,6 +549,19 @@ export type PantryCategoryGroup = {
 	items: Ingredient[];
 };
 
+export type PantryLocationOption = {
+	key: string;
+	label: string;
+	count: number;
+};
+
+export type PantryLocationGroup = {
+	key: string;
+	label: string;
+	count: number;
+	items: Ingredient[];
+};
+
 export type PantryStockSummary = {
 	total: number;
 	inStock: number;
@@ -550,34 +571,40 @@ export type PantryStockSummary = {
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name: string;
+		location?: string | null;
 		fallbackQuantity?: number;
 	},
 	fallback?: PantryDraftFallback | string
-): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'location' | 'expires'>;
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
+		location?: string | null;
 		fallbackQuantity?: number;
 	},
 	fallback: string | { name: string; quantity?: number }
-): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'expires'>;
+): Pick<Ingredient, 'name' | 'quantity' | 'unit' | 'category' | 'location' | 'expires'>;
 export function normalizePantryDraft(
-	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'>
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'>;
+	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
+		location?: string | null;
+	}
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'location' | 'expires'>;
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
+		location?: string | null;
 		fallbackQuantity?: number;
 	},
 	fallback?: PantryDraftFallback | string
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string };
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'location' | 'expires'> & { name?: string };
 export function normalizePantryDraft(
 	draft: Pick<PantryDraft, 'quantity' | 'unit' | 'category' | 'expires'> & {
 		name?: string | null;
+		location?: string | null;
 		fallbackQuantity?: number;
 	},
 	fallback?: PantryDraftFallback | string
-): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'expires'> & { name?: string } {
+): Pick<Ingredient, 'quantity' | 'unit' | 'category' | 'location' | 'expires'> & { name?: string } {
 	const fallbackObj: PantryDraftFallback | undefined =
 		typeof fallback === 'string' ? { name: fallback } : fallback;
 	const rawFallbackQuantity = fallbackObj?.quantity ?? draft.fallbackQuantity;
@@ -598,6 +625,8 @@ export function normalizePantryDraft(
 	const quantity = Object.is(clampedQuantity, -0) ? 0 : clampedQuantity;
 	const unit = (draft.unit ?? '').trim().slice(0, 40) || 'piece';
 	const category = (draft.category ?? '').trim().slice(0, 100) || 'Pantry';
+	const location =
+		typeof draft.location === 'string' ? canonicalizePantryLocation(draft.location) : undefined;
 	const expires = (draft.expires ?? '').trim().slice(0, 50) || undefined;
 	const hasName = draft.name !== undefined || fallbackObj?.name !== undefined;
 	const fallbackName = (fallbackObj?.name ?? '').trim().slice(0, 200).trim();
@@ -609,6 +638,7 @@ export function normalizePantryDraft(
 		quantity,
 		unit,
 		category,
+		...(location ? { location } : {}),
 		...(expires ? { expires } : {})
 	};
 }
@@ -643,17 +673,82 @@ export function listPantryCategories(
 	return Array.from(byKey.values()).sort((a, b) => pantryDefaultCollator.compare(a.label, b.label));
 }
 
+const canonicalLocationOrder = new Map<string, number>(
+	CANONICAL_PANTRY_LOCATIONS.map((label, index) => [label.toLowerCase(), index])
+);
+
+function comparePantryLocationLabels(a: string, b: string): number {
+	const rankA = canonicalLocationOrder.get(a.toLowerCase());
+	const rankB = canonicalLocationOrder.get(b.toLowerCase());
+	if (rankA !== undefined && rankB !== undefined) return rankA - rankB;
+	if (rankA !== undefined) return -1;
+	if (rankB !== undefined) return 1;
+	return comparePantryText(a, b);
+}
+
+export function listPantryLocations(
+	pantry: Ingredient[],
+	activeLocation = 'all'
+): PantryLocationOption[] {
+	const byKey = new Map<string, PantryLocationOption>();
+	let unassignedCount = 0;
+	for (const item of pantry) {
+		const label = item.location?.trim();
+		if (!label) {
+			unassignedCount += 1;
+			continue;
+		}
+		const key = label.toLowerCase();
+		if (key === UNASSIGNED_PANTRY_LOCATION_KEY) {
+			unassignedCount += 1;
+			continue;
+		}
+		const existing = byKey.get(key);
+		if (existing) existing.count += 1;
+		else byKey.set(key, { key, label, count: 1 });
+	}
+	const activeTrimmed = activeLocation.trim();
+	const activeKey = activeTrimmed.toLowerCase();
+	if (
+		activeTrimmed &&
+		activeKey !== 'all' &&
+		activeKey !== UNASSIGNED_PANTRY_LOCATION_KEY &&
+		!byKey.has(activeKey)
+	) {
+		byKey.set(activeKey, { key: activeKey, label: activeTrimmed, count: 0 });
+	}
+	const options = Array.from(byKey.values()).sort((a, b) =>
+		comparePantryLocationLabels(a.label, b.label)
+	);
+	if (pantry.length > 0 || activeKey === UNASSIGNED_PANTRY_LOCATION_KEY) {
+		options.push({
+			key: UNASSIGNED_PANTRY_LOCATION_KEY,
+			label: UNASSIGNED_PANTRY_LOCATION_LABEL,
+			count: unassignedCount
+		});
+	}
+	return options;
+}
+
 export function filterPantryItems(
 	pantry: Ingredient[],
-	filters: { query?: string; category?: string; expiry?: string; stock?: string },
+	filters: {
+		query?: string;
+		category?: string;
+		location?: string;
+		expiry?: string;
+		stock?: string;
+	},
 	now: Date = new Date()
 ): Ingredient[] {
 	const search = (filters.query ?? '').trim().toLowerCase();
 	const selectedCategory = (filters.category ?? 'all').trim().toLowerCase() || 'all';
+	const selectedLocation = (filters.location ?? 'all').trim().toLowerCase() || 'all';
 	const selectedExpiry = (filters.expiry ?? 'all').trim().toLowerCase() || 'all';
 	const selectedStock = (filters.stock ?? 'all').trim().toLowerCase() || 'all';
 	return pantry.filter((item) => {
 		const itemCategory = item.category?.trim() || 'Pantry';
+		const itemLocation = item.location?.trim() || '';
 		const isInStock = Number.isFinite(item.quantity) && item.quantity > 0;
 		if (selectedStock === 'in-stock' && !isInStock) {
 			return false;
@@ -670,7 +765,17 @@ export function filterPantryItems(
 		if (selectedCategory !== 'all' && itemCategory.toLowerCase() !== selectedCategory) {
 			return false;
 		}
-		if (search && !`${item.name} ${itemCategory} ${item.unit}`.toLowerCase().includes(search)) {
+		if (selectedLocation === UNASSIGNED_PANTRY_LOCATION_KEY) {
+			if (itemLocation && itemLocation.toLowerCase() !== UNASSIGNED_PANTRY_LOCATION_KEY) {
+				return false;
+			}
+		} else if (selectedLocation !== 'all' && itemLocation.toLowerCase() !== selectedLocation) {
+			return false;
+		}
+		if (
+			search &&
+			!`${item.name} ${itemCategory} ${itemLocation} ${item.unit}`.toLowerCase().includes(search)
+		) {
 			return false;
 		}
 		return true;
@@ -740,10 +845,88 @@ export function groupPantryByCategory(pantry: Ingredient[]): PantryCategoryGroup
 		});
 }
 
+export function groupPantryByLocation(pantry: Ingredient[]): PantryLocationGroup[] {
+	const byKey = new Map<
+		string,
+		{
+			key: string;
+			label: string;
+			entries: Array<{
+				item: Ingredient;
+				index: number;
+				expiryOrdinal: number;
+				trimmedName: string;
+			}>;
+		}
+	>();
+	const unassignedEntries: Array<{
+		item: Ingredient;
+		index: number;
+		expiryOrdinal: number;
+		trimmedName: string;
+	}> = [];
+	pantry.forEach((item, index) => {
+		const label = item.location?.trim() || '';
+		const expiryOrdinal = pantryExpiryOrdinal(item.expires);
+		const trimmedName = item.name.trim();
+		if (!label || label.toLowerCase() === UNASSIGNED_PANTRY_LOCATION_KEY) {
+			unassignedEntries.push({ item, index, expiryOrdinal, trimmedName });
+			return;
+		}
+		const key = label.toLowerCase();
+		const existing = byKey.get(key);
+		if (existing) {
+			existing.entries.push({ item, index, expiryOrdinal, trimmedName });
+		} else {
+			byKey.set(key, { key, label, entries: [{ item, index, expiryOrdinal, trimmedName }] });
+		}
+	});
+	const sortEntries = (
+		entries: Array<{
+			item: Ingredient;
+			index: number;
+			expiryOrdinal: number;
+			trimmedName: string;
+		}>
+	) =>
+		[...entries]
+			.sort(
+				(a, b) =>
+					comparePantryText(a.trimmedName, b.trimmedName) ||
+					a.expiryOrdinal - b.expiryOrdinal ||
+					a.index - b.index
+			)
+			.map((entry) => entry.item);
+	const groups: PantryLocationGroup[] = Array.from(byKey.values())
+		.sort((a, b) => comparePantryLocationLabels(a.label, b.label))
+		.map((group) => {
+			const items = sortEntries(group.entries);
+			return {
+				key: group.key,
+				label: group.label,
+				count: items.length,
+				items
+			};
+		});
+	if (unassignedEntries.length > 0) {
+		const items = sortEntries(unassignedEntries);
+		groups.push({
+			key: UNASSIGNED_PANTRY_LOCATION_KEY,
+			label: UNASSIGNED_PANTRY_LOCATION_LABEL,
+			count: items.length,
+			items
+		});
+	}
+	return groups;
+}
+
 export function sortPantryItems(pantry: Ingredient[], sort: PantrySort = 'category'): Ingredient[] {
 	if (sort === 'added') return [...pantry];
 	if (sort === 'category') {
 		return groupPantryByCategory(pantry).flatMap((group) => group.items);
+	}
+	if (sort === 'location') {
+		return groupPantryByLocation(pantry).flatMap((group) => group.items);
 	}
 	const indexed = pantry.map((item, index) => ({
 		item,

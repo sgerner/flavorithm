@@ -354,6 +354,7 @@ export function validatePantryDraft(draft: {
 	quantity: number | string | null | undefined;
 	unit: string;
 	category: string;
+	location?: string;
 	expires: string;
 }) {
 	const name = draft.name.trim();
@@ -373,6 +374,7 @@ export function validatePantryDraft(draft: {
 				: '',
 		unit: draft.unit.trim().length > 40 ? 'Use 40 characters or fewer.' : '',
 		category: draft.category.trim().length > 100 ? 'Use 100 characters or fewer.' : '',
+		location: (draft.location ?? '').trim().length > 100 ? 'Use 100 characters or fewer.' : '',
 		expires:
 			expiry &&
 			(!/^\d{4}-\d{2}-\d{2}$/.test(expiry) ||

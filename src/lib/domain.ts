@@ -631,6 +631,42 @@ export function canonicalizePantryCategory(category: string): string {
 	return canonicalCategoryAliases[trimmed.toLowerCase()] ?? trimmed;
 }
 
+export const CANONICAL_PANTRY_LOCATIONS = [
+	'Fridge',
+	'Freezer',
+	'Pantry',
+	'Countertop',
+	'Spice rack'
+] as const;
+
+const canonicalLocationAliases: Record<string, string> = {
+	fridge: 'Fridge',
+	refrigerator: 'Fridge',
+	cooler: 'Fridge',
+	freezer: 'Freezer',
+	'deep freezer': 'Freezer',
+	'chest freezer': 'Freezer',
+	pantry: 'Pantry',
+	cupboard: 'Pantry',
+	cabinet: 'Pantry',
+	'dry pantry': 'Pantry',
+	larder: 'Pantry',
+	counter: 'Countertop',
+	countertop: 'Countertop',
+	'counter top': 'Countertop',
+	'spice rack': 'Spice rack',
+	'spice cabinet': 'Spice rack',
+	'spice drawer': 'Spice rack',
+	spices: 'Spice rack'
+};
+
+export function canonicalizePantryLocation(location?: string): string | undefined {
+	if (typeof location !== 'string') return undefined;
+	const trimmed = location.trim().replace(/\s+/g, ' ').slice(0, 100).trim();
+	if (!trimmed) return undefined;
+	return canonicalLocationAliases[trimmed.toLowerCase()] ?? trimmed;
+}
+
 export function extractIngredientCategoryTag(rawName: string): {
 	name: string;
 	category?: string;

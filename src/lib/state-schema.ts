@@ -311,6 +311,7 @@ const rawPantryItemSchema = z.object({
 	quantity: z.number().min(0).max(1_000_000),
 	unit: z.string().max(40),
 	category: z.string().max(100),
+	location: z.string().max(100).optional(),
 	expires: z.string().max(50).optional(),
 	sample: z.boolean().optional(),
 	restockQuantity: z.number().positive().max(1_000_000).optional()
@@ -481,6 +482,7 @@ export const appStateSchema = z
 	})
 	.transform((raw): AppState => {
 		const pantry: Ingredient[] = raw.pantry.map((item) => {
+			const location = item.location?.trim() || undefined;
 			const expires = item.expires?.trim() || undefined;
 			const restockQuantity =
 				item.restockQuantity !== undefined ? normalizeZero(item.restockQuantity) : undefined;
@@ -490,6 +492,7 @@ export const appStateSchema = z
 				quantity: normalizeZero(item.quantity),
 				unit: item.unit.trim() || 'piece',
 				category: item.category.trim() || 'Pantry',
+				...(location !== undefined ? { location } : {}),
 				...(expires !== undefined ? { expires } : {}),
 				...(item.sample !== undefined ? { sample: item.sample } : {}),
 				...(restockQuantity !== undefined ? { restockQuantity } : {})
@@ -757,7 +760,7 @@ const MENU_REQ = ['id', 'name', 'days', 'items'] as const;
 const MENU_ITEM_REQ = ['dayOffset', 'slot'] as const;
 const MENU_ITEM_OPT = ['recipeId', 'servings', 'note'] as const;
 const PANTRY_REQ = ['id', 'name', 'quantity', 'unit', 'category'] as const;
-const PANTRY_OPT = ['expires', 'sample', 'restockQuantity'] as const;
+const PANTRY_OPT = ['location', 'expires', 'sample', 'restockQuantity'] as const;
 const RECIPE_REQ = [
 	'id',
 	'title',
@@ -970,6 +973,7 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			!isCanonicalNumber(item.quantity, 0, 1_000_000) ||
 			!isAlreadyTrimmedString(item.unit, 1, 40) ||
 			!isAlreadyTrimmedString(item.category, 1, 100) ||
+			(item.location !== undefined && !isAlreadyTrimmedString(item.location, 1, 100)) ||
 			(item.expires !== undefined && !isAlreadyTrimmedString(item.expires, 1, 50)) ||
 			(item.sample !== undefined && typeof item.sample !== 'boolean') ||
 			(item.restockQuantity !== undefined &&
@@ -1402,6 +1406,7 @@ function cloneNormalizedState(state: AppState): AppState {
 			quantity: item.quantity,
 			unit: item.unit,
 			category: item.category,
+			...(item.location !== undefined ? { location: item.location } : {}),
 			...(item.expires !== undefined ? { expires: item.expires } : {}),
 			...(item.sample !== undefined ? { sample: item.sample } : {}),
 			...(item.restockQuantity !== undefined ? { restockQuantity: item.restockQuantity } : {})
