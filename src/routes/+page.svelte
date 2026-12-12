@@ -189,7 +189,7 @@
 		Bookmark,
 		BookOpen,
 		Pencil,
-		Trash2,
+		Trash,
 		BookmarkX,
 		Check,
 		ChevronLeft,
@@ -469,6 +469,7 @@
 	} from '#lib/recipe-detail.ts';
 	import {
 		cloneCookingSession,
+		findCookingSessionMeal,
 		isCookingSessionActive,
 		pickLatestActiveCookingSession,
 		reconcileCompletedSteps,
@@ -1596,23 +1597,25 @@
 			const activeSession = isCookingSessionActive(session) ? session : undefined;
 			const targetRecipe = recipesById.get(id);
 			const restoredSession = options?.restoreSession ? session : activeSession;
+			const candidateMealId =
+				mealId !== undefined ? mealId : options?.restoreSession ? session?.mealId : null;
+			const boundMeal = findCookingSessionMeal(kitchen.meals, candidateMealId, id);
+			const resolvedMealId = mealId !== undefined ? mealId : (boundMeal?.id ?? null);
+			const requestedServings = servings ?? boundMeal?.servings;
 			const resolvedServings =
 				restoredSession?.customServings !== undefined
 					? restoredSession.customServings
 					: targetRecipe
-						? servings !== undefined
-							? resolveCookingSessionServings(restoredSession, servings, targetRecipe.servings)
+						? requestedServings !== undefined
+							? resolveCookingSessionServings(
+									restoredSession,
+									requestedServings,
+									targetRecipe.servings
+								)
 							: undefined
-						: servings;
+						: requestedServings;
 			selectedMealServings = resolvedServings;
-			selectedMealId =
-				mealId !== undefined
-					? mealId
-					: options?.restoreSession &&
-						  session?.mealId &&
-						  kitchen.meals.some((m) => m.id === session.mealId && m.recipeId === id)
-						? session.mealId
-						: null;
+			selectedMealId = resolvedMealId;
 			selectedDetailHasCustomServings = restoredSession?.customServings !== undefined;
 			selectedDetailNutritionMode = restoredSession?.nutritionMode ?? 'serving';
 			selectedDetailScrollTop = options?.restoreSession ? (session?.scrollTop ?? 0) : 0;
@@ -7817,19 +7820,26 @@
 	}
 	let activeCookingBarSession = $derived.by(() => {
 		if (selected || householdLocked) return null;
-		return pickLatestActiveCookingSession(cookingSessions, ownerSessionPrefix(), recipesById);
+		return pickLatestActiveCookingSession(
+			cookingSessions,
+			ownerSessionPrefix(),
+			recipesById,
+			kitchen.meals
+		);
 	});
 	function resumeCookingSession(match: ActiveCookingBarMatch) {
 		if (!requireActiveHouseholdSession()) return;
-		const mealId =
-			match.session.mealId &&
-			kitchen.meals.some((m) => m.id === match.session.mealId && m.recipeId === match.recipe.id)
-				? match.session.mealId
-				: null;
-		openRecipeDetail(match.recipe.id, match.session.customServings, match.session.tab, mealId, {
-			restoreSession: true,
-			resumeFocusTarget: null
-		});
+		const boundMeal = findCookingSessionMeal(kitchen.meals, match.session.mealId, match.recipe.id);
+		openRecipeDetail(
+			match.recipe.id,
+			match.session.customServings,
+			match.session.tab,
+			boundMeal?.id ?? null,
+			{
+				restoreSession: true,
+				resumeFocusTarget: null
+			}
+		);
 	}
 	function dismissCookingSession(match: ActiveCookingBarMatch) {
 		removeCookingSessionEntry(match.key);
@@ -7976,60 +7986,95 @@
 		selectedId = null;
 		reopenBasil();
 	}
+	type PinnedButlerSnapshot = {
+		recipeId: string | undefined;
+		mealId: string | null;
+		servings: number | undefined;
+		baseServings: number | undefined;
+		fromMeal: boolean;
+		tab: 'recipe' | 'nutrition';
+	};
+	function takePinnedButlerSnapshot(): PinnedButlerSnapshot {
+		const snapshot: PinnedButlerSnapshot = {
+			recipeId: pinnedButlerRecipeId,
+			mealId: resumeSelectedMealId,
+			servings: resumeSelectedServings,
+			baseServings: pinnedButlerBaseServings,
+			fromMeal: pinnedButlerFromMeal,
+			tab: resumeSelectedDetailTab
+		};
+		clearPinnedButlerRecipe();
+		return snapshot;
+	}
+	function openButlerRecipeDetail(
+		recipe: Recipe,
+		pinned: PinnedButlerSnapshot,
+		options?: {
+			preserveReturnFocus?: boolean;
+			restoreAskBasilFocus?: boolean;
+			skipSnapshot?: boolean;
+		}
+	) {
+		const wasPinnedSameRecipe = recipe.id === pinned.recipeId;
+		const boundMeal = wasPinnedSameRecipe
+			? findCookingSessionMeal(kitchen.meals, pinned.mealId, recipe.id)
+			: null;
+		const restoredServings = wasPinnedSameRecipe
+			? (boundMeal?.servings ??
+				resolveRestoredButlerServings(
+					recipe,
+					pinned.servings,
+					pinned.baseServings,
+					pinned.fromMeal
+				))
+			: undefined;
+		const savedSession = wasPinnedSameRecipe
+			? cookingSessions[sessionKeyForRecipe(recipe.id)]
+			: undefined;
+		const returnFocus =
+			options?.preserveReturnFocus || selected || wasPinnedSameRecipe
+				? detailReturnFocus
+				: activeFocusedElement();
+		openRecipeDetail(
+			recipe.id,
+			restoredServings,
+			wasPinnedSameRecipe ? pinned.tab : 'recipe',
+			boundMeal?.id ?? null,
+			{
+				restoreSession: wasPinnedSameRecipe,
+				resumeFocusTarget:
+					wasPinnedSameRecipe && options?.restoreAskBasilFocus
+						? (savedSession?.resumeFocusTarget ?? 'ask-basil')
+						: null,
+				skipSnapshot: options?.skipSnapshot
+			}
+		);
+		detailReturnFocus = returnFocus;
+	}
 	function restorePinnedButlerRecipe() {
 		if (!pinnedButlerRecipeId) return;
-		const targetId = pinnedButlerRecipeId;
-		const targetMealId = resumeSelectedMealId;
-		const targetServings = resumeSelectedServings;
-		const baseServings = pinnedButlerBaseServings;
-		const fromMeal = pinnedButlerFromMeal;
-		const targetTab = resumeSelectedDetailTab;
-		clearPinnedButlerRecipe();
+		const pinned = takePinnedButlerSnapshot();
 		if (modal || editingRecipe) return;
-		const recipe = recipesById.get(targetId) ?? null;
+		const recipe = pinned.recipeId ? (recipesById.get(pinned.recipeId) ?? null) : null;
 		if (!recipe) {
 			if (!selectedId) detailReturnFocus = null;
 			return;
 		}
-		const savedSession = cookingSessions[sessionKeyForRecipe(recipe.id)];
-		selectedMealId =
-			targetMealId && kitchen.meals.some((m) => m.id === targetMealId && m.recipeId === recipe.id)
-				? targetMealId
-				: null;
-		selectedMealServings =
-			savedSession?.customServings !== undefined
-				? savedSession.customServings
-				: resolveRestoredButlerServings(recipe, targetServings, baseServings, fromMeal);
-		selectedDetailHasCustomServings = savedSession?.customServings !== undefined;
-		selectedDetailNutritionMode = savedSession?.nutritionMode ?? 'serving';
-		selectedDetailScrollTop = savedSession?.scrollTop ?? 0;
-		selectedDetailResumeFocusTarget = savedSession?.resumeFocusTarget ?? 'ask-basil';
-		selectedDetailTab = savedSession?.tab ?? targetTab;
-		selectedId = recipe.id;
+		openButlerRecipeDetail(recipe, pinned, {
+			preserveReturnFocus: true,
+			restoreAskBasilFocus: true,
+			skipSnapshot: true
+		});
 	}
 	function openAppliedButlerRecipe(recipeId: string) {
 		const recipe = recipesById.get(recipeId);
-		const wasPinnedSameRecipe = recipeId === pinnedButlerRecipeId;
-		const savedMealId = resumeSelectedMealId;
-		const savedServings = resumeSelectedServings;
-		const savedBaseServings = pinnedButlerBaseServings;
-		const savedFromMeal = pinnedButlerFromMeal;
-		clearPinnedButlerRecipe();
+		const pinned = takePinnedButlerSnapshot();
 		butlerOpen = false;
 		if (!recipe) return;
 		generateWorkflow.cancel();
 		searchWorkflow.cancel();
 		openModal('');
-		const restoredServings = wasPinnedSameRecipe
-			? resolveRestoredButlerServings(recipe, savedServings, savedBaseServings, savedFromMeal)
-			: undefined;
-		const restoredMealId =
-			wasPinnedSameRecipe &&
-			savedMealId &&
-			kitchen.meals.some((m) => m.id === savedMealId && m.recipeId === recipe.id)
-				? savedMealId
-				: null;
-		openRecipeDetail(recipe.id, restoredServings, 'recipe', restoredMealId);
+		openButlerRecipeDetail(recipe, pinned);
 	}
 	let cookingSessionKey = $derived(sessionKeyForRecipe(selected?.id ?? ''));
 	$effect(() => {
@@ -8269,22 +8314,18 @@
 				clearPinnedButlerRecipe();
 				navigate(effect.page);
 			} else if (effect.type === 'recipe.open') {
-				const wasPinnedSameRecipe = effect.id === pinnedButlerRecipeId;
-				const savedMealId = resumeSelectedMealId;
-				const savedServings = resumeSelectedServings;
-				const savedBaseServings = pinnedButlerBaseServings;
-				const savedFromMeal = pinnedButlerFromMeal;
-				clearPinnedButlerRecipe();
+				const pinned = takePinnedButlerSnapshot();
+				const wasPinnedSameRecipe = effect.id === pinned.recipeId;
 				butlerOpen = false;
 				void butlerChat?.close({ restoreRecipe: false });
 				const recipe = kitchen.recipes.find((recipe) => recipe.id === effect.id);
 				if (recipe && effect.mode === 'edit') openRecipeEditor(recipe);
 				else if (recipe && effect.mode === 'cook') {
 					const boundMeal =
-						wasPinnedSameRecipe && savedMealId
+						wasPinnedSameRecipe && pinned.mealId
 							? kitchen.meals.find(
 									(item) =>
-										item.id === savedMealId && item.recipeId === recipe.id && !item.completedAt
+										item.id === pinned.mealId && item.recipeId === recipe.id && !item.completedAt
 								)
 							: undefined;
 					const todaysMeal = boundMeal
@@ -8305,34 +8346,14 @@
 					else
 						openRecipeCookDialog(
 							recipe,
-							(wasPinnedSameRecipe ? savedServings : undefined) ?? recipe.servings
+							(wasPinnedSameRecipe ? pinned.servings : undefined) ?? recipe.servings
 						);
 				} else {
 					generateWorkflow.cancel();
 					searchWorkflow.cancel();
 					openModal('');
-					const restoredServings =
-						recipe && wasPinnedSameRecipe
-							? resolveRestoredButlerServings(
-									recipe,
-									savedServings,
-									savedBaseServings,
-									savedFromMeal
-								)
-							: undefined;
 					if (recipe) {
-						const restoredMealId =
-							wasPinnedSameRecipe &&
-							savedMealId &&
-							kitchen.meals.some((m) => m.id === savedMealId && m.recipeId === recipe.id)
-								? savedMealId
-								: null;
-						const returnFocus =
-							!selected && !wasPinnedSameRecipe ? activeFocusedElement() : detailReturnFocus;
-						openRecipeDetail(recipe.id, restoredServings, 'recipe', restoredMealId, {
-							skipSnapshot: true
-						});
-						detailReturnFocus = returnFocus;
+						openButlerRecipeDetail(recipe, pinned, { skipSnapshot: true });
 					} else {
 						openRecipeDetail(null);
 					}
@@ -14326,7 +14347,7 @@
 			<div class="main-content">
 				{#if activeCookingBarSession}{@const cookingServings = resolveCookingSessionServings(
 						activeCookingBarSession.session,
-						undefined,
+						activeCookingBarSession.meal?.servings,
 						activeCookingBarSession.recipe.servings
 					)}{@const totalSteps = activeCookingBarSession.recipe.steps.length}{@const doneSteps =
 						activeCookingBarSession.session.completedSteps.length}
@@ -15138,7 +15159,7 @@
 										class="secondary batch-action-button batch-delete-button"
 										disabled={selectedBatchCount === 0}
 										onclick={openBatchDeleteModal}
-										><Trash2 size={15} aria-hidden="true" />Delete</button
+										><Trash size={15} aria-hidden="true" />Delete</button
 									>
 									<button
 										type="button"
@@ -15672,7 +15693,7 @@
 																	fallback: '#menu-name-input'
 																}}
 																onclick={() => deleteSavedMenu(menu)}
-																><Trash2 size={15} aria-hidden="true" /></button
+																><Trash size={15} aria-hidden="true" /></button
 															>
 														</div>
 													{/if}
