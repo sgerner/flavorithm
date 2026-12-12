@@ -1033,11 +1033,15 @@ function stepSimulatedKitchen(
 					if (!before || !after) continue;
 					const deducted = Math.round((before.quantity - after.quantity) * 1_000_000) / 1_000_000;
 					if (Number.isFinite(deducted) && deducted > 0) {
+						const category = before.category.trim().slice(0, 100);
+						const expires = before.expires?.trim().slice(0, 50);
 						simulatedDeductions.push({
 							pantryId: before.id,
 							name: before.name,
 							quantity: deducted,
-							unit: before.unit
+							unit: before.unit,
+							...(category ? { category } : {}),
+							...(expires ? { expires } : {})
 						});
 					}
 				}

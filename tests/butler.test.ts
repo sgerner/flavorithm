@@ -3544,7 +3544,7 @@ test('meal.complete keeps deductPantry explicit and meal.upsert preserves pantry
 		now
 	).state;
 	assert.deepEqual(cookedWithDeduct.meals[0].pantryDeductions, [
-		{ pantryId: 'garlic', name: 'garlic', quantity: 2, unit: 'clove' }
+		{ pantryId: 'garlic', name: 'garlic', quantity: 2, unit: 'clove', category: 'Produce' }
 	]);
 
 	const afterUpsert = applyButlerCommands(
@@ -3567,7 +3567,7 @@ test('meal.complete keeps deductPantry explicit and meal.upsert preserves pantry
 	assert.equal(afterUpsert.meals[0].completedAt, now.toISOString());
 	assert.equal(afterUpsert.meals[0].leftoverServings, 2);
 	assert.deepEqual(afterUpsert.meals[0].pantryDeductions, [
-		{ pantryId: 'garlic', name: 'garlic', quantity: 2, unit: 'clove' }
+		{ pantryId: 'garlic', name: 'garlic', quantity: 2, unit: 'clove', category: 'Produce' }
 	]);
 });
 
@@ -6528,7 +6528,7 @@ test('Ask Basil [meal.reopen, meal.upsert, meal.complete] batch scales a cooked 
 	const rescaled = applyButlerCommands(cooked2, rescaleCommands, new Date('2026-10-23T19:00:00Z'));
 	assert.equal(rescaled.state.pantry.find((p) => p.id === 'lot-flour')?.quantity, 200);
 	assert.deepEqual(rescaled.state.meals[0]?.pantryDeductions, [
-		{ pantryId: 'lot-flour', name: 'flour', quantity: 800, unit: 'g' }
+		{ pantryId: 'lot-flour', name: 'flour', quantity: 800, unit: 'g', category: 'Baking' }
 	]);
 
 	// Converting the completed meal into a note via meal.upsert restores the 800 g back to 1,000 g
@@ -7037,4 +7037,61 @@ test('+page.svelte propagates bound meal identity through askButler, cook handof
 		dispose();
 		statusMod.resetStatus();
 	}
+});
+
+test('pantry.upsert passes meal and recipe context so short-dated additions do not retire checked rows for later meals', () => {
+	const now = new Date('2026-12-08T12:00:00Z');
+	const base = createNewUserState();
+	const recipe = {
+		...base.recipes[0]!,
+		id: 'r-chowder',
+		title: 'Milk Chowder',
+		servings: 2,
+		ingredients: [{ name: 'Milk', quantity: 2, unit: 'cup' }]
+	};
+	const current: AppState = {
+		...base,
+		pantry: [],
+		recipes: [recipe],
+		meals: [
+			{
+				id: 'm-sun',
+				date: '2026-12-13',
+				slot: 'Dinner',
+				recipeId: recipe.id,
+				servings: 2
+			}
+		],
+		shopping: [
+			{
+				id: 'chk-milk',
+				name: 'Milk',
+				quantity: 2,
+				unit: 'cup',
+				checked: true,
+				sourceKey: 'week:2026-12-07'
+			}
+		]
+	};
+
+	const afterShortDated = applyButlerCommands(
+		current,
+		[
+			{
+				type: 'pantry.upsert',
+				item: {
+					id: 'lot-milk-short',
+					name: 'Milk',
+					quantity: 2,
+					unit: 'cup',
+					category: 'Dairy',
+					expires: '2026-12-10'
+				}
+			}
+		],
+		now
+	).state;
+	assert.equal(afterShortDated.shopping.length, 1);
+	assert.equal(afterShortDated.shopping[0]?.checked, true);
+	assert.equal(afterShortDated.shopping[0]?.quantity, 2);
 });
