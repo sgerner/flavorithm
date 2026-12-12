@@ -1108,8 +1108,70 @@ test('+page.svelte resolves linked meal servings on resume and restores dismisse
 		assert.equal(api.cookingSteps[key], undefined);
 		assert.equal(api.activeCookingBarSession, null);
 
-		// 7. Undo guard prevents stale restoration after deleting the recipe
+		// 7. Undo guard does not overwrite a newer cooking session started for the same recipe
 		api.user = { id: 'u1', householdId: 'h1', name: 'Cook', email: 'cook@example.com' };
+		api.openRecipeDetail(recipe.id);
+		api.setRecipeDetail({
+			getSessionSnapshot: () => ({
+				servingCount: 6,
+				customServings: 6,
+				nutritionMode: 'scaled',
+				tab: 'nutrition',
+				scrollTop: 500,
+				completedSteps: [0, 1]
+			})
+		});
+		api.closeRecipeDetail();
+		assert.ok(api.activeCookingBarSession);
+		api.dismissCookingSession(api.activeCookingBarSession);
+		assert.equal(api.activeCookingBarSession, null);
+
+		// Start a newer cooking session for the same recipe before clicking Undo
+		api.openRecipeDetail(recipe.id);
+		api.setRecipeDetail({
+			getSessionSnapshot: () => ({
+				servingCount: 8,
+				customServings: 8,
+				nutritionMode: 'serving',
+				tab: 'recipe',
+				scrollTop: 150,
+				completedSteps: [2, 3]
+			})
+		});
+		api.closeRecipeDetail();
+		assert.ok(api.activeCookingBarSession);
+		assert.equal(api.runToastUndo(), true, 'expected stale Undo toast action to execute safely');
+		const newerSession = api.cookingSessions[key] as ActiveCookingSession | undefined;
+		assert.equal(newerSession?.customServings, 8);
+		assert.equal(newerSession?.nutritionMode, 'serving');
+		assert.equal(newerSession?.tab, 'recipe');
+		assert.equal(newerSession?.scrollTop, 150);
+		assert.deepEqual([...(newerSession?.completedSteps ?? [])], [2, 3]);
+		assert.deepEqual([...(api.cookingSteps[key] ?? [])], [2, 3]);
+		assert.equal(api.activeCookingBarSession?.session.customServings, 8);
+
+		// Also verify Undo does not restore while the same recipe is reopened in RecipeDetail
+		api.dismissCookingSession(api.activeCookingBarSession);
+		assert.equal(api.activeCookingBarSession, null);
+		api.openRecipeDetail(recipe.id);
+		assert.equal(api.selected?.id, recipe.id);
+		api.runToastUndo();
+		assert.equal(api.cookingSessions[key], undefined);
+		assert.notDeepEqual([...(api.cookingSteps[key] ?? [])], [2, 3]);
+		api.setRecipeDetail({
+			getSessionSnapshot: () => ({
+				servingCount: 4,
+				customServings: undefined,
+				nutritionMode: 'serving',
+				tab: 'recipe',
+				scrollTop: 0,
+				completedSteps: []
+			})
+		});
+		api.closeRecipeDetail();
+		assert.equal(api.activeCookingBarSession, null);
+
+		// 8. Undo guard prevents stale restoration after deleting the recipe
 		api.openRecipeDetail(recipe.id);
 		api.setRecipeDetail({
 			getSessionSnapshot: () => ({

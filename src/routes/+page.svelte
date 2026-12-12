@@ -7850,7 +7850,15 @@
 		const recipeId = match.recipe.id;
 		const recipeLabel = match.recipe.title.trim() || 'recipe';
 		notify(`Dismissed cooking session for ${recipeLabel}.`, () => {
-			if (sessionKeyForRecipe(recipeId) !== match.key || !recipesById.has(recipeId)) return;
+			if (
+				sessionKeyForRecipe(recipeId) !== match.key ||
+				!recipesById.has(recipeId) ||
+				selectedId === recipeId ||
+				cookingSessions[match.key] !== undefined ||
+				cookingSteps[match.key] !== undefined
+			) {
+				return;
+			}
 			if (previousSession) {
 				setCookingSessionEntry(match.key, cloneCookingSession(previousSession)!);
 			}
