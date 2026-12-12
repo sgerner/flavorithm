@@ -3111,12 +3111,13 @@ export type PantryAddition = {
 	sample?: boolean;
 };
 
-/** Normalize a staged scan row on blur without clamping empty quantities to 0.01. */
+/** Normalize a staged scan row on blur without clamping empty quantities or clearing invalid dates. */
 export function normalizeStagedScanDraft(item: StagedPantryItem): StagedPantryItem {
 	item.name = (item.name ?? '').trim().slice(0, 100);
 	item.unit = (item.unit ?? '').trim().slice(0, 40) || 'each';
 	item.category = (item.category ?? '').trim().slice(0, 60) || 'Pantry';
-	item.expires = normalizePantryExpiryDate(item.expires);
+	const trimmedExpires = (item.expires ?? '').trim();
+	item.expires = trimmedExpires ? normalizePantryExpiryDate(trimmedExpires) || trimmedExpires : '';
 	if (
 		item.quantity === null ||
 		item.quantity === undefined ||

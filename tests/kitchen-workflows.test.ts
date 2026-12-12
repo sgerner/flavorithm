@@ -4973,6 +4973,7 @@ type ShoppingHarnessApi = {
 	modal: string;
 	scanBusy: boolean;
 	pantryInput: string;
+	pantryExpires: string;
 	stagedScanItems: Array<{
 		id: string;
 		name: string;
@@ -4983,7 +4984,9 @@ type ShoppingHarnessApi = {
 	}>;
 	formSubmitted: boolean;
 	readonly stagedScanErrors: Map<string, { name: string; quantity: string }>;
+	readonly stagedScanExpiryErrors: Map<string, string>;
 	readonly pantryFieldError: string;
+	readonly pantryExpiresError: string;
 	scanReviewOwner: string;
 	readonly scanReviewReady: boolean;
 	butlerOpen: boolean;
@@ -5055,12 +5058,16 @@ function createShoppingPageHarness() {
 		set scanBusy(value: boolean) { scanBusy = value; },
 		get pantryInput() { return pantryInput; },
 		set pantryInput(value: string) { pantryInput = value; },
+		get pantryExpires() { return pantryExpires; },
+		set pantryExpires(value: string) { pantryExpires = value; },
 		get stagedScanItems() { return stagedScanItems; },
 		set stagedScanItems(value: StagedPantryItem[]) { stagedScanItems = value; },
 		get formSubmitted() { return formSubmitted; },
 		set formSubmitted(value: boolean) { formSubmitted = value; },
 		get stagedScanErrors() { return stagedScanErrors; },
+		get stagedScanExpiryErrors() { return stagedScanExpiryErrors; },
 		get pantryFieldError() { return pantryFieldError; },
+		get pantryExpiresError() { return pantryExpiresError; },
 		get scanReviewOwner() { return scanReviewOwner; },
 		set scanReviewOwner(value: string) { scanReviewOwner = value; },
 		get scanReviewReady() { return scanReviewReady; },
@@ -8734,11 +8741,21 @@ test('normalizeStagedScanDraft leaves empty quantities null on blur instead of c
 		quantity: '   ',
 		unit: 'can',
 		category: 'Canned goods',
-		expires: '2026-02-30'
+		expires: ' 2026-02-30 '
 	});
 	assert.equal(clearedString.name, '');
 	assert.equal(clearedString.quantity, null);
-	assert.equal(clearedString.expires, '');
+	assert.equal(clearedString.expires, '2026-02-30');
+
+	const whitespaceExpiry = normalizeStagedScanDraft({
+		id: 'scan-blank-expiry',
+		name: 'oats',
+		quantity: 1,
+		unit: 'bag',
+		category: 'Grains',
+		expires: '   '
+	});
+	assert.equal(whitespaceExpiry.expires, '');
 
 	const boundedPositive = normalizeStagedScanDraft({
 		id: 'scan-valid',
@@ -9881,7 +9898,29 @@ test('+page.svelte addIngredients blocks invalid staged scan rows, falls back wh
 		assert.equal(api.stagedScanErrors.size, 0);
 		assert.match(api.pantryFieldError, /at least one ingredient/i);
 
-		// Valid staged rows submit cleanly and undo reopens the pantry modal when no overlay is open
+		// Invalid per-row best-before date blocks submission with an inline expiry error
+		api.stagedScanItems = [
+			{
+				id: 'scan-bad-expiry',
+				name: 'Yogurt',
+				quantity: 1,
+				unit: 'tub',
+				category: 'Dairy',
+				expires: '2026-02-30'
+			}
+		];
+		await api.addIngredients();
+		assert.equal(api.formSubmitted, true);
+		assert.equal(api.modal, 'pantry');
+		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(
+			api.stagedScanExpiryErrors.get('scan-bad-expiry'),
+			'Enter a valid best-before date.'
+		);
+
+		// Stale invalid hidden batch expiry does not block a scan-only submit when manual input is empty
+		api.pantryInput = '';
+		api.pantryExpires = '2026-02-30';
 		api.stagedScanItems = [
 			{
 				id: 'scan-valid-1',
@@ -9892,6 +9931,7 @@ test('+page.svelte addIngredients blocks invalid staged scan rows, falls back wh
 				expires: ''
 			}
 		];
+		assert.equal(api.pantryExpiresError, '');
 		await api.addIngredients();
 		assert.equal(api.modal, '');
 		assert.equal(api.stagedScanItems.length, 0);
