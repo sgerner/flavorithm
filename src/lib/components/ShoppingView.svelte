@@ -58,20 +58,26 @@
 		type ShoppingStoreOption
 	} from '#lib/kitchen-workflows.ts';
 	import {
+		activeOptionId,
 		addQuickShoppingItems,
+		buildShoppingQuickAddIndex,
 		clearShoppingItemNote,
 		commitShoppingDraft,
 		commitShoppingNoteDraft,
 		formatPinnedQuickAddNotice,
+		rankShoppingQuickAddSuggestions,
 		resolveNextSurvivingRowId,
 		SHOPPING_SORT_OPTIONS,
 		shoppingFocusSelectors,
 		shoppingProgressPercent,
 		shoppingSourceLabel,
+		stepPickerActive,
 		switchShoppingDraft,
 		switchShoppingNoteDraft,
 		type ShoppingDraftWithId,
-		type ShoppingNoteDraft
+		type ShoppingNoteDraft,
+		type ShoppingQuickAddSelection,
+		type ShoppingQuickAddSuggestion
 	} from '#lib/list-editors.ts';
 	import { fadeMotion, motionDuration, revealMotion } from '#lib/motion.ts';
 	import { maxPlannerShoppingEndDate, plannerShoppingRangeInvalidFields } from '#lib/planner.ts';
@@ -192,7 +198,7 @@
 		onDictateShopping: () => void;
 		onMovePurchasedToPantry: (selectedIds?: string[]) => void;
 		onBrowseRecipes: () => void;
-		onAddQuickItem?: () => void;
+		onAddQuickItem?: (selection?: ShoppingQuickAddSelection) => void;
 		onShoppingInput?: (value: string) => void;
 		onRemoveItem?: (item: AppState['shopping'][number]) => void | Promise<void>;
 		onStartEdit?: (
@@ -767,9 +773,97 @@
 		focusFirstMatching(shoppingFocusSelectors(nextRowId, 'remove'), activeFocusDoc());
 	}
 
-	function addShoppingQuickItem() {
+	const quickAddComboboxId = $props.id();
+	let quickAddListEl = $state<HTMLDivElement>();
+	let quickAddOpen = $state(false);
+	let activeSuggestionIndex = $state(-1);
+	let quickAddIndex = $derived(buildShoppingQuickAddIndex(kitchen));
+	let quickAddSuggestions = $derived(
+		rankShoppingQuickAddSuggestions(quickAddIndex, shoppingText, 5)
+	);
+	let trimmedQuickAddText = $derived(shoppingText.trim());
+	let showAddNewFallback = $derived(
+		trimmedQuickAddText.length > 0 &&
+			quickAddSuggestions.length > 0 &&
+			!quickAddSuggestions.some(
+				(item) =>
+					item.nameLower === trimmedQuickAddText.toLowerCase() ||
+					item.quickAddText.toLowerCase() === trimmedQuickAddText.toLowerCase()
+			)
+	);
+	let showQuickAddSuggestions = $derived(
+		quickAddOpen && !voiceBusy && quickAddSuggestions.length > 0
+	);
+	let quickAddComboboxOptions = $derived([
+		...quickAddSuggestions.map((item) => ({ id: item.id, label: item.name })),
+		...(showAddNewFallback ? [{ id: '__quick-add-new__', label: trimmedQuickAddText }] : [])
+	]);
+
+	$effect(() => {
+		if (voiceBusy) {
+			quickAddOpen = false;
+			activeSuggestionIndex = -1;
+		}
+	});
+
+	function closeQuickAddSuggestions() {
+		quickAddOpen = false;
+		activeSuggestionIndex = -1;
+	}
+
+	function selectQuickAddSuggestion(suggestion: ShoppingQuickAddSuggestion) {
+		closeQuickAddSuggestions();
+		shoppingText = suggestion.quickAddText;
+		addShoppingQuickItem({
+			name: suggestion.name,
+			quantity: suggestion.quantity,
+			unit: suggestion.unit,
+			category: suggestion.category
+		});
+	}
+
+	async function handleQuickAddKeydown(event: KeyboardEvent) {
+		if (voiceBusy) return;
+		if (event.key === 'Escape') {
+			if (!showQuickAddSuggestions) return;
+			event.preventDefault();
+			event.stopPropagation();
+			closeQuickAddSuggestions();
+			return;
+		}
+		if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+			if (!quickAddSuggestions.length) return;
+			event.preventDefault();
+			quickAddOpen = true;
+			activeSuggestionIndex = stepPickerActive(
+				quickAddComboboxOptions,
+				activeSuggestionIndex,
+				event.key
+			);
+			if (activeSuggestionIndex < 0) return;
+			await tick();
+			quickAddListEl
+				?.querySelector(
+					`#${escapeSelectorValue(`${quickAddComboboxId}-option-${activeSuggestionIndex}`)}`
+				)
+				?.scrollIntoView({ block: 'nearest' });
+			return;
+		}
+		if (event.key === 'Enter' && showQuickAddSuggestions && activeSuggestionIndex >= 0) {
+			event.preventDefault();
+			if (activeSuggestionIndex < quickAddSuggestions.length) {
+				selectQuickAddSuggestion(quickAddSuggestions[activeSuggestionIndex]);
+			} else {
+				closeQuickAddSuggestions();
+				addShoppingQuickItem();
+			}
+		}
+	}
+
+	function addShoppingQuickItem(selection?: ShoppingQuickAddSelection) {
+		closeQuickAddSuggestions();
 		if (onAddQuickItem) {
-			onAddQuickItem();
+			onAddQuickItem(selection);
 			return;
 		}
 		const normalizedStore = normalizeShoppingStore(quickAddStore);
@@ -777,6 +871,7 @@
 			kitchen.shopping,
 			shoppingText,
 			shoppingVoiceInput,
+			selection,
 			normalizedStore
 		);
 		if (result.cleared) {
@@ -1132,17 +1227,104 @@
 				addShoppingQuickItem();
 			}}
 		>
-			<Plus size={18} /><input
-				data-shopping-quick-add
-				aria-label="Add shopping item"
-				placeholder="Add shopping item…"
-				maxlength="2000"
-				bind:value={shoppingText}
-				oninput={() => {
-					if (!shoppingText.trim()) shoppingVoiceInput = false;
-					onShoppingInput?.(shoppingText);
-				}}
-			/>
+			<Plus size={18} />
+			<div class="shopping-quick-add-combobox">
+				<input
+					data-shopping-quick-add
+					role="combobox"
+					aria-autocomplete="list"
+					aria-expanded={showQuickAddSuggestions}
+					aria-controls={showQuickAddSuggestions ? `${quickAddComboboxId}-list` : undefined}
+					aria-activedescendant={activeOptionId(
+						quickAddComboboxId,
+						showQuickAddSuggestions,
+						voiceBusy,
+						quickAddComboboxOptions,
+						activeSuggestionIndex
+					)}
+					aria-label="Add shopping item"
+					placeholder="Add shopping item…"
+					maxlength="2000"
+					autocomplete="off"
+					bind:value={shoppingText}
+					onfocus={() => {
+						if (!voiceBusy) {
+							quickAddOpen = true;
+							activeSuggestionIndex = -1;
+						}
+					}}
+					onclick={() => {
+						if (!voiceBusy && !quickAddOpen) {
+							quickAddOpen = true;
+							activeSuggestionIndex = -1;
+						}
+					}}
+					onblur={() => {
+						closeQuickAddSuggestions();
+					}}
+					oninput={() => {
+						if (!shoppingText.trim()) shoppingVoiceInput = false;
+						onShoppingInput?.(shoppingText);
+						if (!voiceBusy) {
+							quickAddOpen = true;
+							activeSuggestionIndex = -1;
+						}
+					}}
+					onkeydown={handleQuickAddKeydown}
+				/>
+				{#if showQuickAddSuggestions}
+					<div
+						bind:this={quickAddListEl}
+						id={`${quickAddComboboxId}-list`}
+						class="shopping-suggestions"
+						role="listbox"
+						aria-label="Shopping item suggestions"
+					>
+						{#each quickAddSuggestions as suggestion, index (suggestion.id)}
+							<button
+								type="button"
+								id={`${quickAddComboboxId}-option-${index}`}
+								role="option"
+								aria-selected={activeSuggestionIndex === index}
+								tabindex="-1"
+								class="shopping-suggestion-option"
+								class:active={activeSuggestionIndex === index}
+								onpointerdown={(event) => event.preventDefault()}
+								onclick={() => selectQuickAddSuggestion(suggestion)}
+							>
+								<span class="shopping-suggestion-main">
+									<span class="shopping-suggestion-name">{suggestion.name}</span>
+									<span class="shopping-suggestion-meta">{suggestion.quantityLabel}</span>
+								</span>
+								<span
+									class="shopping-suggestion-source"
+									class:on-list={suggestion.source === 'on-list'}>{suggestion.sourceLabel}</span
+								>
+							</button>
+						{/each}
+						{#if showAddNewFallback}
+							<button
+								type="button"
+								id={`${quickAddComboboxId}-option-${quickAddSuggestions.length}`}
+								role="option"
+								aria-selected={activeSuggestionIndex === quickAddSuggestions.length}
+								tabindex="-1"
+								class="shopping-suggestion-option shopping-suggestion-fallback"
+								class:active={activeSuggestionIndex === quickAddSuggestions.length}
+								onpointerdown={(event) => event.preventDefault()}
+								onclick={() => {
+									closeQuickAddSuggestions();
+									addShoppingQuickItem();
+								}}
+							>
+								<Plus size={15} aria-hidden="true" />
+								<span class="shopping-suggestion-name">Add “{trimmedQuickAddText}” as new item</span
+								>
+							</button>
+						{/if}
+					</div>
+				{/if}
+			</div>
 			<div class="shopping-quick-store">
 				<label for="shopping-quick-store-input">Store:</label><input
 					id="shopping-quick-store-input"
@@ -1163,7 +1345,10 @@
 				aria-disabled={scanBusy || voiceBusy || undefined}
 				use:busyAction={scanBusy || voiceBusy}
 				onclick={() => {
-					if (!scanBusy && !voiceBusy) onDictateShopping();
+					if (!scanBusy && !voiceBusy) {
+						closeQuickAddSuggestions();
+						onDictateShopping();
+					}
 				}}><Mic size={18} /></button
 			><button type="submit" class="text-button">Add</button>
 		</form>
@@ -1955,6 +2140,90 @@
 	.shopping-edit-field.shopping-edit-unit input,
 	.shopping-edit-field.shopping-edit-store input {
 		text-align: left;
+	}
+	.shopping-quick-add-combobox {
+		position: relative;
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+	.shopping-suggestions {
+		position: absolute;
+		top: 100%;
+		left: 0;
+		right: 0;
+		z-index: 30;
+		background: var(--surface);
+		border: 1px solid var(--control-border);
+		border-top: 0;
+		box-shadow: 0 6px 16px color-mix(in srgb, var(--ink) 12%, transparent);
+		max-height: min(320px, 50dvh);
+		overflow-y: auto;
+		overscroll-behavior: contain;
+	}
+	.shopping-suggestion-option {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		width: 100%;
+		min-height: 44px;
+		padding: 6px 12px;
+		text-align: left;
+		color: var(--ink);
+		background: transparent;
+		border: 0;
+		border-bottom: 1px solid var(--line);
+		cursor: pointer;
+	}
+	.shopping-suggestion-option:last-child {
+		border-bottom: 0;
+	}
+	.shopping-suggestion-option:hover,
+	.shopping-suggestion-option.active {
+		background: var(--wash);
+	}
+	.shopping-suggestion-main {
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
+		line-height: 1.25;
+	}
+	.shopping-suggestion-name {
+		font-size: 14px;
+		font-weight: 500;
+		color: var(--ink);
+		overflow-wrap: anywhere;
+	}
+	.shopping-suggestion-meta {
+		font-size: 12px;
+		color: var(--muted);
+		overflow-wrap: anywhere;
+	}
+	.shopping-suggestion-source {
+		flex-shrink: 0;
+		font-size: 12px;
+		color: var(--muted);
+		white-space: nowrap;
+	}
+	.shopping-suggestion-source.on-list {
+		color: var(--ink);
+		font-weight: 600;
+	}
+	.shopping-suggestion-fallback {
+		justify-content: flex-start;
+		gap: 8px;
+		border-top: 1px solid var(--control-border);
+		color: var(--ink);
+	}
+	.shopping-suggestion-fallback :global(svg) {
+		flex-shrink: 0;
+		color: var(--muted);
+	}
+	@media (forced-colors: active) {
+		.shopping-suggestion-option.active {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
+		}
 	}
 	@media (max-width: 900px) {
 		.shopping-layout.has-store-rail {

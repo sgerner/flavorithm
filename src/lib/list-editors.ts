@@ -1,3 +1,10 @@
+import {
+	formatRecipeQuantity,
+	inferIngredientCategory,
+	normalizeName,
+	roundShoppingQuantity,
+	unitInfo
+} from './domain.ts';
 import { escapeSelectorValue } from './focus.ts';
 import {
 	CANONICAL_PANTRY_CATEGORIES,
@@ -30,16 +37,19 @@ import {
 	type ShoppingSort
 } from './kitchen-workflows.ts';
 import { MAX_SHOPPING_QUANTITY } from './recipe-draft.ts';
-import type { Ingredient, Recipe, ShoppingItem } from './types.ts';
+import { activeOptionId, stepPickerActive } from './search-picker.ts';
+import type { AppState, Ingredient, Recipe, ShoppingItem } from './types.ts';
 import { parseQuickShoppingItems } from './voice-config.ts';
 
 export {
+	activeOptionId,
 	countRemainingShoppingItems,
 	filterShoppingItems,
 	MIN_SHOPPING_QUANTITY,
 	MAX_SHOPPING_QUANTITY,
 	resolveShoppingFilter,
 	sortShoppingItems,
+	stepPickerActive,
 	type ShoppingFilter,
 	type ShoppingSort
 };
@@ -142,7 +152,8 @@ export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDra
 
 /**
  * Adjust a pantry item's quantity by `delta`, clamping to `[0, MAX_SHOPPING_QUANTITY]`,
- * promoting sample ingredients on change, and preserving `restockQuantity` when reaching `0`.
+ * promoting sample ingredients on change, and preserving a monotonic high-water `restockQuantity`
+ * baseline across decrements and partial refills.
  */
 export function adjustPantryItemQuantity(
 	pantry: readonly Ingredient[],
@@ -157,10 +168,18 @@ export function adjustPantryItemQuantity(
 			Math.min(MAX_SHOPPING_QUANTITY, Math.max(0, currentQuantity + delta))
 		);
 		if (nextQuantity === item.quantity) return item;
-		const restockQuantity = resolvePantryRestockBaseline(
-			{ name: item.name, quantity: nextQuantity, unit: item.unit },
-			item
-		);
+		const existingRestock =
+			item.restockQuantity !== undefined &&
+			Number.isFinite(item.restockQuantity) &&
+			item.restockQuantity > 0
+				? item.restockQuantity
+				: 0;
+		const rawBaseline =
+			delta < 0
+				? Math.max(existingRestock, currentQuantity)
+				: Math.max(existingRestock, nextQuantity);
+		const clampedBaseline = roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, rawBaseline));
+		const restockQuantity = clampedBaseline > 0 ? clampedBaseline : undefined;
 		const updated: Ingredient = {
 			...promoteSampleIngredient(item),
 			quantity: nextQuantity
@@ -274,21 +293,449 @@ export function countPurchasedItems(shopping: readonly ShoppingItem[]): number {
 	return shopping.length - countRemainingShoppingItems(shopping);
 }
 
+export type ShoppingQuickAddSource = 'on-list' | 'pantry' | 'recipe';
+
+export type ShoppingQuickAddCandidate = {
+	id: string;
+	name: string;
+	normalizedName: string;
+	nameLower: string;
+	unit: string;
+	category: string;
+	source: ShoppingQuickAddSource;
+	sourceLabel: 'On list' | 'Pantry' | 'Recipe';
+	fromPantry: boolean;
+	onList: boolean;
+	lowStock: boolean;
+	hasRestock: boolean;
+	restockQuantity?: number;
+	recipeCount: number;
+};
+
+export type ShoppingQuickAddSuggestion = ShoppingQuickAddCandidate & {
+	quantity: number;
+	quantityLabel: string;
+	quickAddText: string;
+};
+
+export type ShoppingQuickAddSelection = {
+	name: string;
+	quantity: number;
+	unit: string;
+	category?: string;
+};
+
+const QUICK_ADD_UNICODE_FRACTIONS: Record<string, number> = {
+	'¼': 0.25,
+	'½': 0.5,
+	'¾': 0.75,
+	'⅐': 1 / 7,
+	'⅑': 1 / 9,
+	'⅒': 0.1,
+	'⅓': 1 / 3,
+	'⅔': 2 / 3,
+	'⅕': 0.2,
+	'⅖': 0.4,
+	'⅗': 0.6,
+	'⅘': 0.8,
+	'⅙': 1 / 6,
+	'⅚': 5 / 6,
+	'⅛': 0.125,
+	'⅜': 0.375,
+	'⅝': 0.625,
+	'⅞': 0.875
+};
+
+const PLURAL_UNIT_FORMS: Record<string, string> = {
+	bag: 'bags',
+	bar: 'bars',
+	bottle: 'bottles',
+	box: 'boxes',
+	bulb: 'bulbs',
+	bunch: 'bunches',
+	can: 'cans',
+	carton: 'cartons',
+	clove: 'cloves',
+	container: 'containers',
+	cup: 'cups',
+	dash: 'dashes',
+	dozen: 'dozen',
+	ear: 'ears',
+	fillet: 'fillets',
+	handful: 'handfuls',
+	head: 'heads',
+	jar: 'jars',
+	leaf: 'leaves',
+	link: 'links',
+	loaf: 'loaves',
+	pack: 'packs',
+	package: 'packages',
+	packet: 'packets',
+	patty: 'patties',
+	piece: 'pieces',
+	pinch: 'pinches',
+	pint: 'pints',
+	pod: 'pods',
+	pouch: 'pouches',
+	rack: 'racks',
+	rib: 'ribs',
+	roll: 'rolls',
+	scoop: 'scoops',
+	sheet: 'sheets',
+	slice: 'slices',
+	sprig: 'sprigs',
+	stalk: 'stalks',
+	stick: 'sticks',
+	strip: 'strips',
+	tin: 'tins',
+	tub: 'tubs',
+	tube: 'tubes',
+	wedge: 'wedges'
+};
+
+function parseQuickAddQuantityToken(token: string): number | undefined {
+	const trimmed = token.trim();
+	if (!trimmed) return undefined;
+	if (trimmed in QUICK_ADD_UNICODE_FRACTIONS) {
+		return QUICK_ADD_UNICODE_FRACTIONS[trimmed];
+	}
+	const mixedUnicode = /^(\d+)\s*([¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])$/.exec(trimmed);
+	if (mixedUnicode) {
+		const whole = Number(mixedUnicode[1]);
+		const frac = QUICK_ADD_UNICODE_FRACTIONS[mixedUnicode[2]];
+		if (Number.isFinite(whole) && frac !== undefined) return whole + frac;
+	}
+	const mixedSlash = /^(\d+)\s+(\d+)\s*[/⁄]\s*(\d+)$/.exec(trimmed);
+	if (mixedSlash) {
+		const whole = Number(mixedSlash[1]);
+		const num = Number(mixedSlash[2]);
+		const den = Number(mixedSlash[3]);
+		if (Number.isFinite(whole) && Number.isFinite(num) && den > 0) return whole + num / den;
+	}
+	const slash = /^(\d+)\s*[/⁄]\s*(\d+)$/.exec(trimmed);
+	if (slash) {
+		const num = Number(slash[1]);
+		const den = Number(slash[2]);
+		if (Number.isFinite(num) && den > 0) return num / den;
+	}
+	if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) {
+		const parsed = Number(trimmed);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return undefined;
+}
+
+export function parseQuickAddLeadingQuantity(rawInput: string): {
+	quantity?: number;
+	rawQuantity: string;
+	query: string;
+} {
+	const trimmed = rawInput.trimStart();
+	if (!trimmed) return { rawQuantity: '', query: '' };
+	const match =
+		/^((?:\d+\s+\d+\s*[/⁄]\s*\d+|\d+\s*[/⁄]\s*\d+|\d+\s*[¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]|[¼½¾⅐⅑⅒⅓⅔⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]|\d+(?:\.\d+)?|\.\d+))(?:\s*(?:[xX]\b|×))?(?:\s+(.*)|$)/.exec(
+			trimmed
+		);
+	if (!match) {
+		return { rawQuantity: '', query: trimmed.trim() };
+	}
+	const parsed = parseQuickAddQuantityToken(match[1]);
+	if (parsed === undefined || !(parsed > 0)) {
+		return { rawQuantity: '', query: trimmed.trim() };
+	}
+	const rounded = Math.min(MAX_SHOPPING_QUANTITY, roundShoppingQuantity(parsed) || parsed);
+	return {
+		quantity: rounded,
+		rawQuantity: match[1].trim(),
+		query: (match[2] ?? '').trim()
+	};
+}
+
+export function formatSuggestionQuantityLabel(unit: string, quantity?: number): string {
+	const canonicalUnit = unitInfo(unit).display;
+	if (quantity === undefined) {
+		return canonicalUnit;
+	}
+	const qtyLabel = formatRecipeQuantity(quantity);
+	if (canonicalUnit === 'each') return qtyLabel;
+	const displayUnit =
+		quantity !== 1 ? (PLURAL_UNIT_FORMS[canonicalUnit] ?? canonicalUnit) : canonicalUnit;
+	return `${qtyLabel} ${displayUnit}`;
+}
+
+export function formatSuggestionQuickAddText(
+	candidate: Pick<ShoppingQuickAddCandidate, 'name' | 'unit'>,
+	quantity?: number
+): string {
+	const canonicalUnit = unitInfo(candidate.unit).display;
+	const name = candidate.name.trim();
+	if (quantity === undefined) {
+		return canonicalUnit === 'each' ? name : `1 ${canonicalUnit} ${name}`;
+	}
+	const qtyLabel = formatRecipeQuantity(quantity);
+	return canonicalUnit === 'each' ? `${qtyLabel} ${name}` : `${qtyLabel} ${canonicalUnit} ${name}`;
+}
+
+export function buildShoppingQuickAddIndex(
+	kitchen: Pick<AppState, 'pantry' | 'recipes' | 'shopping'>
+): ShoppingQuickAddCandidate[] {
+	const byKey = new Map<string, ShoppingQuickAddCandidate>();
+
+	for (const item of kitchen.pantry ?? []) {
+		const displayName = item.name.trim();
+		const key = normalizeName(displayName);
+		if (!displayName || !key) continue;
+		const canonicalUnit = unitInfo(item.unit).display;
+		const category = item.category?.trim() || inferIngredientCategory(displayName, canonicalUnit);
+		const restock =
+			item.restockQuantity !== undefined &&
+			Number.isFinite(item.restockQuantity) &&
+			item.restockQuantity > 0
+				? item.restockQuantity
+				: undefined;
+		const lowStock = item.quantity <= 0 || (restock !== undefined && item.quantity < restock);
+		const existing = byKey.get(key);
+		if (!existing) {
+			byKey.set(key, {
+				id: key,
+				name: displayName,
+				normalizedName: key,
+				nameLower: displayName.toLowerCase(),
+				unit: canonicalUnit,
+				category,
+				source: 'pantry',
+				sourceLabel: 'Pantry',
+				fromPantry: true,
+				onList: false,
+				lowStock,
+				hasRestock: restock !== undefined,
+				...(restock !== undefined ? { restockQuantity: restock } : {}),
+				recipeCount: 0
+			});
+		} else {
+			existing.lowStock = existing.lowStock || lowStock;
+			existing.hasRestock = existing.hasRestock || restock !== undefined;
+			if (
+				restock !== undefined &&
+				(existing.restockQuantity === undefined || restock > existing.restockQuantity)
+			) {
+				existing.restockQuantity = restock;
+			}
+		}
+	}
+
+	for (const recipe of kitchen.recipes ?? []) {
+		if (recipe.hidden) continue;
+		const seenInRecipe = new Set<string>();
+		for (const ingredient of recipe.ingredients ?? []) {
+			const displayName = ingredient.name.trim();
+			const key = normalizeName(displayName);
+			if (!displayName || !key || seenInRecipe.has(key)) continue;
+			seenInRecipe.add(key);
+			const existing = byKey.get(key);
+			if (existing) {
+				existing.recipeCount += 1;
+				continue;
+			}
+			const canonicalUnit = unitInfo(ingredient.unit).display;
+			const category = inferIngredientCategory(displayName, canonicalUnit);
+			byKey.set(key, {
+				id: key,
+				name: displayName,
+				normalizedName: key,
+				nameLower: displayName.toLowerCase(),
+				unit: canonicalUnit,
+				category,
+				source: 'recipe',
+				sourceLabel: 'Recipe',
+				fromPantry: false,
+				onList: false,
+				lowStock: false,
+				hasRestock: false,
+				recipeCount: 1
+			});
+		}
+	}
+
+	for (const item of kitchen.shopping ?? []) {
+		const displayName = item.name.trim();
+		const key = normalizeName(displayName);
+		if (!displayName || !key) continue;
+		const existing = byKey.get(key);
+		if (existing) {
+			existing.onList = true;
+			existing.source = 'on-list';
+			existing.sourceLabel = 'On list';
+			continue;
+		}
+		const canonicalUnit = unitInfo(item.unit).display;
+		const category = item.category?.trim() || inferIngredientCategory(displayName, canonicalUnit);
+		byKey.set(key, {
+			id: key,
+			name: displayName,
+			normalizedName: key,
+			nameLower: displayName.toLowerCase(),
+			unit: canonicalUnit,
+			category,
+			source: 'on-list',
+			sourceLabel: 'On list',
+			fromPantry: false,
+			onList: true,
+			lowStock: false,
+			hasRestock: false,
+			recipeCount: 0
+		});
+	}
+
+	return [...byKey.values()];
+}
+
+function hasWordPrefix(text: string, query: string): boolean {
+	let idx = text.indexOf(query);
+	while (idx !== -1) {
+		if (idx === 0 || text[idx - 1] === ' ' || text[idx - 1] === '-') return true;
+		idx = text.indexOf(query, idx + 1);
+	}
+	return false;
+}
+
+function scoreQuickAddMatch(
+	candidate: ShoppingQuickAddCandidate,
+	queryLower: string,
+	queryNorm: string
+): number {
+	if (!queryLower) return 1;
+	if (
+		candidate.nameLower === queryLower ||
+		candidate.normalizedName === queryLower ||
+		(queryNorm && candidate.normalizedName === queryNorm)
+	) {
+		return 4;
+	}
+	if (
+		candidate.nameLower.startsWith(queryLower) ||
+		candidate.normalizedName.startsWith(queryLower) ||
+		(queryNorm && candidate.normalizedName.startsWith(queryNorm))
+	) {
+		return 3;
+	}
+	if (
+		hasWordPrefix(candidate.nameLower, queryLower) ||
+		hasWordPrefix(candidate.normalizedName, queryLower) ||
+		(queryNorm && hasWordPrefix(candidate.normalizedName, queryNorm))
+	) {
+		return 2;
+	}
+	if (
+		candidate.nameLower.includes(queryLower) ||
+		candidate.normalizedName.includes(queryLower) ||
+		(queryNorm && candidate.normalizedName.includes(queryNorm))
+	) {
+		return 1;
+	}
+	return 0;
+}
+
+function quickAddBoostScore(candidate: ShoppingQuickAddCandidate): number {
+	let boost = 0;
+	if (candidate.lowStock) boost += 40;
+	if (candidate.hasRestock) boost += 20;
+	if (candidate.fromPantry) boost += 10;
+	boost += Math.min(candidate.recipeCount, 9);
+	return boost;
+}
+
+export function rankShoppingQuickAddSuggestions(
+	index: readonly ShoppingQuickAddCandidate[],
+	rawInput: string,
+	limit = 5
+): ShoppingQuickAddSuggestion[] {
+	if (limit <= 0 || !index.length) return [];
+	const parsed = parseQuickAddLeadingQuantity(rawInput);
+	const queryLower = parsed.query.toLowerCase();
+	const queryNorm = queryLower ? normalizeName(queryLower) : '';
+
+	const scored: Array<{
+		candidate: ShoppingQuickAddCandidate;
+		matchTier: number;
+		boost: number;
+	}> = [];
+	for (let i = 0; i < index.length; i += 1) {
+		const candidate = index[i];
+		const matchTier = scoreQuickAddMatch(candidate, queryLower, queryNorm);
+		if (matchTier === 0) continue;
+		scored.push({
+			candidate,
+			matchTier,
+			boost: quickAddBoostScore(candidate)
+		});
+	}
+
+	scored.sort((a, b) => {
+		if (b.matchTier !== a.matchTier) return b.matchTier - a.matchTier;
+		if (b.boost !== a.boost) return b.boost - a.boost;
+		return a.candidate.nameLower.localeCompare(b.candidate.nameLower);
+	});
+
+	const quantity = parsed.quantity ?? 1;
+	return scored.slice(0, limit).map(({ candidate }) => ({
+		...candidate,
+		quantity,
+		quantityLabel: formatSuggestionQuantityLabel(candidate.unit, parsed.quantity),
+		quickAddText: formatSuggestionQuickAddText(candidate, parsed.quantity)
+	}));
+}
+
+export function createShoppingItemFromSuggestion(
+	selection: ShoppingQuickAddSelection,
+	createId: () => string = () => globalThis.crypto.randomUUID()
+): ShoppingItem | undefined {
+	const name = selection.name.trim().slice(0, 200);
+	if (!name) return undefined;
+	const rawQuantity =
+		Number.isFinite(selection.quantity) && selection.quantity > 0 ? selection.quantity : 1;
+	const quantity = Math.min(
+		MAX_SHOPPING_QUANTITY,
+		roundShoppingQuantity(rawQuantity) || rawQuantity
+	);
+	const unit = unitInfo(selection.unit).display.slice(0, 40) || 'each';
+	const category = selection.category?.trim() || inferIngredientCategory(name, unit);
+	return {
+		id: createId(),
+		name,
+		quantity,
+		unit,
+		checked: false,
+		...(category ? { category } : {})
+	};
+}
+
 export function addQuickShoppingItems(
 	shopping: ShoppingItem[],
 	rawText: string,
 	splitVoiceInput: boolean,
+	selectionOrStore?: ShoppingQuickAddSelection | string,
 	store?: string
 ): { cleared: boolean; addedIds: string[]; notice?: string } {
-	const raw = rawText.trim();
-	if (!raw) return { cleared: false, addedIds: [] };
-	const parsed = parseQuickShoppingItems(raw, { split: splitVoiceInput });
-	if (parsed.error) return { cleared: false, addedIds: [], notice: parsed.error };
-	const normalizedStore = normalizeShoppingStore(store);
-	const additions = normalizedStore
-		? parsed.items.map((item) => ({ ...item, store: normalizedStore }))
-		: parsed.items;
-	if (!additions.length) return { cleared: false, addedIds: [] };
+	const selection = typeof selectionOrStore === 'string' ? undefined : selectionOrStore;
+	const resolvedStore = typeof selectionOrStore === 'string' ? selectionOrStore : store;
+	let additions: ShoppingItem[];
+	if (selection) {
+		const item = createShoppingItemFromSuggestion(selection);
+		if (!item) return { cleared: false, addedIds: [] };
+		additions = [item];
+	} else {
+		const raw = rawText.trim();
+		if (!raw) return { cleared: false, addedIds: [] };
+		const parsed = parseQuickShoppingItems(raw, { split: splitVoiceInput });
+		if (parsed.error) return { cleared: false, addedIds: [], notice: parsed.error };
+		additions = parsed.items;
+		if (!additions.length) return { cleared: false, addedIds: [] };
+	}
+	const normalizedStore = normalizeShoppingStore(resolvedStore);
+	if (normalizedStore) {
+		additions = additions.map((item) => ({ ...item, store: normalizedStore }));
+	}
 	if (shopping.length >= 1_000) {
 		return {
 			cleared: false,
