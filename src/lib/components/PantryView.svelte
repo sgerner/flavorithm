@@ -34,6 +34,10 @@
 		sortPantryItems,
 		summarizePantryStock,
 		UNASSIGNED_PANTRY_LOCATION_KEY,
+		type PantryCategoryGroup,
+		type PantryCategoryOption,
+		type PantryLocationGroup,
+		type PantryLocationOption,
 		type PantryDraft,
 		type PantrySort,
 		type PantryStockFilter
@@ -75,6 +79,11 @@
 		pantryCategoryOverflow = $bindable(measureFilterTabsOverflow(null)),
 		pantryLocationTabs = $bindable<HTMLDivElement | null>(null),
 		pantryLocationOverflow = $bindable(measureFilterTabsOverflow(null)),
+		filteredPantry: providedFilteredPantry,
+		groupedPantry: providedGroupedPantry,
+		visiblePantry: providedVisiblePantry,
+		pantryCategories: providedPantryCategories,
+		pantryLocations: providedPantryLocations,
 		now = new Date(),
 		hasSampleRecords,
 		scanBusy,
@@ -117,6 +126,11 @@
 		pantryCategoryOverflow?: { left: boolean; right: boolean };
 		pantryLocationTabs?: HTMLDivElement | null;
 		pantryLocationOverflow?: { left: boolean; right: boolean };
+		filteredPantry?: AppState['pantry'];
+		groupedPantry?: Array<PantryCategoryGroup | PantryLocationGroup>;
+		visiblePantry?: AppState['pantry'];
+		pantryCategories?: PantryCategoryOption[];
+		pantryLocations?: PantryLocationOption[];
 		now?: Date;
 		hasSampleRecords: boolean;
 		scanBusy: boolean;
@@ -154,28 +168,35 @@
 	let pantryStockSummary = $derived(summarizePantryStock(pantry));
 	let stockOptions = $derived(buildPantryStockOptions(pantryStockSummary));
 	let filteredPantry = $derived(
-		filterPantryItems(
-			pantry,
-			{
-				query: pantryQuery,
-				category: pantryCategory,
-				location: pantryLocation,
-				expiry: pantryFilter,
-				stock: pantryStock
-			},
-			now
-		)
+		providedFilteredPantry ??
+			filterPantryItems(
+				pantry,
+				{
+					query: pantryQuery,
+					category: pantryCategory,
+					location: pantryLocation,
+					expiry: pantryFilter,
+					stock: pantryStock
+				},
+				now
+			)
 	);
-	let visiblePantry = $derived(sortPantryItems(filteredPantry, pantrySort));
 	let shouldGroupByCategory = $derived(pantrySort === 'category' && pantryCategory === 'all');
 	let shouldGroupByLocation = $derived(pantrySort === 'location' && pantryLocation === 'all');
 	let shouldGroupPantry = $derived(shouldGroupByCategory || shouldGroupByLocation);
 	let groupedPantry = $derived(
-		shouldGroupByCategory
-			? groupPantryByCategory(filteredPantry)
-			: shouldGroupByLocation
-				? groupPantryByLocation(filteredPantry)
-				: []
+		providedGroupedPantry ??
+			(shouldGroupByCategory
+				? groupPantryByCategory(filteredPantry)
+				: shouldGroupByLocation
+					? groupPantryByLocation(filteredPantry)
+					: [])
+	);
+	let visiblePantry = $derived(
+		providedVisiblePantry ??
+			(shouldGroupPantry
+				? groupedPantry.flatMap((group) => group.items)
+				: sortPantryItems(filteredPantry, pantrySort))
 	);
 	let pantryRowLabels = $derived.by(() => {
 		const disambiguateUseFirst = createLabelDisambiguator();
@@ -239,9 +260,13 @@
 		}
 		return map;
 	});
-	let pantryCategories = $derived(listPantryCategories(pantry, pantryCategory));
+	let pantryCategories = $derived(
+		providedPantryCategories ?? listPantryCategories(pantry, pantryCategory)
+	);
 	let pantryCategorySuggestions = $derived(buildPantryCategorySuggestions(pantryCategories));
-	let pantryLocations = $derived(listPantryLocations(pantry, pantryLocation));
+	let pantryLocations = $derived(
+		providedPantryLocations ?? listPantryLocations(pantry, pantryLocation)
+	);
 	let pantryLocationSuggestions = $derived(buildPantryLocationSuggestions(pantryLocations));
 	let expiryOptions = $derived(buildPantryExpiryOptions(pantry, now));
 	let expiredInStockCount = $derived(
@@ -1103,7 +1128,7 @@
 		</datalist><datalist id="pantry-location-suggestions">
 			{#each pantryLocationSuggestions as suggestion}<option value={suggestion}></option>{/each}
 		</datalist>{/if}
-	{#if visiblePantry.length}<div class="table-head" aria-hidden="true">
+	{#if filteredPantry.length}<div class="table-head" aria-hidden="true">
 			<span>INGREDIENT</span><span>AMOUNT</span><span>BEST BEFORE</span><span></span>
 		</div>
 		{#if shouldGroupPantry}<div class="pantry-sections">
@@ -1174,7 +1199,7 @@
 		<Carrot size={40} />
 		<h2>No ingredients yet</h2>
 		<p>Add a few things from your fridge to get started.</p>
-	</div>{:else if !visiblePantry.length}<div class="empty-state filtered-pantry-empty">
+	</div>{:else if !filteredPantry.length}<div class="empty-state filtered-pantry-empty">
 		<Carrot size={34} />
 		<h2>No matching ingredients</h2>
 		<p>Try another search, stock, location, category, or expiry filter.</p>
@@ -1480,12 +1505,13 @@
 		cursor: pointer;
 	}
 	.pantry-stock-toggle.in-stock {
-		border-color: color-mix(in srgb, var(--green) 42%, var(--line));
-		background: color-mix(in srgb, var(--green) 12%, var(--surface));
-		color: var(--green);
+		border-color: var(--chip-active-border);
+		background: var(--chip-active-bg);
+		color: var(--ink);
+		font-weight: 600;
 	}
 	.pantry-stock-toggle.in-stock:hover {
-		background: color-mix(in srgb, var(--green) 18%, var(--surface));
+		background: var(--wash);
 	}
 	.pantry-stock-toggle.out-of-stock:hover {
 		background: var(--wash);
