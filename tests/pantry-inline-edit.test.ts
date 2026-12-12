@@ -53,11 +53,19 @@ const hookedPageSource = injectScriptHook(
 		set pantrySort(value: PantrySort) { pantrySort = value; },
 		get pantryStock() { return pantryStock; },
 		set pantryStock(value: PantryStockFilter) { pantryStock = value; },
+		get shoppingStoreFilter() { return shoppingStoreFilter; },
+		set shoppingStoreFilter(value: string) { shoppingStoreFilter = value; },
 		get pantryCategories() { return pantryCategories; },
 		get pantryLocations() { return pantryLocations; },
 		get pantryDraft() { return pantryDraft; },
 		set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
 		get pantryCategoryOverflow() { return pantryCategoryOverflow; },
+		get selectingPantry() { return selectingPantry; },
+		set selectingPantry(value: boolean) { selectingPantry = value; },
+		get selectedPantryIds() { return selectedPantryIds; },
+		set selectedPantryIds(value: Record<string, boolean>) { selectedPantryIds = value; },
+		get batchPantryCategoryMenuOpen() { return batchPantryCategoryMenuOpen; },
+		set batchPantryCategoryMenuOpen(value: boolean) { batchPantryCategoryMenuOpen = value; },
 		setPantryCategoryTabs: (el: HTMLDivElement | null) => { pantryCategoryTabs = el; },
 		syncPantryCategoryOverflow,
 		startPantryEdit,
@@ -69,6 +77,11 @@ const hookedPageSource = injectScriptHook(
 		clearDepletedPantryItems,
 		restockExpiredPantryItemsHandler,
 		discardExpiredPantryItemsHandler,
+		batchRestockPantryItems,
+		batchRecategorizePantryItems,
+		batchSetPantryItemsStock,
+		batchDeletePantryItems,
+		handleWindowKeydown,
 		get toast() { return statusStore.state.toast; },
 		shoppingFor,
 		handlePantryInputKeydown: (event: KeyboardEvent) => {
@@ -98,10 +111,14 @@ type PantryTestApi = {
 	pantryLocation: string;
 	pantrySort: workflowsMod.PantrySort;
 	pantryStock: PantryStockFilter;
+	shoppingStoreFilter: string;
 	readonly pantryCategories: Array<{ key: string; label: string; count: number }>;
 	readonly pantryLocations: Array<{ key: string; label: string; count: number }>;
 	pantryDraft: PantryDraft | null;
 	readonly pantryCategoryOverflow: { left: boolean; right: boolean };
+	selectingPantry: boolean;
+	selectedPantryIds: Record<string, boolean>;
+	batchPantryCategoryMenuOpen: boolean;
 	setPantryCategoryTabs: (el: HTMLDivElement | null) => void;
 	syncPantryCategoryOverflow: () => void;
 	startPantryEdit: (item: AppState['pantry'][number]) => Promise<void>;
@@ -113,6 +130,11 @@ type PantryTestApi = {
 	clearDepletedPantryItems: () => void;
 	restockExpiredPantryItemsHandler: (selectedIds?: string[]) => Promise<void>;
 	discardExpiredPantryItemsHandler: (selectedIds?: string[]) => Promise<void>;
+	batchRestockPantryItems: (selectedIds: string[]) => Promise<void>;
+	batchRecategorizePantryItems: (selectedIds: string[], category: string) => Promise<void>;
+	batchSetPantryItemsStock: (selectedIds: string[], inStock: boolean) => Promise<void>;
+	batchDeletePantryItems: (selectedIds: string[]) => Promise<void>;
+	handleWindowKeydown: (event: KeyboardEvent) => void;
 	readonly toast: { message: string; undo?: () => void } | null;
 	shoppingFor: (
 		items: Recipe[],
@@ -1056,7 +1078,185 @@ test('stepping or toggling an expired pantry item to zero removes it from expire
 	}
 });
 
-test('pantry stepper and stock toggle run a single grouping pass when grouped by category', async () => {
+test('pantry batch handlers restock, recategorize, toggle stock, delete with undo and focus handoff, and clear selection on Escape or route change', async () => {
+	const harness = createPantryHarness();
+	try {
+		const { api, focusedSelectors } = harness;
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			shopping: [
+				{
+					id: 'whole-foods-chickpeas',
+					name: 'chickpeas',
+					quantity: 1,
+					unit: 'can',
+					checked: false,
+					store: 'Whole Foods'
+				},
+				{
+					id: 'costco-coffee',
+					name: 'coffee',
+					quantity: 1,
+					unit: 'bag',
+					checked: false,
+					store: 'Costco'
+				}
+			],
+			pantry: [
+				{
+					id: 'p-chickpeas',
+					name: 'chickpeas',
+					quantity: 1,
+					unit: 'can',
+					category: 'Canned goods',
+					sample: true
+				},
+				{
+					id: 'p-yogurt',
+					name: 'Greek yogurt',
+					quantity: 500,
+					unit: 'g',
+					category: 'Dairy & eggs'
+				},
+				{
+					id: 'p-rice',
+					name: 'brown rice',
+					quantity: 1,
+					unit: 'kg',
+					category: 'Grains'
+				}
+			]
+		};
+		api.shoppingStoreFilter = 'costco';
+		api.page = 'pantry';
+		api.selectingPantry = true;
+		api.selectedPantryIds = { 'p-chickpeas': true, 'p-yogurt': true };
+
+		// Commit active inline draft before running a batch action
+		await api.startPantryEdit(api.kitchen.pantry[2]!);
+		api.pantryDraft!.quantity = 2;
+		await api.batchRestockPantryItems(['p-chickpeas', 'p-yogurt']);
+		assert.equal(api.pantryDraft, null);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-rice')?.quantity, 2);
+		// Selected in-stock items stay in pantry and are added to shopping list
+		assert.equal(api.kitchen.pantry.length, 3);
+		assert.equal(api.kitchen.shopping.length, 4);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.id === 'whole-foods-chickpeas')?.store,
+			'Whole Foods'
+		);
+		assert.deepEqual(
+			api.kitchen.shopping.filter((item) => item.name === 'chickpeas').map((item) => item.store),
+			['Whole Foods', 'Costco']
+		);
+		assert.equal(
+			api.kitchen.shopping.find((item) => item.name === 'Greek yogurt')?.store,
+			'Costco'
+		);
+		assert.deepEqual(
+			workflowsMod
+				.filterShoppingItems(api.kitchen.shopping, 'all', 'all', { storeFilter: 'costco' })
+				.map((item) => item.name)
+				.sort(),
+			['chickpeas', 'coffee', 'Greek yogurt'].sort()
+		);
+		const unassignedRestock = workflowsMod.restockSelectedPantryItems(
+			[{ id: 'p-milk', name: 'milk', quantity: 1, unit: 'l', category: '' }],
+			[
+				{
+					id: 'milk-costco',
+					name: 'milk',
+					quantity: 1,
+					unit: 'l',
+					checked: false,
+					store: 'Costco'
+				}
+			],
+			['p-milk'],
+			() => 'milk-unassigned',
+			new Date('2026-12-08T12:00:00Z'),
+			workflowsMod.UNASSIGNED_SHOPPING_STORE
+		);
+		assert.equal(unassignedRestock.addedCount, 1);
+		assert.equal(
+			unassignedRestock.shopping.find((item) => item.id === 'milk-unassigned')?.store,
+			undefined
+		);
+		assert.equal(
+			workflowsMod.filterShoppingItems(unassignedRestock.shopping, 'all', 'all', {
+				storeFilter: workflowsMod.UNASSIGNED_SHOPPING_STORE
+			}).length,
+			1
+		);
+		assert.match(api.toast?.message ?? '', /Added 2 pantry items to your shopping list/);
+		api.toast?.undo?.();
+		assert.equal(api.kitchen.shopping.length, 2);
+
+		// Batch recategorize with undo
+		await api.batchRecategorizePantryItems(['p-chickpeas', 'p-yogurt'], '  Staples  ');
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-chickpeas')?.category, 'Staples');
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-yogurt')?.category, 'Staples');
+		api.toast?.undo?.();
+		assert.equal(
+			api.kitchen.pantry.find((item) => item.id === 'p-chickpeas')?.category,
+			'Canned goods'
+		);
+
+		// Batch mark out of stock preserves restockQuantity and supports undo
+		await api.batchSetPantryItemsStock(['p-yogurt'], false);
+		const depletedYogurt = api.kitchen.pantry.find((item) => item.id === 'p-yogurt');
+		assert.equal(depletedYogurt?.quantity, 0);
+		assert.equal(depletedYogurt?.restockQuantity, 500);
+		await api.batchSetPantryItemsStock(['p-yogurt'], true);
+		assert.equal(api.kitchen.pantry.find((item) => item.id === 'p-yogurt')?.quantity, 500);
+
+		// Batch delete prunes deleted IDs from selection and hands focus to next surviving row
+		focusedSelectors.length = 0;
+		await api.batchDeletePantryItems(['p-chickpeas', 'p-yogurt']);
+		assert.deepEqual(
+			api.kitchen.pantry.map((item) => item.id),
+			['p-rice']
+		);
+		assert.deepEqual(Object.keys(api.selectedPantryIds), []);
+		assert.ok(
+			focusedSelectors.includes('.pantry-row:not([inert]) [data-pantry-select="p-rice"]'),
+			`expected focus handoff to surviving row checkbox, got: ${JSON.stringify(focusedSelectors)}`
+		);
+
+		// Undo restores deleted rows
+		api.toast?.undo?.();
+		assert.equal(api.kitchen.pantry.length, 3);
+
+		// Escape closes category popover first, then exits selection mode when no undo toast is active
+		api.selectingPantry = true;
+		api.selectedPantryIds = { 'p-chickpeas': true };
+		api.batchPantryCategoryMenuOpen = true;
+		focusedSelectors.length = 0;
+		api.handleWindowKeydown({ key: 'Escape', preventDefault: () => {} } as KeyboardEvent);
+		assert.equal(api.batchPantryCategoryMenuOpen, false);
+		assert.equal(api.selectingPantry, true);
+
+		// Next Escape dismisses active undo toast if present, then exits selection mode
+		if (api.toast?.undo) {
+			api.handleWindowKeydown({ key: 'Escape', preventDefault: () => {} } as KeyboardEvent);
+		}
+		api.handleWindowKeydown({ key: 'Escape', preventDefault: () => {} } as KeyboardEvent);
+		assert.equal(api.selectingPantry, false);
+		assert.deepEqual(Object.keys(api.selectedPantryIds), []);
+
+		// Route change clears selection state
+		api.selectingPantry = true;
+		api.selectedPantryIds = { 'p-rice': true };
+		api.page = 'shopping';
+		await svelte.tick();
+		assert.equal(api.selectingPantry, false);
+		assert.deepEqual(Object.keys(api.selectedPantryIds), []);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('pantry stepper, stock toggle, and batch delete run a single grouping pass when grouped by category', async () => {
 	let groupCalls = 0;
 	let sortCalls = 0;
 	const instrumentedWorkflows: typeof workflowsMod = {
@@ -1102,9 +1302,194 @@ test('pantry stepper and stock toggle run a single grouping pass when grouped by
 		await api.togglePantryStock(api.kitchen.pantry[0]!);
 		assert.equal(groupCalls, 1, 'expected a single groupPantryByCategory pass per stock toggle');
 		assert.equal(sortCalls, 0, 'expected stock toggle not to invoke sortPantryItems when grouped');
+
+		groupCalls = 0;
+		sortCalls = 0;
+		api.selectingPantry = true;
+		api.selectedPantryIds = { 'p-milk': true };
+		await api.batchDeletePantryItems(['p-milk']);
+		assert.equal(groupCalls, 1, 'expected a single groupPantryByCategory pass per batch delete');
+		assert.equal(sortCalls, 0, 'expected batch delete not to invoke sortPantryItems when grouped');
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('PantryView SSR renders multi-select toggle, batch bar, hidden-filter notice, category popover, and disambiguated row checkboxes', () => {
+	const ToggleButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ToggleButton.svelte'),
+			'src/lib/components/ToggleButton.svelte'
+		),
+		{ '#lib/focus.ts': focusMod },
+		{},
+		'ToggleButton.svelte'
+	);
+	const DisclosureButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/DisclosureButton.svelte'),
+			'src/lib/components/DisclosureButton.svelte'
+		),
+		{},
+		{},
+		'DisclosureButton.svelte'
+	);
+	const PantryViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/PantryView.svelte'),
+			'src/lib/components/PantryView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer),
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer),
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/kitchen-workflows.ts': workflowsMod,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/recipe-collection.ts': recipeCollectionMod
+		},
+		{},
+		'PantryView.svelte'
+	);
+	const now = new Date(2026, 11, 8, 12);
+	const html = render(PantryViewServer, {
+		props: {
+			pantry: [
+				{
+					id: 'milk-1',
+					name: 'Milk',
+					quantity: 1,
+					unit: 'l',
+					category: 'Dairy & eggs',
+					expires: '2026-12-10'
+				},
+				{
+					id: 'milk-2',
+					name: 'Milk',
+					quantity: 2,
+					unit: 'l',
+					category: 'Dairy & eggs',
+					expires: '2026-12-15'
+				},
+				{
+					id: 'rice-1',
+					name: 'Brown rice',
+					quantity: 1,
+					unit: 'kg',
+					category: 'Grains'
+				}
+			],
+			pantryCategory: 'Dairy & eggs',
+			selectingPantry: true,
+			selectedPantryIds: { 'milk-1': true, 'rice-1': true },
+			batchPantryCategoryMenuOpen: true,
+			now,
+			hasSampleRecords: false,
+			scanBusy: false,
+			busy: false,
+			voiceBusy: false,
+			onAddIngredients: () => {},
+			onRestock: () => {},
+			onRemoveItem: () => {},
+			onClearDepleted: () => {},
+			onResetFilters: () => {},
+			onFreshKitchen: () => {},
+			onScanClick: () => {},
+			onDictate: () => {},
+			onUseFirst: () => {},
+			onCookFromPantry: () => {},
+			onStartEdit: () => {},
+			onSaveEdit: () => {},
+			onCancelEdit: () => {},
+			onAdjustQuantity: () => {},
+			onToggleStock: () => {}
+		}
+	}).body;
+
+	assert.match(html, /data-pantry-select-toggle[^>]*aria-pressed="true"/);
+	assert.match(html, /class="batch-pantry-bar"/);
+	assert.match(html, /2 pantry items selected/);
+	assert.match(html, /1 hidden by filters/);
+	assert.match(html, /Drop hidden<\/button>/);
+	assert.match(html, /Select visible \(2\)<\/button>/);
+	assert.match(html, /Add to shopping<\/button>/);
+	assert.match(html, /Move category<\/button>/);
+	assert.match(html, /id="batch-pantry-category-popover"/);
+	assert.match(html, /Mark out of stock<\/button>/);
+	assert.match(html, /Delete<\/button>/);
+	assert.match(html, /Cancel selection<\/button>/);
+	assert.match(
+		html,
+		/data-pantry-select="milk-1"[^>]*aria-label="Select Milk, expires 2026-12-10"/
+	);
+	assert.match(
+		html,
+		/data-pantry-select="milk-2"[^>]*aria-label="Select Milk, expires 2026-12-15"/
+	);
+	assert.match(
+		html,
+		/data-pantry-dec="milk-1"[^>]*aria-label="Decrease Milk by 0\.25 l, expires 2026-12-10"[^>]*title="Decrease Milk by 0\.25 l, expires 2026-12-10"/
+	);
+	assert.match(
+		html,
+		/data-pantry-inc="milk-1"[^>]*aria-label="Increase Milk by 0\.25 l, expires 2026-12-10"[^>]*title="Increase Milk by 0\.25 l, expires 2026-12-10"/
+	);
+	assert.match(
+		html,
+		/class="pantry-table selecting"[^>]*role="region"[^>]*aria-label="Pantry ingredients table"[^>]*tabindex="0"/
+	);
+
+	// Stepping down via unit-aware pantryQuantityStep establishes a monotonic restockQuantity baseline
+	// that batch out-of-stock / in-stock and batch restock preserve and restore.
+	let steppedPantry: AppState['pantry'] = [
+		{ id: 'oil-1', name: 'Olive oil', quantity: 0.5, unit: 'cup', category: 'Oils & condiments' },
+		{ id: 'eggs-1', name: 'Eggs', quantity: 4, unit: 'whole', category: 'Dairy & eggs' }
+	];
+	steppedPantry = listEditorsMod.adjustPantryItemQuantity(
+		steppedPantry,
+		'oil-1',
+		-workflowsMod.pantryQuantityStep('cup', 0.5)
+	);
+	steppedPantry = listEditorsMod.adjustPantryItemQuantity(
+		steppedPantry,
+		'eggs-1',
+		-workflowsMod.pantryQuantityStep('whole', 4)
+	);
+	assert.equal(steppedPantry[0]?.quantity, 0.25);
+	assert.equal(steppedPantry[0]?.restockQuantity, 0.5);
+	assert.equal(steppedPantry[1]?.quantity, 3);
+	assert.equal(steppedPantry[1]?.restockQuantity, 4);
+
+	const batchOut = workflowsMod.setPantryItemsStock(steppedPantry, ['oil-1', 'eggs-1'], false);
+	assert.equal(batchOut.updatedCount, 2);
+	assert.equal(batchOut.pantry[0]?.quantity, 0);
+	assert.equal(batchOut.pantry[0]?.restockQuantity, 0.5);
+	assert.equal(batchOut.pantry[1]?.quantity, 0);
+	assert.equal(batchOut.pantry[1]?.restockQuantity, 4);
+
+	const batchRestocked = workflowsMod.restockSelectedPantryItems(
+		batchOut.pantry,
+		[],
+		['oil-1', 'eggs-1'],
+		() => 'shop-id',
+		now
+	);
+	assert.equal(batchRestocked.shopping.find((item) => item.name === 'Olive oil')?.quantity, 0.5);
+	assert.equal(batchRestocked.shopping.find((item) => item.name === 'Eggs')?.quantity, 4);
+
+	const batchBackIn = workflowsMod.setPantryItemsStock(batchOut.pantry, ['oil-1', 'eggs-1'], true);
+	assert.equal(batchBackIn.updatedCount, 2);
+	assert.equal(batchBackIn.pantry[0]?.quantity, 0.5);
+	assert.equal(batchBackIn.pantry[0]?.restockQuantity, 0.5);
+	assert.equal(batchBackIn.pantry[1]?.quantity, 4);
+	assert.equal(batchBackIn.pantry[1]?.restockQuantity, 4);
 });
 
 test('PantryView reuses parent-provided derivations without re-sorting and preserves standalone SSR fallback parity', () => {
