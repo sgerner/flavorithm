@@ -1142,6 +1142,110 @@ test('adjustPantryItemQuantity and togglePantryItemStock clamp quantities, prese
 	assert.equal(toggledDefault[2]?.sample, undefined);
 });
 
+test('adjustPantryItemQuantity and togglePantryItemStock clear expired dates on 0-to-positive refill while preserving non-expired dates, positive-stock dates, and monotonic restock baselines', () => {
+	const now = new Date(2026, 11, 10, 12, 0, 0);
+	const initial: Ingredient[] = [
+		{
+			id: 'milk-depleted-expired',
+			name: 'Milk',
+			quantity: 0,
+			unit: 'carton',
+			category: 'Dairy & eggs',
+			restockQuantity: 2,
+			expires: '2026-12-05'
+		},
+		{
+			id: 'yogurt-depleted-future',
+			name: 'Yogurt',
+			quantity: 0,
+			unit: 'tub',
+			category: 'Dairy & eggs',
+			restockQuantity: 1,
+			expires: '2026-12-15'
+		},
+		{
+			id: 'cream-depleted-today',
+			name: 'Heavy cream',
+			quantity: 0,
+			unit: 'cup',
+			category: 'Dairy & eggs',
+			restockQuantity: 1,
+			expires: '2026-12-10'
+		},
+		{
+			id: 'cheese-instock-expired',
+			name: 'Cheddar',
+			quantity: 1,
+			unit: 'block',
+			category: 'Dairy & eggs',
+			expires: '2026-12-01'
+		},
+		{
+			id: 'broth-depleted-expired-cup',
+			name: 'Broth',
+			quantity: 0,
+			unit: 'cup',
+			category: 'Soups & stocks',
+			restockQuantity: 2,
+			expires: '2026-12-01'
+		}
+	];
+
+	// 0 -> >0 via plus stepper clears past expires date while preserving monotonic restockQuantity
+	const incExpired = adjustPantryItemQuantity(initial, 'milk-depleted-expired', 1, now);
+	assert.equal(incExpired[0]?.quantity, 1);
+	assert.equal(incExpired[0]?.restockQuantity, 2);
+	assert.equal('expires' in (incExpired[0] ?? {}), false);
+	assert.equal(incExpired[0]?.expires, undefined);
+
+	// 0 -> >0 via unit-aware fractional step (0.25 cup) clears past expires date and preserves baseline
+	const incExpiredCup = adjustPantryItemQuantity(
+		initial,
+		'broth-depleted-expired-cup',
+		workflowsMod.pantryQuantityStep('cup', 0),
+		now
+	);
+	assert.equal(incExpiredCup[4]?.quantity, 0.25);
+	assert.equal(incExpiredCup[4]?.restockQuantity, 2);
+	assert.equal('expires' in (incExpiredCup[4] ?? {}), false);
+	assert.equal(incExpiredCup[4]?.expires, undefined);
+
+	// 0 -> >0 via stock toggle clears past expires date and restores restockQuantity
+	const toggleExpired = togglePantryItemStock(initial, 'milk-depleted-expired', now);
+	assert.equal(toggleExpired[0]?.quantity, 2);
+	assert.equal(toggleExpired[0]?.restockQuantity, 2);
+	assert.equal('expires' in (toggleExpired[0] ?? {}), false);
+	assert.equal(toggleExpired[0]?.expires, undefined);
+
+	// 0 -> >0 with future expires date preserves expires for both helpers
+	const incFuture = adjustPantryItemQuantity(initial, 'yogurt-depleted-future', 1, now);
+	assert.equal(incFuture[1]?.quantity, 1);
+	assert.equal(incFuture[1]?.expires, '2026-12-15');
+
+	const toggleFuture = togglePantryItemStock(initial, 'yogurt-depleted-future', now);
+	assert.equal(toggleFuture[1]?.quantity, 1);
+	assert.equal(toggleFuture[1]?.expires, '2026-12-15');
+
+	// 0 -> >0 with today's expires date (status 'soon', not 'expired') preserves expires
+	const toggleToday = togglePantryItemStock(initial, 'cream-depleted-today', now);
+	assert.equal(toggleToday[2]?.quantity, 1);
+	assert.equal(toggleToday[2]?.expires, '2026-12-10');
+
+	// >0 -> >0 increment on an already in-stock expired item preserves expires
+	const incAlreadyInStock = adjustPantryItemQuantity(initial, 'cheese-instock-expired', 1, now);
+	assert.equal(incAlreadyInStock[3]?.quantity, 2);
+	assert.equal(incAlreadyInStock[3]?.expires, '2026-12-01');
+
+	// >0 -> 0 depletion via stepper and stock toggle preserves expires
+	const decToZero = adjustPantryItemQuantity(initial, 'cheese-instock-expired', -1, now);
+	assert.equal(decToZero[3]?.quantity, 0);
+	assert.equal(decToZero[3]?.expires, '2026-12-01');
+
+	const toggleToZero = togglePantryItemStock(initial, 'cheese-instock-expired', now);
+	assert.equal(toggleToZero[3]?.quantity, 0);
+	assert.equal(toggleToZero[3]?.expires, '2026-12-01');
+});
+
 test('unit-aware inline stepping preserves monotonic baselines across starter staples, bulk items, restock, and explicit edits', () => {
 	let pantry: Ingredient[] = [
 		{ id: 'oil', name: 'olive oil', quantity: 0.5, unit: 'cup', category: 'Oils & condiments' },
