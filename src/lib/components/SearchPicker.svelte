@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { tick } from 'svelte';
-	import { BookOpen, Search, Check, ChevronDown, Trash2 } from '@lucide/svelte';
+	import { BookOpen, Search, Check, ChevronDown, Trash } from '@lucide/svelte';
 	import { revealMotion } from '#lib/motion.ts';
 	import { fieldAria } from '#lib/form-validation.ts';
 	import {
@@ -239,7 +239,7 @@
 								onpointerdown={(event) => event.preventDefault()}
 								onclick={() => onremove?.(option.id)}
 							>
-								<Trash2 size={15} aria-hidden="true" />
+								<Trash size={15} aria-hidden="true" />
 							</button>
 						</div>
 					{:else}
