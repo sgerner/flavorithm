@@ -61,6 +61,7 @@ export function formatNutritionDelta(current: number, estimated: number, unit = 
 export const MIN_RECIPE_SERVINGS = MIN_SERVINGS;
 export const MAX_RECIPE_SERVINGS = MAX_SERVINGS;
 export const SERVING_MULTIPLIERS = [0.5, 1, 1.5, 2] as const;
+export type ServingMultiplier = (typeof SERVING_MULTIPLIERS)[number];
 
 export const RECIPE_TABS = ['recipe', 'nutrition'] as const;
 export type RecipeTab = (typeof RECIPE_TABS)[number];
@@ -82,6 +83,22 @@ export function scaleServingsByMultiplier(recipeServings: number, multiplier: nu
 		return clampServings(baseline);
 	}
 	return clampServings(baseline * multiplier);
+}
+
+export function activeServingMultiplier(
+	recipeServings: number,
+	currentServings: number | null | undefined
+): ServingMultiplier | null {
+	if (!isValidServings(currentServings)) return null;
+	const baseline =
+		Number.isFinite(recipeServings) && recipeServings > 0 ? recipeServings : MIN_RECIPE_SERVINGS;
+	for (const multiplier of SERVING_MULTIPLIERS) {
+		const target = Math.round(baseline * multiplier * 100) / 100;
+		if (currentServings === target) {
+			return multiplier;
+		}
+	}
+	return null;
 }
 
 export function resolveServingsFallback(

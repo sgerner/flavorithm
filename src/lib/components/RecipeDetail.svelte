@@ -24,6 +24,7 @@
 		NUTRITION_COMPARISON_ROWS,
 		RATING_STARS,
 		SERVING_MULTIPLIERS,
+		activeServingMultiplier,
 		bookmarkLabel,
 		cleanRecipeSourceName,
 		formatNutritionDelta,
@@ -215,6 +216,7 @@
 		fieldAria('recipe-servings', { helpIds: ['servings-help'], error: servingsError })
 	);
 	let activeServings = $derived(resolveActiveServings(servingCount, lastValidServings));
+	let activeMultiplier = $derived(activeServingMultiplier(recipe.servings, servingCount));
 	let sourceName = $derived(cleanRecipeSourceName(recipe.sourceName));
 	let sourceUrl = $derived(safeRecipeSourceUrl(recipe.source));
 	let nutritionMultiplier = $derived(
@@ -245,10 +247,6 @@
 		servingCount = next;
 		lastValidServings = next;
 		customServingsTouched = true;
-	}
-
-	function isMultiplierActive(multiplier: number): boolean {
-		return validServings && servingCount === scaleServingsByMultiplier(recipe.servings, multiplier);
 	}
 
 	export function getSessionSnapshot() {
@@ -693,7 +691,7 @@
 							</div>
 							<div class="servings-multipliers" role="group" aria-label="Servings multipliers">
 								{#each SERVING_MULTIPLIERS as multiplier}{@const active =
-										isMultiplierActive(multiplier)}<button
+										activeMultiplier === multiplier}<button
 										type="button"
 										class="servings-multiplier-button"
 										class:active

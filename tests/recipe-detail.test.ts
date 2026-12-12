@@ -31,6 +31,7 @@ import {
 	MIN_RECIPE_SERVINGS,
 	NUTRITION_COMPARISON_ROWS,
 	SERVING_MULTIPLIERS,
+	activeServingMultiplier,
 	applyRecipeRating,
 	bookmarkLabel,
 	clampServings,
@@ -160,6 +161,26 @@ test('serving steppers clamp between 0.25 and MAX_SERVINGS and preserve fraction
 	assert.equal(scaleServingsByMultiplier(MAX_SERVINGS, 2), MAX_SERVINGS);
 	assert.equal(scaleServingsByMultiplier(3, 0), 3);
 	assert.equal(scaleServingsByMultiplier(3, Number.NaN), 3);
+
+	// Active multiplier selection is unambiguous at normal values, serving limits, and clamped yields
+	assert.equal(activeServingMultiplier(3, 1.5), 0.5);
+	assert.equal(activeServingMultiplier(3, 3), 1);
+	assert.equal(activeServingMultiplier(3, 4.5), 1.5);
+	assert.equal(activeServingMultiplier(3, 6), 2);
+	assert.equal(activeServingMultiplier(3, 2), null);
+	assert.equal(activeServingMultiplier(0.25, 0.25), 1);
+	assert.equal(activeServingMultiplier(0.25, 0.38), 1.5);
+	assert.equal(activeServingMultiplier(0.25, 0.5), 2);
+	assert.equal(activeServingMultiplier(0.3, 0.25), null);
+	assert.equal(activeServingMultiplier(MAX_SERVINGS, MAX_SERVINGS), 1);
+	assert.equal(activeServingMultiplier(MAX_SERVINGS, MAX_SERVINGS / 2), 0.5);
+	assert.equal(activeServingMultiplier(8_000, MAX_SERVINGS), null);
+	assert.equal(activeServingMultiplier(3, null), null);
+	assert.equal(activeServingMultiplier(3, undefined), null);
+	assert.equal(activeServingMultiplier(3, 0), null);
+	assert.equal(activeServingMultiplier(3, 0.1), null);
+	assert.equal(activeServingMultiplier(3, MAX_SERVINGS + 1), null);
+	assert.equal(activeServingMultiplier(3, Number.NaN), null);
 });
 
 test('transient blank servings keep scaled ingredients and nutrition stable via lastValidServings', () => {
@@ -933,4 +954,89 @@ test('RecipeDetail renders decimal servings input, multiplier presets, and keeps
 		html,
 		/<button[^>]*disabled[^>]*>[\s\S]*?(?:Mark cooked|Plan a meal|Shopping list|Share|Duplicate)/
 	);
+
+	// Regression: at the lower serving limit (0.25), only 1× reports aria-pressed="true" (not 0.5×)
+	const minLimitHtml = render(RecipeDetailServer, {
+		props: {
+			recipe: sampleRecipe({ servings: MIN_RECIPE_SERVINGS }),
+			initialServings: MIN_RECIPE_SERVINGS,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {},
+			busy: false
+		}
+	}).body;
+	assert.match(
+		minLimitHtml,
+		/aria-pressed="false"[^>]*aria-label="Scale recipe by 0\.5×"[^>]*>0\.5×/
+	);
+	assert.match(minLimitHtml, /aria-pressed="true"[^>]*aria-label="Scale recipe by 1×"[^>]*>1×/);
+	assert.match(
+		minLimitHtml,
+		/aria-pressed="false"[^>]*aria-label="Scale recipe by 1\.5×"[^>]*>1\.5×/
+	);
+	assert.match(minLimitHtml, /aria-pressed="false"[^>]*aria-label="Scale recipe by 2×"[^>]*>2×/);
+
+	// Regression: at the upper serving limit (10,000), only 1× reports aria-pressed="true" (not 1.5× or 2×)
+	const maxLimitHtml = render(RecipeDetailServer, {
+		props: {
+			recipe: sampleRecipe({ servings: MAX_SERVINGS }),
+			initialServings: MAX_SERVINGS,
+			close: () => {},
+			save: () => {},
+			shop: () => {},
+			plan: () => {},
+			rate: () => {},
+			nutrition: () => {},
+			edit: () => {},
+			remove: () => {},
+			toggleHidden: () => {},
+			busy: false
+		}
+	}).body;
+	assert.match(
+		maxLimitHtml,
+		/aria-pressed="false"[^>]*aria-label="Scale recipe by 0\.5×"[^>]*>0\.5×/
+	);
+	assert.match(maxLimitHtml, /aria-pressed="true"[^>]*aria-label="Scale recipe by 1×"[^>]*>1×/);
+	assert.match(
+		maxLimitHtml,
+		/aria-pressed="false"[^>]*aria-label="Scale recipe by 1\.5×"[^>]*>1\.5×/
+	);
+	assert.match(maxLimitHtml, /aria-pressed="false"[^>]*aria-label="Scale recipe by 2×"[^>]*>2×/);
+
+	// Regression: clamped near-limit servings (e.g. 8,000 -> 10,000 or 0.3 -> 0.25) do not mark clamped presets active
+	for (const [recipeServings, initialServings] of [
+		[0.3, MIN_RECIPE_SERVINGS],
+		[8_000, MAX_SERVINGS]
+	] as const) {
+		const clampedHtml = render(RecipeDetailServer, {
+			props: {
+				recipe: sampleRecipe({ servings: recipeServings }),
+				initialServings,
+				close: () => {},
+				save: () => {},
+				shop: () => {},
+				plan: () => {},
+				rate: () => {},
+				nutrition: () => {},
+				edit: () => {},
+				remove: () => {},
+				toggleHidden: () => {},
+				busy: false
+			}
+		}).body;
+		for (const label of ['0\\.5×', '1×', '1\\.5×', '2×']) {
+			assert.match(
+				clampedHtml,
+				new RegExp(`aria-pressed="false"[^>]*aria-label="Scale recipe by ${label}"`)
+			);
+		}
+	}
 });
