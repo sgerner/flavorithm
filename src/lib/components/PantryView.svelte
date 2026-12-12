@@ -1348,12 +1348,13 @@
 		cursor: pointer;
 	}
 	.pantry-stock-toggle.in-stock {
-		border-color: color-mix(in srgb, var(--green) 42%, var(--line));
-		background: color-mix(in srgb, var(--green) 12%, var(--surface));
-		color: var(--green);
+		border-color: var(--chip-active-border);
+		background: var(--chip-active-bg);
+		color: var(--ink);
+		font-weight: 600;
 	}
 	.pantry-stock-toggle.in-stock:hover {
-		background: color-mix(in srgb, var(--green) 18%, var(--surface));
+		background: var(--wash);
 	}
 	.pantry-stock-toggle.out-of-stock:hover {
 		background: var(--wash);

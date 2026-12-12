@@ -1894,8 +1894,12 @@ test('409 identity mismatch during uploadStagedCovers clears the departing house
 });
 
 test('clearManagedIdentity aborts in-flight cover uploads, purgeHouseholdStorage deletes cover queue, and Undo removes unreferenced covers', async () => {
-	const { clearMemoryCachedCovers, clearMemoryCoverCacheForTests, getCachedCover, putCachedCover } =
-		await import('../src/lib/cover-cache.ts');
+	const {
+		clearMemoryCachedCovers,
+		clearMemoryCoverCacheForTests,
+		getCachedCover,
+		putCachedCovers
+	} = await import('../src/lib/cover-cache.ts');
 	clearMemoryCoverCacheForTests();
 	const signedInUser: User = {
 		id: 'cook-cleanup-covers',
@@ -2006,7 +2010,7 @@ test('clearManagedIdentity aborts in-flight cover uploads, purgeHouseholdStorage
 		assert.deepEqual(readCoverUploadQueue(harness.localStorage, signedInUser).ids, [
 			existingCoverId
 		]);
-		await putCachedCover(existingCoverId, sampleJpegBase64, { persist: true });
+		await putCachedCovers({ [existingCoverId]: sampleJpegBase64 }, { persist: true });
 		harness.api.recipeToDeleteId = 'existing-rec';
 		harness.api.confirmDeleteRecipe();
 		await flushAsync(20);
@@ -2122,7 +2126,7 @@ test('missing IndexedDB cover bytes surface a clear error, avoid infinite reconn
 });
 
 test('cover-cache pruneOverflow protects queued cover IDs from LRU eviction above 50 MB', async () => {
-	const { clearMemoryCoverCacheForTests, getCachedCover, putCachedCover } =
+	const { clearMemoryCoverCacheForTests, getCachedCover, putCachedCovers } =
 		await import('../src/lib/cover-cache.ts');
 	clearMemoryCoverCacheForTests();
 
@@ -2193,7 +2197,7 @@ test('cover-cache pruneOverflow protects queued cover IDs from LRU eviction abov
 	(globalThis as Record<string, unknown>).localStorage = testLocalStorage;
 
 	try {
-		await putCachedCover(newestId, sampleJpegBase64, { persist: true });
+		await putCachedCovers({ [newestId]: sampleJpegBase64 }, { persist: true });
 		await flushAsync(20);
 		assert.equal(
 			records.has(protectedId),

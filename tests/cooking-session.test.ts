@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import * as svelte from 'svelte';
 import { applyButlerCommands } from '../src/lib/butler.ts';
 import {
+	findCookingSessionMeal,
 	isCookingSessionActive,
 	pickLatestActiveCookingSession,
 	reconcileCompletedSteps,
@@ -189,6 +190,100 @@ test('resolveCookingSessionServings and pickLatestActiveCookingSession enforce m
 	assert.equal(pickedGuest, null);
 });
 
+test('findCookingSessionMeal and pickLatestActiveCookingSession resolve live bound meal servings in precedence order', () => {
+	const kitchen = createInitialState();
+	const recipeA = { ...structuredClone(kitchen.recipes[0]), servings: 4 };
+	const recipeB = { ...structuredClone(kitchen.recipes[1]), servings: 6 };
+	const recipesById = new Map([
+		[recipeA.id, recipeA],
+		[recipeB.id, recipeB]
+	]);
+	const meals = [
+		{ id: 'meal-a', date: '2026-10-23', slot: 'Dinner', recipeId: recipeA.id, servings: 2 },
+		{ id: 'meal-b', date: '2026-10-24', slot: 'Lunch', recipeId: recipeB.id, servings: 3 }
+	];
+
+	assert.equal(findCookingSessionMeal(meals, 'meal-a', recipeA.id)?.servings, 2);
+	assert.equal(findCookingSessionMeal(meals, 'meal-b', recipeA.id), null);
+	assert.equal(findCookingSessionMeal(meals, 'missing-meal', recipeA.id), null);
+	assert.equal(findCookingSessionMeal(meals, null, recipeA.id), null);
+
+	const unscaledMealSession: ActiveCookingSession = {
+		recipeId: recipeA.id,
+		completedSteps: [0],
+		nutritionMode: 'serving',
+		tab: 'recipe',
+		scrollTop: 300,
+		resumeFocusTarget: null,
+		mealId: 'meal-a',
+		updatedAt: 100
+	};
+	const sessions: Record<string, ActiveCookingSession> = {
+		[`user-a:hh-1:${recipeA.id}`]: unscaledMealSession
+	};
+
+	const match = pickLatestActiveCookingSession(sessions, 'user-a:hh-1:', recipesById, meals);
+	assert.equal(match?.meal?.id, 'meal-a');
+	assert.equal(
+		resolveCookingSessionServings(match?.session, match?.meal?.servings, recipeA.servings),
+		2
+	);
+
+	// Live meal edit updates resolved servings without mutating the session snapshot
+	const updatedMeals = [{ ...meals[0], servings: 3 }, meals[1]];
+	const updatedMatch = pickLatestActiveCookingSession(
+		sessions,
+		'user-a:hh-1:',
+		recipesById,
+		updatedMeals
+	);
+	assert.equal(
+		resolveCookingSessionServings(
+			updatedMatch?.session,
+			updatedMatch?.meal?.servings,
+			recipeA.servings
+		),
+		3
+	);
+
+	// Manual customServings still takes precedence over live bound meal servings
+	const scaledSessions: Record<string, ActiveCookingSession> = {
+		[`user-a:hh-1:${recipeA.id}`]: { ...unscaledMealSession, customServings: 6 }
+	};
+	const scaledMatch = pickLatestActiveCookingSession(
+		scaledSessions,
+		'user-a:hh-1:',
+		recipesById,
+		updatedMeals
+	);
+	assert.equal(
+		resolveCookingSessionServings(
+			scaledMatch?.session,
+			scaledMatch?.meal?.servings,
+			recipeA.servings
+		),
+		6
+	);
+
+	// Deleted or reassigned meal falls back cleanly to recipe default servings
+	const reassignedMeals = [{ ...meals[0], recipeId: recipeB.id }, meals[1]];
+	const reassignedMatch = pickLatestActiveCookingSession(
+		sessions,
+		'user-a:hh-1:',
+		recipesById,
+		reassignedMeals
+	);
+	assert.equal(
+		resolveCookingSessionServings(
+			reassignedMatch?.session,
+			reassignedMatch?.meal?.servings,
+			recipeA.servings
+		),
+		4
+	);
+	assert.equal(reassignedMatch?.meal, null);
+});
+
 test('focusTrap honors data-dialog-initial-focus="prevent-scroll" without breaking default scrolling focus', async () => {
 	class MockEl {
 		tagName: string;
@@ -309,6 +404,7 @@ test('+page.svelte in-memory cooking session snapshot, resume bar, Ask Basil res
 		set user(v: typeof user) { user = v; },
 		get selected() { return selected; },
 		get selectedId() { return selectedId; },
+		get selectedMealId() { return selectedMealId; },
 		get selectedMealServings() { return selectedMealServings; },
 		get selectedDetailHasCustomServings() { return selectedDetailHasCustomServings; },
 		get selectedDetailNutritionMode() { return selectedDetailNutritionMode; },
@@ -682,6 +778,71 @@ test('+page.svelte in-memory cooking session snapshot, resume bar, Ask Basil res
 		assert.equal(api.selectedDetailNutritionMode, 'serving');
 		assert.equal(api.selectedDetailScrollTop, 0);
 		assert.equal(api.selectedDetailResumeFocusTarget, null);
+
+		// 13. Pausing an unscaled scheduled meal preserves planned servings in the resume bar and on Resume
+		api.clearHouseholdViewState();
+		api.kitchen = {
+			...api.kitchen,
+			recipes: [recipe, otherRecipe],
+			meals: [
+				{ id: 'meal-dinner', date: '2026-10-23', slot: 'Dinner', recipeId: recipe.id, servings: 2 }
+			]
+		};
+		api.openRecipeDetail(recipe.id, 2, 'recipe', 'meal-dinner');
+		assert.equal(api.selectedMealId, 'meal-dinner');
+		assert.equal(api.selectedMealServings, 2);
+		api.setRecipeDetail({
+			getSessionSnapshot: () => ({
+				servingCount: 2,
+				customServings: undefined,
+				nutritionMode: 'serving',
+				tab: 'recipe',
+				scrollTop: 360,
+				completedSteps: [0]
+			})
+		});
+		api.closeRecipeDetail();
+		assert.ok(api.activeCookingBarSession, 'expected resume bar for unscaled scheduled meal');
+		assert.equal(api.activeCookingBarSession.meal?.id, 'meal-dinner');
+		assert.equal(api.activeCookingBarSession.meal?.servings, 2);
+		assert.equal(
+			resolveCookingSessionServings(
+				api.activeCookingBarSession.session,
+				api.activeCookingBarSession.meal?.servings,
+				api.activeCookingBarSession.recipe.servings
+			),
+			2
+		);
+		api.resumeCookingSession(api.activeCookingBarSession);
+		assert.equal(api.selected?.id, recipe.id);
+		assert.equal(api.selectedMealId, 'meal-dinner');
+		assert.equal(api.selectedMealServings, 2);
+		assert.equal(api.selectedDetailHasCustomServings, false);
+		assert.equal(api.selectedDetailScrollTop, 360);
+
+		// 14. Editing planned meal servings while paused propagates live to the resume bar and Resume
+		api.closeRecipeDetail();
+		api.kitchen = {
+			...api.kitchen,
+			meals: [
+				{ id: 'meal-dinner', date: '2026-10-23', slot: 'Dinner', recipeId: recipe.id, servings: 3 }
+			]
+		};
+		assert.equal(api.activeCookingBarSession?.meal?.servings, 3);
+		assert.equal(
+			resolveCookingSessionServings(
+				api.activeCookingBarSession.session,
+				api.activeCookingBarSession.meal?.servings,
+				api.activeCookingBarSession.recipe.servings
+			),
+			3
+		);
+		api.resumeCookingSession(api.activeCookingBarSession);
+		assert.equal(api.selected?.id, recipe.id);
+		assert.equal(api.selectedMealId, 'meal-dinner');
+		assert.equal(api.selectedMealServings, 3);
+		assert.equal(api.selectedDetailHasCustomServings, false);
+		assert.equal(api.selectedDetailScrollTop, 360);
 	} finally {
 		cleanup();
 	}
