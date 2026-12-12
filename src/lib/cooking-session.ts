@@ -19,6 +19,7 @@ export type ActiveCookingBarMatch = {
 	key: string;
 	session: ActiveCookingSession;
 	recipe: Recipe;
+	meal?: Meal | null;
 };
 
 export function normalizeStepText(step: string): string {
@@ -129,13 +130,13 @@ export function isCookingSessionActive(session: ActiveCookingSession | undefined
 	return session.completedSteps.length > 0 || session.customServings !== undefined;
 }
 
-export function resolveLinkedCookingMeal(
-	session: Pick<ActiveCookingSession, 'mealId'> | undefined,
-	recipeId: string,
-	meals: readonly Meal[]
-): Meal | undefined {
-	if (!session?.mealId) return undefined;
-	return meals.find((meal) => meal.id === session.mealId && meal.recipeId === recipeId);
+export function findCookingSessionMeal(
+	meals: readonly Meal[],
+	mealId: string | null | undefined,
+	recipeId: string
+): Meal | null {
+	if (!mealId) return null;
+	return meals.find((meal) => meal.id === mealId && meal.recipeId === recipeId) ?? null;
 }
 
 export function resolveCookingSessionServings(
@@ -161,7 +162,8 @@ export function cloneCookingSession(
 export function pickLatestActiveCookingSession(
 	sessions: Record<string, ActiveCookingSession>,
 	ownerPrefix: string,
-	recipesById: Map<string, Recipe>
+	recipesById: Map<string, Recipe>,
+	meals?: readonly Meal[]
 ): ActiveCookingBarMatch | null {
 	let best: ActiveCookingBarMatch | null = null;
 	for (const [key, session] of Object.entries(sessions)) {
@@ -172,6 +174,9 @@ export function pickLatestActiveCookingSession(
 		if (!best || session.updatedAt > best.session.updatedAt) {
 			best = { key, session, recipe };
 		}
+	}
+	if (best && meals) {
+		best.meal = findCookingSessionMeal(meals, best.session.mealId, best.recipe.id);
 	}
 	return best;
 }

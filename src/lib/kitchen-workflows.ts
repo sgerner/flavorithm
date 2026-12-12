@@ -345,6 +345,31 @@ export function isShoppingItemDismissed(
 	return dismissedKeys.includes(shoppingTombstoneKey(item));
 }
 
+/**
+ * Build a per-scope cached matcher for active shopping dismissal tombstones so repeated
+ * lookups across many shopping rows avoid rebuilding normalized key arrays on every call.
+ */
+export function createShoppingDismissalMatcher(
+	dismissedShopping: AppState['dismissedShopping']
+): (item: Pick<ShoppingItem, 'sourceKey' | 'name' | 'unit' | 'requirementKey'>) => boolean {
+	if (!dismissedShopping) {
+		return () => false;
+	}
+	const scopeCache = new Map<string, ReadonlySet<string>>();
+	return (item) => {
+		if (!item.sourceKey) return false;
+		const scope = item.sourceKey.trim();
+		if (!scope) return false;
+		let dismissedSet = scopeCache.get(scope);
+		if (dismissedSet === undefined) {
+			dismissedSet = new Set(dismissedKeysForScope(dismissedShopping, scope));
+			scopeCache.set(scope, dismissedSet);
+		}
+		if (dismissedSet.size === 0) return false;
+		return dismissedSet.has(shoppingTombstoneKey(item));
+	};
+}
+
 /** Return normalized requirement keys tombstoned in a shopping scope. */
 export function dismissedKeysForScope(
 	dismissedShopping: AppState['dismissedShopping'],
@@ -3547,6 +3572,36 @@ const MAX_PANTRY_ITEMS = 1_000;
 
 function isMergeablePantryLot(item: Pick<Ingredient, 'sample' | 'expires'>): boolean {
 	return !item.sample && !item.expires?.trim();
+}
+
+export type PantryMergeIndex = {
+	find(name: string, unit: string): Ingredient | undefined;
+	add(item: Ingredient): void;
+};
+
+/**
+ * Build a first-match bucket index for user-owned, non-expiring pantry lots so repeated
+ * merge lookups avoid linearly rescanning `pantry`.
+ */
+export function createPantryMergeIndex(pantry: readonly Ingredient[]): PantryMergeIndex {
+	const byBucket = new Map<string, Ingredient>();
+	const add = (item: Ingredient): void => {
+		if (!isMergeablePantryLot(item)) return;
+		const key = bucketKey(item.name, item.unit);
+		if (!byBucket.has(key)) {
+			byBucket.set(key, item);
+		}
+	};
+	for (const item of pantry) {
+		add(item);
+	}
+	return {
+		find(name: string, unit: string): Ingredient | undefined {
+			if (!name.trim() || !unit.trim()) return undefined;
+			return byBucket.get(bucketKey(name, unit));
+		},
+		add
+	};
 }
 
 /** Find an existing user-owned, non-expiring pantry row matching an ingredient's normalized name and unit dimension. */
