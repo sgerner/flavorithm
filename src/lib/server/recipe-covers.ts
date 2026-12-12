@@ -8,6 +8,7 @@ import type { AppState } from '../types.ts';
 const COVER_ID_PATTERN = /^[a-f0-9]{64}$/;
 const COVER_PATH_PREFIX = '/api/recipe-covers/';
 const MAX_HOUSEHOLD_COVER_BYTES = 50_000_000;
+const COVER_BATCH_CHUNK_SIZE = 500;
 
 const db = getDatabase();
 db.exec(`CREATE TABLE IF NOT EXISTS recipe_covers (
@@ -196,6 +197,7 @@ export function readCoversForState(
 ): Record<string, string> {
 	const covers: Record<string, string> = {};
 	if (!state || !Array.isArray(state.recipes)) return covers;
+	const uniqueIds: string[] = [];
 	const seen = new Set<string>();
 	for (const recipe of state.recipes) {
 		const image = recipe?.image;
@@ -203,9 +205,24 @@ export function readCoversForState(
 		const id = image.slice(COVER_PATH_PREFIX.length);
 		if (seen.has(id)) continue;
 		seen.add(id);
-		const bytes = readCover(householdId, id);
-		if (bytes && bytes.length > 0 && bytes.length <= MAX_COVER_BYTES) {
-			covers[id] = Buffer.from(bytes).toString('base64');
+		uniqueIds.push(id);
+	}
+	if (uniqueIds.length === 0) return covers;
+	for (let offset = 0; offset < uniqueIds.length; offset += COVER_BATCH_CHUNK_SIZE) {
+		const chunk = uniqueIds.slice(offset, offset + COVER_BATCH_CHUNK_SIZE);
+		const placeholders = chunk.map(() => '?').join(', ');
+		const rows = db
+			.prepare(
+				`SELECT id, bytes FROM recipe_covers WHERE household_id = ? AND id IN (${placeholders})`
+			)
+			.all(householdId, ...chunk) as Array<{ id: string; bytes: Uint8Array }>;
+		for (const row of rows) {
+			const bytes = row.bytes;
+			if (bytes && bytes.length > 0 && bytes.length <= MAX_COVER_BYTES) {
+				covers[row.id] = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(
+					'base64'
+				);
+			}
 		}
 	}
 	return covers;
