@@ -193,6 +193,7 @@
 		Trash,
 		BookmarkX,
 		Check,
+		ChevronDown,
 		ChevronLeft,
 		ChevronRight,
 		Eye,
@@ -383,6 +384,7 @@
 		collectHouseholdRecipeTags,
 		cloneRecipe,
 		countActiveFilterCriteria,
+		countActiveSecondaryRecipeFilters,
 		createBlankRecipe,
 		createDuplicateRecipeDraft,
 		createRecipeSortState,
@@ -431,6 +433,7 @@
 		reconcileBatchTagDraft,
 		removeRecipeTagFilter,
 		resetRecipeFilterState,
+		resolveActiveFilterTabKey,
 		resolveCanonicalRecipeTag,
 		resolveRecipeCardTags,
 		resolveRecipeFacetPickerDisplay,
@@ -520,6 +523,7 @@
 	} from '#lib/butler-chat.ts';
 	import SyncStatus from '#lib/components/SyncStatus.svelte';
 	import StatusRegion from '#lib/components/StatusRegion.svelte';
+	import DisclosureButton from '#lib/components/DisclosureButton.svelte';
 	import ToggleButton from '#lib/components/ToggleButton.svelte';
 	import PantryView from '#lib/components/PantryView.svelte';
 	import ShoppingView from '#lib/components/ShoppingView.svelte';
@@ -938,11 +942,25 @@
 	let selectedTags = $state<string[]>([]);
 	let selectedCuisine = $state('');
 	let sortByView = $state<RecipeViewSortState>(createRecipeSortState());
-	let lastActivePill = $state<string>(DEFAULT_RECIPE_FILTER);
+	let mobileFiltersOpen = $state(false);
+	let lastActivePill = $state<string | null>(DEFAULT_RECIPE_FILTER);
+	let filterTabsScrollRequest = $state<{ key: string | null; nonce: number }>({
+		key: DEFAULT_RECIPE_FILTER,
+		nonce: 0
+	});
+	let lastFilterStripPage = '';
+	let lastFilterStripContainer: HTMLDivElement | null = null;
 	let lastRandomRecipeId = $state<string | null>(null);
 	let lastRandomPlannerRecipeId = $state<string | null>(null);
 	let filterTabs = $state<HTMLDivElement | null>(null);
 	let filterOverflow = $state(measureFilterTabsOverflow(null));
+	function requestFilterTabScroll(key: string) {
+		lastActivePill = key;
+		filterTabsScrollRequest = { key, nonce: filterTabsScrollRequest.nonce + 1 };
+	}
+	function clearFilterTabScroll() {
+		lastActivePill = null;
+	}
 	let hasDietaryRestrictions = $derived(hasActiveDietaryRestrictions(kitchen.preferences));
 	let shouldHideConflicts = $derived(
 		isRecipeBrowseView(page) && hideConflictingRecipes && hasDietaryRestrictions
@@ -953,7 +971,9 @@
 	);
 	let isForYouActive = $derived(
 		!isPantryFilterActive &&
+			pantryReadiness === 'any' &&
 			maxTime === null &&
+			ratingFilter === 'any' &&
 			selectedPresets.length === 0 &&
 			cookStatus === 'all' &&
 			filter === DEFAULT_RECIPE_FILTER
@@ -1019,7 +1039,6 @@
 		});
 	}
 	function applyRecipeFilterState(next: RecipeFilterState) {
-		lastActivePill = DEFAULT_RECIPE_FILTER;
 		priorityPantryIds = [];
 		filter = next.filter;
 		query = next.query;
@@ -1029,42 +1048,67 @@
 		hideConflictingRecipes = Boolean(next.hideConflictingRecipes);
 		ratingFilter = next.ratingFilter ?? 'any';
 		maxTime = next.maxTime ?? null;
-		pantryOnly = Boolean(next.pantryOnly);
-		pantryReadiness = next.pantryReadiness ?? 'any';
+		const nextPantryOnly = Boolean(next.pantryOnly);
+		const nextPantryActive = nextPantryOnly || next.filter === PANTRY_FILTER;
+		pantryOnly = nextPantryOnly;
+		pantryReadiness = nextPantryActive ? (next.pantryReadiness ?? 'any') : 'any';
 		selectedPresets = [...(next.presets ?? [])];
 		cookStatus = next.cookStatus ?? 'all';
+		const nextTarget = resolveActiveFilterTabKey({
+			preferred: null,
+			filter: next.filter,
+			pantryOnly: nextPantryActive,
+			quickAndEasy:
+				(next.maxTime ?? null) === QUICK_AND_EASY_MAX_TIME || next.filter === QUICK_AND_EASY_FILTER,
+			presets: next.presets ?? [],
+			cookStatus: next.cookStatus ?? 'all',
+			hideConflictingRecipes:
+				isRecipeBrowseView(page) && Boolean(next.hideConflictingRecipes) && hasDietaryRestrictions,
+			showHiddenRecipes: next.showHiddenRecipes,
+			pantryFilterKey: PANTRY_FILTER
+		});
+		requestFilterTabScroll(nextTarget);
 	}
 	function resetRecipeFilters() {
 		applyRecipeFilterState(resetRecipeFilterState());
 		announceRecipeFilter(false);
 	}
 	function selectForYouFilter() {
-		lastActivePill = DEFAULT_RECIPE_FILTER;
 		priorityPantryIds = [];
 		pantryOnly = false;
 		pantryReadiness = 'any';
 		maxTime = null;
+		ratingFilter = 'any';
 		selectedPresets = [];
 		cookStatus = 'all';
 		filter = DEFAULT_RECIPE_FILTER;
+		requestFilterTabScroll(DEFAULT_RECIPE_FILTER);
 		announceRecipeFilter(false);
 	}
 	function togglePantryFilter() {
 		const nextActive = !isPantryFilterActive;
-		lastActivePill = nextActive ? PANTRY_FILTER : DEFAULT_RECIPE_FILTER;
 		pantryOnly = nextActive;
 		if (filter === PANTRY_FILTER) filter = DEFAULT_RECIPE_FILTER;
 		if (!nextActive) {
 			priorityPantryIds = [];
 			pantryReadiness = 'any';
 		}
+		if (nextActive) {
+			requestFilterTabScroll(PANTRY_FILTER);
+		} else {
+			clearFilterTabScroll();
+		}
 		announceRecipeFilter(false);
 	}
 	function toggleQuickAndEasyFilter() {
 		const nextActive = !isQuickAndEasyActive;
-		lastActivePill = nextActive ? QUICK_AND_EASY_FILTER : DEFAULT_RECIPE_FILTER;
 		maxTime = nextActive ? QUICK_AND_EASY_MAX_TIME : null;
 		if (filter === QUICK_AND_EASY_FILTER) filter = DEFAULT_RECIPE_FILTER;
+		if (nextActive) {
+			requestFilterTabScroll(QUICK_AND_EASY_FILTER);
+		} else {
+			clearFilterTabScroll();
+		}
 		announceRecipeFilter(false);
 	}
 	function togglePresetFilter(preset: RecipePresetFilter) {
@@ -1073,7 +1117,11 @@
 		selectedPresets = currentlyActive
 			? selectedPresets.filter((item) => item !== preset)
 			: toggleRecipePresetFilter(selectedPresets, preset);
-		lastActivePill = currentlyActive ? DEFAULT_RECIPE_FILTER : preset;
+		if (currentlyActive) {
+			clearFilterTabScroll();
+		} else {
+			requestFilterTabScroll(preset);
+		}
 		announceRecipeFilter(false);
 	}
 	function clearPantryFilter() {
@@ -1148,8 +1196,8 @@
 		}
 		page = next.view;
 		if (next.crossedViews) {
-			lastActivePill = DEFAULT_RECIPE_FILTER;
 			priorityPantryIds = [];
+			requestFilterTabScroll(DEFAULT_RECIPE_FILTER);
 		}
 		filter = next.state.filter;
 		query = next.state.query;
@@ -1228,41 +1276,39 @@
 	bindFilterTabsStrip({
 		getContainer: () => filterTabs,
 		getTargetKey: () => {
+			const currentContainer = filterTabs;
 			const currentPage = page;
-			const currentFilter = filter;
-			const currentPantry = isPantryFilterActive;
-			const currentQuick = isQuickAndEasyActive;
-			const currentPresets = selectedPresets;
-			const currentHidden = showHiddenRecipes;
-			const currentCookStatus = cookStatus;
-			const currentHideConflicts =
-				isRecipeBrowseView(currentPage) && hideConflictingRecipes && hasDietaryRestrictions;
-
-			const preferred = lastActivePill;
-			if (currentPage !== 'discover' && currentPage !== 'saved') return null;
-			const isKeyActive = (key: string) =>
-				key === 'hide-conflicts'
-					? currentHideConflicts
-					: key === 'hidden'
-						? currentHidden
-						: key === PANTRY_FILTER
-							? currentPantry
-							: key === QUICK_AND_EASY_FILTER
-								? currentQuick
-								: key === 'cooked'
-									? currentCookStatus === 'cooked'
-									: key === 'never-cooked'
-										? currentCookStatus === 'never-cooked'
-										: currentPresets.some((preset) => preset === key) || currentFilter === key;
-			if (preferred !== DEFAULT_RECIPE_FILTER && isKeyActive(preferred)) return preferred;
-			if (currentPantry) return PANTRY_FILTER;
-			if (currentQuick) return QUICK_AND_EASY_FILTER;
-			if (currentPresets.length > 0) return currentPresets[0]!;
-			if (currentFilter !== DEFAULT_RECIPE_FILTER) return currentFilter;
-			if (currentCookStatus !== 'all') return currentCookStatus;
-			if (currentHideConflicts) return 'hide-conflicts';
-			if (currentHidden) return 'hidden';
-			return DEFAULT_RECIPE_FILTER;
+			const request = filterTabsScrollRequest;
+			if (currentPage !== 'discover' && currentPage !== 'saved') {
+				lastFilterStripPage = currentPage;
+				lastFilterStripContainer = null;
+				return null;
+			}
+			if (!currentContainer) {
+				lastFilterStripContainer = null;
+				return null;
+			}
+			const viewChanged =
+				currentPage !== lastFilterStripPage || currentContainer !== lastFilterStripContainer;
+			lastFilterStripPage = currentPage;
+			lastFilterStripContainer = currentContainer;
+			if (viewChanged) {
+				return untrack(() =>
+					resolveActiveFilterTabKey({
+						preferred: lastActivePill,
+						filter,
+						pantryOnly: isPantryFilterActive,
+						quickAndEasy: isQuickAndEasyActive,
+						presets: selectedPresets,
+						cookStatus,
+						hideConflictingRecipes:
+							isRecipeBrowseView(currentPage) && hideConflictingRecipes && hasDietaryRestrictions,
+						showHiddenRecipes,
+						pantryFilterKey: PANTRY_FILTER
+					})
+				);
+			}
+			return request.nonce > 0 ? request.key : null;
 		},
 		datasetKey: 'filter',
 		syncOverflow: syncFilterOverflow,
@@ -3173,6 +3219,16 @@
 	});
 	let activeView: RecipeView = $derived(page === 'saved' ? 'saved' : 'discover');
 	let activeSort: RecipeSortMode = $derived(sortByView[activeView]);
+	let activeSecondaryFilterCount = $derived(
+		countActiveSecondaryRecipeFilters({
+			tags: selectedTags,
+			cuisine: selectedCuisine,
+			maxTime,
+			ratingFilter,
+			sort: activeSort,
+			view: activeView
+		})
+	);
 	let recipeCookHistory = $derived(buildRecipeCookHistoryIndex(kitchen.meals));
 
 	let nonFacetMatched = $derived.by(() => {
@@ -6738,8 +6794,7 @@
 			}
 			const nextStep = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 			const voiceNextStep = resolveVoicePostAuth(pendingVoiceContinuation);
-			const pendingImportStorage = safeBrowserStorage('sessionStorage');
-			const pendingImportClip = readSessionImportClip(pendingImportStorage);
+			clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 			if (nextStep === 'settings') {
 				await openSettings(true);
 			} else if (nextStep === 'resume') {
@@ -6752,14 +6807,10 @@
 				pendingVoiceContinuation = voiceNextStep.continuation;
 				resumeDialog = '';
 				restoreVoiceSurface(voiceNextStep.surface);
-			} else if (pendingImportClip) {
-				clearSessionImportClip(pendingImportStorage);
-				resumeDialog = '';
-				applyIncomingImportClip(pendingImportClip, { autoCapture: true });
 			} else if (resumeDialog) {
 				const target = resumeDialog;
 				resumeDialog = '';
-				if (target === 'import' && importSession.url.trim()) {
+				if (target === 'import' && hasResumableImportUrl(importSession)) {
 					openImport(undefined, { autoCapture: true });
 				} else {
 					openModal(target);
@@ -11506,7 +11557,7 @@
 		cookStatus = 'all';
 		pantryOnly = true;
 		pantryReadiness = 'any';
-		lastActivePill = PANTRY_FILTER;
+		requestFilterTabScroll(PANTRY_FILTER);
 		filter = DEFAULT_RECIPE_FILTER;
 		navigate('discover');
 	}
@@ -11528,7 +11579,7 @@
 		cookStatus = 'all';
 		pantryOnly = true;
 		pantryReadiness = 'any';
-		lastActivePill = PANTRY_FILTER;
+		requestFilterTabScroll(PANTRY_FILTER);
 		filter = DEFAULT_RECIPE_FILTER;
 		navigate('discover');
 	}
@@ -12789,6 +12840,14 @@
 		pendingAIContinuation = { kind: 'import' };
 		void openSettings('ai');
 	}
+	function hasResumableImportUrl(session: ImportSession): boolean {
+		if (session.url.trim()) return true;
+		if (session.photo) return false;
+		const trimmedText = session.text.trim();
+		if (!trimmedText || hasOnlyAttributedSourceUrl(trimmedText)) return false;
+		const extracted = extractRecipeUrlFromText(trimmedText);
+		return !extracted.hasUnsupportedScheme && extracted.urlCount === 1 && Boolean(extracted.url);
+	}
 	async function captureImport(
 		input: { url?: string; prompt: string; adjustments?: string; image?: string },
 		signal: AbortSignal
@@ -12907,6 +12966,7 @@
 							signal
 						);
 						if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+						clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 						return imported;
 					}
 					if (trimmedAdjustments) {
@@ -12958,7 +13018,7 @@
 			}
 		}
 		try {
-			return await ai(
+			const captured = await ai(
 				'capture',
 				{
 					...input,
@@ -12967,6 +13027,11 @@
 				signal,
 				continuation
 			);
+			if (captured) {
+				if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+				clearSessionImportClip(safeBrowserStorage('sessionStorage'));
+			}
+			return captured;
 		} catch (e) {
 			if (isAISetupRedirectError(e)) return null;
 			throw e;
@@ -12993,6 +13058,7 @@
 		invalidateImportSessionUndo(importSession);
 		importSession = applied.nextSession;
 		if (pendingAIContinuation?.kind === 'import') pendingAIContinuation = null;
+		clearSessionImportClip(safeBrowserStorage('sessionStorage'));
 		importFromSearch = false;
 		autoStartImport = false;
 		resumeDialog = '';
@@ -15034,8 +15100,13 @@
 										class={{ active: cookStatus === 'cooked' }}
 										pressed={cookStatus === 'cooked'}
 										onclick={() => {
-											lastActivePill = 'cooked';
-											cookStatus = cookStatus === 'cooked' ? 'all' : 'cooked';
+											const nextActive = cookStatus !== 'cooked';
+											cookStatus = nextActive ? 'cooked' : 'all';
+											if (nextActive) {
+												requestFilterTabScroll('cooked');
+											} else {
+												clearFilterTabScroll();
+											}
 											announceRecipeFilter(false);
 										}}>Cooked</ToggleButton
 									>
@@ -15044,8 +15115,13 @@
 										class={{ active: cookStatus === 'never-cooked' }}
 										pressed={cookStatus === 'never-cooked'}
 										onclick={() => {
-											lastActivePill = 'never-cooked';
-											cookStatus = cookStatus === 'never-cooked' ? 'all' : 'never-cooked';
+											const nextActive = cookStatus !== 'never-cooked';
+											cookStatus = nextActive ? 'never-cooked' : 'all';
+											if (nextActive) {
+												requestFilterTabScroll('never-cooked');
+											} else {
+												clearFilterTabScroll();
+											}
 											announceRecipeFilter(false);
 										}}>Never cooked</ToggleButton
 									>
@@ -15054,8 +15130,13 @@
 											class={{ active: hideConflictingRecipes }}
 											pressed={hideConflictingRecipes}
 											onclick={() => {
-												lastActivePill = 'hide-conflicts';
-												hideConflictingRecipes = !hideConflictingRecipes;
+												const nextActive = !hideConflictingRecipes;
+												hideConflictingRecipes = nextActive;
+												if (nextActive) {
+													requestFilterTabScroll('hide-conflicts');
+												} else {
+													clearFilterTabScroll();
+												}
 												announceRecipeFilter(false);
 											}}>Hide conflicts</ToggleButton
 										>{/if}
@@ -15064,112 +15145,147 @@
 										class={{ active: showHiddenRecipes }}
 										pressed={showHiddenRecipes}
 										onclick={() => {
-											lastActivePill = 'hidden';
-											showHiddenRecipes = !showHiddenRecipes;
+											const nextActive = !showHiddenRecipes;
+											showHiddenRecipes = nextActive;
+											if (nextActive) {
+												requestFilterTabScroll('hidden');
+											} else {
+												clearFilterTabScroll();
+											}
 											announceRecipeFilter(false);
 										}}>Hidden recipes</ToggleButton
 									>
 								</div>
 							</div>
 							<div class="recipe-toolbar-controls">
-								<div class="search-box" class:has-clear={query.length > 0}>
-									<Search size={17} aria-hidden="true" /><input
-										type="search"
-										aria-label="Search recipes"
-										placeholder="Search recipes"
-										bind:value={query}
-										oninput={() => announceRecipeFilter(true)}
-									/>{#if query}<button
-											type="button"
-											class="search-clear"
-											aria-label="Clear search"
-											use:focusHandoff={{ within: '.search-box', target: 'input' }}
-											onclick={() => {
-												query = '';
-												announceRecipeFilter(false);
-											}}><X size={16} aria-hidden="true" /></button
-										>{/if}
+								<div class="recipe-toolbar-search-row">
+									<div class="search-box" class:has-clear={query.length > 0}>
+										<Search size={17} aria-hidden="true" /><input
+											type="search"
+											aria-label="Search recipes"
+											placeholder="Search recipes"
+											bind:value={query}
+											oninput={() => announceRecipeFilter(true)}
+										/>{#if query}<button
+												type="button"
+												class="search-clear"
+												aria-label="Clear search"
+												use:focusHandoff={{ within: '.search-box', target: 'input' }}
+												onclick={() => {
+													query = '';
+													announceRecipeFilter(false);
+												}}><X size={16} aria-hidden="true" /></button
+											>{/if}
+									</div>
+									<DisclosureButton
+										class={{
+											'recipe-filters-toggle': true,
+											'has-active': activeSecondaryFilterCount > 0
+										}}
+										expanded={mobileFiltersOpen}
+										controls="recipe-filters-panel"
+										onclick={() => {
+											mobileFiltersOpen = !mobileFiltersOpen;
+										}}
+									>
+										<SlidersHorizontal size={16} aria-hidden="true" /><span>Filters</span
+										>{#if activeSecondaryFilterCount > 0}<span class="visually-hidden">{' '}</span
+											><span class="recipe-filters-badge"
+												>{activeSecondaryFilterCount}<span class="visually-hidden">{' active'}</span
+												></span
+											>{/if}<ChevronDown
+											size={16}
+											aria-hidden="true"
+											class="recipe-filters-chevron"
+										/>
+									</DisclosureButton>
 								</div>
-								<div class="recipe-facet-picker">
-									<SearchPicker
-										compact
-										queryMode
-										label="Filter by tag or cuisine"
-										placeholder="Tag or cuisine…"
-										emptyMessage="No matching tags or cuisines."
-										options={facetPickerOptions}
-										value={facetPickerValue}
-										fallback={facetPickerFallback}
-										onselect={selectFacetOption}
-									/>
-								</div>
-								{#if page === 'saved'}<div class="recipe-cookbook-picker">
+								<div
+									id="recipe-filters-panel"
+									class="recipe-toolbar-secondary"
+									class:open={mobileFiltersOpen}
+								>
+									<div class="recipe-facet-picker">
 										<SearchPicker
 											compact
-											icon="book"
-											selectedPrefix="Cookbooks: "
-											label="Cookbooks"
-											placeholder="Cookbooks"
-											emptyMessage={savedFilters.length
-												? 'No matching cookbooks.'
-												: 'No saved cookbooks yet. Filter recipes and click Save filter.'}
-											options={savedFilterPickerOptions}
-											value={activeSavedFilterId ?? ''}
-											fallback={activeSavedFilter?.name ?? ''}
-											onselect={handleSelectSavedFilter}
-											onremove={handleDeleteSavedFilter}
+											queryMode
+											label="Filter by tag or cuisine"
+											placeholder="Tag or cuisine…"
+											emptyMessage="No matching tags or cuisines."
+											options={facetPickerOptions}
+											value={facetPickerValue}
+											fallback={facetPickerFallback}
+											onselect={selectFacetOption}
 										/>
-									</div>{/if}
-								<div class="recipe-filter-select">
-									<label class="visually-hidden" for="recipe-max-time-select">Max time</label
-									><select
-										id="recipe-max-time-select"
-										aria-invalid="false"
-										value={maxTime === null ? '' : String(maxTime)}
-										onchange={(event) => {
-											const raw = event.currentTarget.value;
-											const parsed = Number(raw);
-											maxTime = raw && isRecipeMaxTimeOption(parsed) ? parsed : null;
-											if (filter === QUICK_AND_EASY_FILTER) filter = DEFAULT_RECIPE_FILTER;
-											announceRecipeFilter(false);
-										}}
-									>
-										<option value="">Max time: Any</option>
-										{#each RECIPE_MAX_TIME_OPTIONS as option (option.value)}<option
-												value={String(option.value)}>{option.label}</option
-											>{/each}
-									</select>
-								</div>
-								<div class="recipe-filter-select">
-									<label class="visually-hidden" for="recipe-rating-select">Rating</label><select
-										id="recipe-rating-select"
-										aria-invalid="false"
-										value={ratingFilter}
-										onchange={(event) => {
-											const raw = event.currentTarget.value;
-											ratingFilter = isRecipeRatingFilter(raw) ? raw : 'any';
-											announceRecipeFilter(false);
-										}}
-									>
-										{#each RECIPE_RATING_FILTER_OPTIONS as option (option.id)}<option
-												value={option.id}>{option.label}</option
-											>{/each}
-									</select>
-								</div>
-								<div class="recipe-sort-control">
-									<label for="recipe-sort-select">Sort</label><select
-										id="recipe-sort-select"
-										aria-invalid="false"
-										value={activeSort}
-										onchange={(event) => {
-											sortByView[activeView] = event.currentTarget.value as RecipeSortMode;
-											announceRecipeFilter(false);
-										}}
-									>
-										{#each RECIPE_SORT_OPTIONS as option (option.id)}<option value={option.id}
-												>{option.label}</option
-											>{/each}
-									</select>
+									</div>
+									{#if page === 'saved'}<div class="recipe-cookbook-picker">
+											<SearchPicker
+												compact
+												icon="book"
+												selectedPrefix="Cookbooks: "
+												label="Cookbooks"
+												placeholder="Cookbooks"
+												emptyMessage={savedFilters.length
+													? 'No matching cookbooks.'
+													: 'No saved cookbooks yet. Filter recipes and click Save filter.'}
+												options={savedFilterPickerOptions}
+												value={activeSavedFilterId ?? ''}
+												fallback={activeSavedFilter?.name ?? ''}
+												onselect={handleSelectSavedFilter}
+												onremove={handleDeleteSavedFilter}
+											/>
+										</div>{/if}
+									<div class="recipe-filter-select">
+										<label class="visually-hidden" for="recipe-max-time-select">Max time</label
+										><select
+											id="recipe-max-time-select"
+											aria-invalid="false"
+											value={maxTime === null ? '' : String(maxTime)}
+											onchange={(event) => {
+												const raw = event.currentTarget.value;
+												const parsed = Number(raw);
+												maxTime = raw && isRecipeMaxTimeOption(parsed) ? parsed : null;
+												if (filter === QUICK_AND_EASY_FILTER) filter = DEFAULT_RECIPE_FILTER;
+												announceRecipeFilter(false);
+											}}
+										>
+											<option value="">Max time: Any</option>
+											{#each RECIPE_MAX_TIME_OPTIONS as option (option.value)}<option
+													value={String(option.value)}>{option.label}</option
+												>{/each}
+										</select>
+									</div>
+									<div class="recipe-filter-select">
+										<label class="visually-hidden" for="recipe-rating-select">Rating</label><select
+											id="recipe-rating-select"
+											aria-invalid="false"
+											value={ratingFilter}
+											onchange={(event) => {
+												const raw = event.currentTarget.value;
+												ratingFilter = isRecipeRatingFilter(raw) ? raw : 'any';
+												announceRecipeFilter(false);
+											}}
+										>
+											{#each RECIPE_RATING_FILTER_OPTIONS as option (option.id)}<option
+													value={option.id}>{option.label}</option
+												>{/each}
+										</select>
+									</div>
+									<div class="recipe-sort-control">
+										<label for="recipe-sort-select">Sort</label><select
+											id="recipe-sort-select"
+											aria-invalid="false"
+											value={activeSort}
+											onchange={(event) => {
+												sortByView[activeView] = event.currentTarget.value as RecipeSortMode;
+												announceRecipeFilter(false);
+											}}
+										>
+											{#each RECIPE_SORT_OPTIONS as option (option.id)}<option value={option.id}
+													>{option.label}</option
+												>{/each}
+										</select>
+									</div>
 								</div>
 								<button
 									type="button"
