@@ -1075,7 +1075,7 @@ test('HTTP 401 session expiry during /api/auth, /api/state, and uploadStagedCove
 
 			// 1. /api/auth expiry (refreshAuth returns user: null) preserves queued cover + IndexedDB blob.
 			serverPresent.delete(coverA.id);
-			await putCachedCover(coverA.id, coverA.base64, { persist: true });
+			await putCachedCovers({ [coverA.id]: coverA.base64 }, { persist: true });
 			enqueueCoverUploadIds(harness.local.storage, signedInUser, [coverA.id]);
 			authExpired = true;
 			await harness.api.refreshAuth();
@@ -1096,7 +1096,7 @@ test('HTTP 401 session expiry during /api/auth, /api/state, and uploadStagedCove
 
 			// 2. /api/state 401 expiry preserves queued coverB + IndexedDB blob.
 			serverPresent.delete(coverB.id);
-			await putCachedCover(coverB.id, coverB.base64, { persist: true });
+			await putCachedCovers({ [coverB.id]: coverB.base64 }, { persist: true });
 			enqueueCoverUploadIds(harness.local.storage, signedInUser, [coverB.id]);
 			stateExpired = true;
 			harness.api.kitchen = {
