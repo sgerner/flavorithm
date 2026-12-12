@@ -53,14 +53,14 @@ test('manifest.webmanifest declares a GET share_target at / with title, text, an
 });
 
 test('parseIncomingImportParams normalizes all 5 share-target and bookmarklet payload shapes', () => {
-	// 1. Direct url + title
+	// 1. Direct url + title drops browser tab title when URL is present
 	assert.deepEqual(
 		parseIncomingImportParams(
 			new URLSearchParams('url=https%3A%2F%2Fexample.com%2Frecipe&title=Pasta')
 		),
 		{
 			url: 'https://example.com/recipe',
-			text: 'Pasta'
+			text: ''
 		}
 	);
 
@@ -75,14 +75,14 @@ test('parseIncomingImportParams normalizes all 5 share-target and bookmarklet pa
 		}
 	);
 
-	// 3. Mealie-compatible recipe_import_url
+	// 3. Mealie-compatible recipe_import_url drops title when URL is present
 	assert.deepEqual(
 		parseIncomingImportParams(
 			new URLSearchParams('recipe_import_url=https%3A%2F%2Fexample.com%2Fsoup&title=Tomato+Soup')
 		),
 		{
 			url: 'https://example.com/soup',
-			text: 'Tomato Soup'
+			text: ''
 		}
 	);
 
@@ -95,7 +95,7 @@ test('parseIncomingImportParams normalizes all 5 share-target and bookmarklet pa
 		}
 	);
 
-	// 5. Structured recipe text without URL parses locally without AI
+	// 5. Structured recipe text without URL parses locally without AI (including title-only/title+text shares)
 	const structuredText = [
 		'Garlic Butter Pasta',
 		'Ingredients:',
@@ -115,7 +115,35 @@ test('parseIncomingImportParams normalizes all 5 share-target and bookmarklet pa
 	assert.ok(localDraft);
 	assert.equal(localDraft.recipe.title, 'Garlic Butter Pasta');
 
-	// Deduplicates identical URL/title from OS share sheets
+	const parsedTitleAndText = parseIncomingImportParams(
+		new URLSearchParams({
+			title: 'Garlic Butter Pasta',
+			text: [
+				'Ingredients:',
+				'- 8 oz spaghetti',
+				'- 2 tbsp butter',
+				'Instructions:',
+				'1. Boil spaghetti and toss with butter.'
+			].join('\n')
+		})
+	);
+	assert.deepEqual(parsedTitleAndText, {
+		url: '',
+		text: [
+			'Garlic Butter Pasta',
+			'Ingredients:',
+			'- 8 oz spaghetti',
+			'- 2 tbsp butter',
+			'Instructions:',
+			'1. Boil spaghetti and toss with butter.'
+		].join('\n')
+	});
+	assert.deepEqual(parseIncomingImportParams(new URLSearchParams({ title: 'Grandma Chili' })), {
+		url: '',
+		text: 'Grandma Chili'
+	});
+
+	// Preserves explicit user notes from text alongside a URL while dropping separate title param
 	assert.deepEqual(
 		parseIncomingImportParams(
 			new URLSearchParams({
@@ -127,6 +155,19 @@ test('parseIncomingImportParams normalizes all 5 share-target and bookmarklet pa
 		{
 			url: 'https://example.com/chili',
 			text: 'Best Chili'
+		}
+	);
+	assert.deepEqual(
+		parseIncomingImportParams(
+			new URLSearchParams({
+				url: 'https://example.com/chili',
+				title: 'Browser Tab Title',
+				text: 'Double the garlic'
+			})
+		),
+		{
+			url: 'https://example.com/chili',
+			text: 'Double the garlic'
 		}
 	);
 
@@ -200,7 +241,8 @@ test('buildImportBookmarkletHref builds a safe origin-scoped clipper and rejects
 	assert.match(href, /^javascript:\(\(\)=>\{/);
 	assert.ok(href.includes('"https://kitchen.example.test/"'));
 	assert.ok(href.includes('u.searchParams.set("url",location.href)'));
-	assert.ok(href.includes('u.searchParams.set("title",document.title)'));
+	assert.ok(!href.includes('document.title'));
+	assert.ok(!href.includes('"title"'));
 	assert.ok(!href.includes('foo=bar'));
 
 	assert.equal(buildImportBookmarkletHref(''), '');
@@ -208,9 +250,9 @@ test('buildImportBookmarkletHref builds a safe origin-scoped clipper and rejects
 	assert.equal(buildImportBookmarkletHref('javascript:alert(1)'), '');
 	assert.equal(buildImportBookmarkletHref('data:text/html,hi'), '');
 
-	// Executing the bookmarklet opens a new tab without double-navigating the source tab
+	// Executing the bookmarklet opens a new tab with only url param without double-navigating the source tab
 	const expectedClipperTarget =
-		'https://kitchen.example.test/?url=https%3A%2F%2Frecipes.example.com%2Fpasta&title=Garlic+Pasta';
+		'https://kitchen.example.test/?url=https%3A%2F%2Frecipes.example.com%2Fpasta';
 	const scriptBody = href.slice('javascript:'.length);
 	const openedCalls: Array<{ url: string; target: string; args: unknown[] }> = [];
 	const assignedCalls: string[] = [];
@@ -282,7 +324,7 @@ test('sessionStorage import clip continuation and buildManagedLoginUrl preserve 
 	});
 	assert.equal(resolved.fromQuery, true);
 	assert.equal(resolved.hadQueryParams, true);
-	assert.deepEqual(resolved.clip, { url: 'https://example.com/recipe', text: 'Pasta' });
+	assert.deepEqual(resolved.clip, { url: 'https://example.com/recipe', text: '' });
 	assert.ok(sessionStorage.getItem(PENDING_IMPORT_CLIP_SESSION_KEY));
 
 	// Subsequent mount after query stripping reads from sessionStorage
@@ -292,7 +334,7 @@ test('sessionStorage import clip continuation and buildManagedLoginUrl preserve 
 	});
 	assert.equal(resumed.fromQuery, false);
 	assert.equal(resumed.hadQueryParams, false);
-	assert.deepEqual(resumed.clip, { url: 'https://example.com/recipe', text: 'Pasta' });
+	assert.deepEqual(resumed.clip, { url: 'https://example.com/recipe', text: '' });
 
 	clearSessionImportClip(sessionStorage);
 	assert.equal(readSessionImportClip(sessionStorage), null);
@@ -356,7 +398,10 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 			getBookmarkletCopied: () => bookmarkletCopied,
 			clearSource,
 			discardDraft,
-			confirmClose
+			requestClose,
+			confirmClose,
+			requestOpenSavedRecipe,
+			getConfirmingAction: () => confirmingAction
 		};`,
 		'src/lib/components/RecipeImport.svelte'
 	);
@@ -409,7 +454,10 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 				getBookmarkletCopied: () => boolean;
 				clearSource: () => void;
 				discardDraft: () => void;
+				requestClose: () => Promise<void>;
 				confirmClose: () => void;
+				requestOpenSavedRecipe: (recipeId: string) => Promise<void>;
+				getConfirmingAction: () => string | null;
 		  }
 		| undefined;
 
@@ -434,14 +482,14 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 		assert.equal(activeHook.getBookmarkletCopied(), true);
 		assert.match(activeHook.getBookmarkletStatus(), /Bookmarklet copied/);
 
-		// clearSource, discardDraft, and confirmClose clear any stored sessionStorage clip
-		for (const action of ['clearSource', 'discardDraft', 'confirmClose'] as const) {
+		// clearSource, discardDraft, requestClose (clean), and confirmClose clear any stored sessionStorage clip
+		for (const action of ['clearSource', 'discardDraft', 'requestClose', 'confirmClose'] as const) {
 			persistSessionImportClip(sessionStorage, {
 				url: 'https://example.com/shared-clip',
-				text: 'Shared clip'
+				text: ''
 			});
 			assert.ok(readSessionImportClip(sessionStorage));
-			activeHook[action]();
+			await activeHook[action]();
 			assert.equal(
 				readSessionImportClip(sessionStorage),
 				null,
@@ -449,14 +497,18 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 			);
 		}
 
-		// When onclearclip is supplied (as in +page.svelte), clearSource/discardDraft/confirmClose delegate to it
+		// When onclearclip is supplied (as in +page.svelte), clearSource/discardDraft/requestClose/confirmClose delegate to it
 		let onclearclipCalls = 0;
+		let closeCalls = 0;
 		const disposeWithCallback = svelteClient.effect_root(() => {
 			Component(null, {
 				session: emptyImportSession(),
 				capture: async () => null,
 				save: () => {},
 				dictate: () => {},
+				close: () => {
+					closeCalls += 1;
+				},
 				onclearclip: () => {
 					onclearclipCalls += 1;
 				}
@@ -466,10 +518,68 @@ test('RecipeImport.svelte cancels in-page bookmarklet navigation and copies book
 			const hookWithCallback = capturedSandbox.__recipeImportHook as NonNullable<typeof activeHook>;
 			hookWithCallback.clearSource();
 			hookWithCallback.discardDraft();
+			await hookWithCallback.requestClose();
 			hookWithCallback.confirmClose();
-			assert.equal(onclearclipCalls, 3);
+			assert.equal(onclearclipCalls, 4);
+			assert.equal(closeCalls, 2);
 		} finally {
 			disposeWithCallback();
+		}
+
+		// Clean clipped URL opens saved duplicate in one click without discard banner; typed notes still trigger discard banner
+		const openedSavedIds: string[] = [];
+		const cleanClipSession: ImportSession = {
+			...emptyImportSession(),
+			url: 'https://example.com/saved-pasta',
+			text: ''
+		};
+		const disposeCleanDuplicate = svelteClient.effect_root(() => {
+			Component(null, {
+				session: cleanClipSession,
+				capture: async () => null,
+				save: () => {},
+				dictate: () => {},
+				openSavedRecipe: (recipeId: string) => {
+					openedSavedIds.push(recipeId);
+				}
+			});
+		});
+		try {
+			const hookCleanDuplicate = capturedSandbox.__recipeImportHook as NonNullable<
+				typeof activeHook
+			>;
+			await hookCleanDuplicate.requestOpenSavedRecipe('saved-recipe-1');
+			assert.deepEqual(openedSavedIds, ['saved-recipe-1']);
+			assert.equal(hookCleanDuplicate.getConfirmingAction(), null);
+		} finally {
+			disposeCleanDuplicate();
+		}
+
+		const notedSession: ImportSession = {
+			...emptyImportSession(),
+			url: 'https://example.com/saved-pasta',
+			text: 'Add extra basil'
+		};
+		const disposeNotedDuplicate = svelteClient.effect_root(() => {
+			Component(null, {
+				session: notedSession,
+				capture: async () => null,
+				save: () => {},
+				dictate: () => {},
+				openSavedRecipe: (recipeId: string) => {
+					openedSavedIds.push(recipeId);
+				}
+			});
+		});
+		try {
+			const hookNotedDuplicate = capturedSandbox.__recipeImportHook as NonNullable<
+				typeof activeHook
+			>;
+			await hookNotedDuplicate.requestOpenSavedRecipe('saved-recipe-2');
+			assert.deepEqual(openedSavedIds, ['saved-recipe-1']);
+			assert.equal(hookNotedDuplicate.getConfirmingAction(), 'open-saved');
+		} finally {
+			disposeNotedDuplicate();
 		}
 	} finally {
 		dispose();
@@ -492,6 +602,9 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 			captureImport,
 			authenticate,
 			logout,
+			closeDialog,
+			openSavedRecipe,
+			getFirstRecipeId: () => kitchen.recipes[0]?.id ?? null,
 			applyIncomingImportClip,
 			triggerUndo: () => statusStore.state.toast?.undo?.()
 		};`,
@@ -501,12 +614,13 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 
 	const mountPage = (options: {
 		href: string;
-		authMode: 'local' | 'oidc';
+		authMode: 'local' | 'oidc' | 'proxy';
 		sessionStorage: ReturnType<typeof makeMemoryStorage>;
 		fetchImpl: (url: string, init?: RequestInit) => Promise<Response>;
 	}) => {
 		const replacedUrls: string[] = [];
 		const assignedUrls: string[] = [];
+		let reloadCalls = 0;
 		let onMountCb: (() => void) | null = null;
 		let capturedSandbox: Record<string, unknown> = {};
 
@@ -516,7 +630,9 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 				href: options.href,
 				origin: new URL(options.href).origin,
 				assign: (url: string) => assignedUrls.push(url),
-				reload: () => {}
+				reload: () => {
+					reloadCalls += 1;
+				}
 			},
 			history: {
 				replaceState: (_state: unknown, _title: string, url: string) => {
@@ -605,6 +721,12 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 			) => Promise<unknown>;
 			authenticate: () => Promise<void>;
 			logout: () => Promise<void>;
+			closeDialog: () => void;
+			openSavedRecipe: (
+				recipeId: string,
+				options?: { returnToSearch?: boolean; resetImportSession?: boolean }
+			) => void;
+			getFirstRecipeId: () => string | null;
 			applyIncomingImportClip: (clip: { url: string; text: string }) => void;
 			triggerUndo: () => void;
 		};
@@ -612,7 +734,7 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 		assert.ok(onMountCb);
 		assert.ok(api);
 		(onMountCb as () => void)();
-		return { api, replacedUrls, assignedUrls, dispose };
+		return { api, replacedUrls, assignedUrls, getReloadCalls: () => reloadCalls, dispose };
 	};
 
 	const flushAsync = async () => {
@@ -682,29 +804,28 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 	await flushAsync();
 	assert.equal(guestMount.api.getModal(), 'import');
 	assert.equal(guestMount.api.getImportSession().url, 'https://example.com/recipe');
-	assert.equal(guestMount.api.getImportSession().text, 'Pasta');
+	assert.equal(guestMount.api.getImportSession().text, '');
 	assert.equal(guestMount.api.getAutoStartImport(), true);
+	// Local guest hydration clears sessionStorage immediately after loading clip into importSession
+	assert.equal(readSessionImportClip(guestSessionStorage), null);
 
-	// Guest captureImport prompts auth and preserves clip in sessionStorage
+	// Guest captureImport prompts local auth without re-persisting clip to sessionStorage
 	const captureResult = await guestMount.api.captureImport(
-		{ url: 'https://example.com/recipe', prompt: 'Pasta' },
+		{ url: 'https://example.com/recipe', prompt: '' },
 		new AbortController().signal
 	);
 	assert.equal(captureResult, null);
 	assert.equal(guestMount.api.getModal(), 'auth');
-	assert.deepEqual(readSessionImportClip(guestSessionStorage), {
-		url: 'https://example.com/recipe',
-		text: 'Pasta'
-	});
+	assert.equal(readSessionImportClip(guestSessionStorage), null);
 
-	// Completing local sign-in resumes import modal with autoStartImport = true and clears sessionStorage
+	// Completing local sign-in resumes import modal with autoStartImport = true from in-memory importSession
 	guestMount.api.setCredentials('alex@example.test', 'correct-horse-battery');
 	await guestMount.api.authenticate();
 	await flushAsync();
 	assert.equal(guestMount.api.getModal(), 'import');
 	assert.equal(guestMount.api.getAutoStartImport(), true);
 	assert.equal(guestMount.api.getImportSession().url, 'https://example.com/recipe');
-	assert.equal(guestMount.api.getImportSession().text, 'Pasta');
+	assert.equal(guestMount.api.getImportSession().text, '');
 	assert.equal(readSessionImportClip(guestSessionStorage), null);
 
 	// Replacing an unsaved import session preserves toast undo
@@ -715,7 +836,16 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 	assert.equal(guestMount.api.getImportSession().url, 'https://example.com/chili');
 	guestMount.api.triggerUndo();
 	assert.equal(guestMount.api.getImportSession().url, 'https://example.com/recipe');
-	assert.equal(guestMount.api.getImportSession().text, 'Pasta');
+	assert.equal(guestMount.api.getImportSession().text, '');
+
+	// Closing import dialog or opening a saved duplicate clears any pending sessionStorage clip
+	persistSessionImportClip(guestSessionStorage, {
+		url: 'https://example.com/stale-import',
+		text: ''
+	});
+	guestMount.api.closeDialog();
+	assert.equal(guestMount.api.getModal(), '');
+	assert.equal(readSessionImportClip(guestSessionStorage), null);
 
 	// Explicit logout clears any pending sessionStorage clip
 	persistSessionImportClip(guestSessionStorage, {
@@ -724,6 +854,62 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 	});
 	await guestMount.api.logout();
 	assert.equal(readSessionImportClip(guestSessionStorage), null);
+
+	// Scenario A2: Guest clips URL, dismisses auth modal, and reloads -> no modal reopens
+	const dismissedGuestStorage = makeMemoryStorage();
+	const guestFetch = async () =>
+		new Response(JSON.stringify({ authMode: 'local', user: null, capabilities: {} }), {
+			status: 200,
+			headers: { 'Content-Type': 'application/json' }
+		});
+	const dismissedFirstMount = mountPage({
+		href: 'https://kitchen.example.test/?url=https%3A%2F%2Fexample.com%2Fguest-loop&title=Loop+Title',
+		authMode: 'local',
+		sessionStorage: dismissedGuestStorage,
+		fetchImpl: guestFetch
+	});
+	await flushAsync();
+	assert.equal(dismissedFirstMount.api.getModal(), 'import');
+	assert.equal(readSessionImportClip(dismissedGuestStorage), null);
+	await dismissedFirstMount.api.captureImport(
+		{ url: 'https://example.com/guest-loop', prompt: '' },
+		new AbortController().signal
+	);
+	assert.equal(dismissedFirstMount.api.getModal(), 'auth');
+	// Even if a stale clip somehow existed, dismissing auth clears it
+	persistSessionImportClip(dismissedGuestStorage, {
+		url: 'https://example.com/guest-loop',
+		text: ''
+	});
+	dismissedFirstMount.api.closeDialog();
+	assert.equal(dismissedFirstMount.api.getModal(), 'import');
+	assert.equal(readSessionImportClip(dismissedGuestStorage), null);
+	dismissedFirstMount.api.closeDialog();
+	assert.equal(dismissedFirstMount.api.getModal(), '');
+	assert.equal(readSessionImportClip(dismissedGuestStorage), null);
+
+	// Opening a saved duplicate with resetImportSession also clears any pending sessionStorage clip
+	const firstRecipeId = dismissedFirstMount.api.getFirstRecipeId();
+	assert.ok(firstRecipeId);
+	persistSessionImportClip(dismissedGuestStorage, {
+		url: 'https://example.com/guest-loop',
+		text: ''
+	});
+	dismissedFirstMount.api.openSavedRecipe(firstRecipeId, { resetImportSession: true });
+	assert.equal(readSessionImportClip(dismissedGuestStorage), null);
+	dismissedFirstMount.dispose();
+
+	// Reloading after auth dismissal opens normal guest workspace without reopening import or auth
+	const dismissedReloadMount = mountPage({
+		href: 'https://kitchen.example.test/',
+		authMode: 'local',
+		sessionStorage: dismissedGuestStorage,
+		fetchImpl: guestFetch
+	});
+	await flushAsync();
+	assert.equal(dismissedReloadMount.api.getModal(), '');
+	assert.equal(readSessionImportClip(dismissedGuestStorage), null);
+	dismissedReloadMount.dispose();
 
 	// Scenario B: OIDC unauthenticated mount preserves sessionStorage clip across clearManagedIdentity + redirect, then resumes on return
 	const oidcSessionStorage = makeMemoryStorage();
@@ -748,7 +934,7 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 	assert.deepEqual(oidcFirstMount.assignedUrls, ['/auth/login']);
 	assert.deepEqual(readSessionImportClip(oidcSessionStorage), {
 		url: 'https://example.com/oidc-pasta',
-		text: 'OIDC Pasta'
+		text: ''
 	});
 
 	// Return from OIDC callback with authenticated user resumes import and clears sessionStorage
@@ -797,8 +983,37 @@ test('+page.svelte strips incoming share params, preserves pending clip across g
 	assert.equal(oidcSecondMount.api.getModal(), 'import');
 	assert.equal(oidcSecondMount.api.getAutoStartImport(), true);
 	assert.equal(oidcSecondMount.api.getImportSession().url, 'https://example.com/oidc-pasta');
-	assert.equal(oidcSecondMount.api.getImportSession().text, 'OIDC Pasta');
+	assert.equal(oidcSecondMount.api.getImportSession().text, '');
 	assert.equal(readSessionImportClip(oidcSessionStorage), null);
+
+	// Scenario C: Proxy unauthenticated captureImport persists clip before reloading
+	const proxySessionStorage = makeMemoryStorage();
+	const proxyMount = mountPage({
+		href: 'https://kitchen.example.test/',
+		authMode: 'proxy',
+		sessionStorage: proxySessionStorage,
+		fetchImpl: async () =>
+			new Response(
+				JSON.stringify({
+					authMode: 'proxy',
+					user: null,
+					capabilities: {}
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			)
+	});
+	await flushAsync();
+	const reloadsBeforeCapture = proxyMount.getReloadCalls();
+	await proxyMount.api.captureImport(
+		{ url: 'https://example.com/proxy-soup', prompt: '' },
+		new AbortController().signal
+	);
+	assert.equal(proxyMount.getReloadCalls(), reloadsBeforeCapture + 1);
+	assert.deepEqual(readSessionImportClip(proxySessionStorage), {
+		url: 'https://example.com/proxy-soup',
+		text: ''
+	});
+	proxyMount.dispose();
 	guestMount.dispose();
 	oidcFirstMount.dispose();
 	oidcSecondMount.dispose();

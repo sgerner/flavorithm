@@ -3,8 +3,13 @@ import assert from 'node:assert/strict';
 import { createKitchenSync } from '../src/lib/client-sync.ts';
 import { createInitialState, createNewUserState, defaultPreferences } from '../src/lib/data.ts';
 import { buildShoppingList } from '../src/lib/domain.ts';
-import { writePendingJournal } from '../src/lib/offline-sync.ts';
 import {
+	enqueueCoverUploadIds,
+	readPendingJournal,
+	writePendingJournal
+} from '../src/lib/offline-sync.ts';
+import {
+	classifyLocalStartupAuthFailure,
 	clearGuestData,
 	clearGuestKitchen,
 	HOUSEHOLD_LOCKED_EDIT_MESSAGE,
@@ -226,6 +231,58 @@ test('restoreExpiredSessionAccount only restores cached accounts that have unsyn
 		writerId: 'tab-1',
 		writeId: 'w-1'
 	});
+	assert.deepEqual(restoreExpiredSessionAccount(storage), user);
+});
+
+test('classifyLocalStartupAuthFailure treats only confirmed HTTP 401 errors as session expiry', () => {
+	assert.equal(
+		classifyLocalStartupAuthFailure(Object.assign(new Error('Session expired'), { status: 401 })),
+		'session_expired'
+	);
+	assert.equal(classifyLocalStartupAuthFailure({ status: 401 }), 'session_expired');
+
+	// Offline/network errors and non-401 HTTP failures recover the cached local account unlocked.
+	assert.equal(classifyLocalStartupAuthFailure(new TypeError('Failed to fetch')), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure(new Error('Network offline')), 'recover_cached');
+	assert.equal(
+		classifyLocalStartupAuthFailure(Object.assign(new Error('Bad Gateway'), { status: 502 })),
+		'recover_cached'
+	);
+	assert.equal(
+		classifyLocalStartupAuthFailure(
+			Object.assign(new Error('Service Unavailable'), { status: 503 })
+		),
+		'recover_cached'
+	);
+	assert.equal(
+		classifyLocalStartupAuthFailure(Object.assign(new Error('Too Many Requests'), { status: 429 })),
+		'recover_cached'
+	);
+	assert.equal(
+		classifyLocalStartupAuthFailure(Object.assign(new Error('Forbidden'), { status: 403 })),
+		'recover_cached'
+	);
+	assert.equal(classifyLocalStartupAuthFailure({ status: 0 }), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure({ status: '401' }), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure(null), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure(undefined), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure('401'), 'recover_cached');
+	assert.equal(classifyLocalStartupAuthFailure([401]), 'recover_cached');
+});
+
+test('restoreExpiredSessionAccount restores cached account when pending journal is empty and cover upload queue has queued IDs', () => {
+	const user: User = {
+		id: 'user-cover-only',
+		householdId: 'home-cover-only',
+		name: 'Ada',
+		email: 'ada-covers@example.test'
+	};
+	const values = new Map<string, string>([['flavorithm-last-account', JSON.stringify(user)]]);
+	const storage = memoryStorage(values);
+	assert.equal(restoreExpiredSessionAccount(storage), null);
+
+	enqueueCoverUploadIds(storage, user, ['a'.repeat(64)]);
+	assert.equal(readPendingJournal(storage, user).records.length, 0);
 	assert.deepEqual(restoreExpiredSessionAccount(storage), user);
 });
 

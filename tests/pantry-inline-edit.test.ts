@@ -115,7 +115,7 @@ type PantryTestApi = {
 	handlePantryInputKeydown: (event: KeyboardEvent) => void;
 };
 
-function createPantryHarness() {
+function createPantryHarness(workflowsOverride?: typeof workflowsMod) {
 	let api!: PantryTestApi;
 	const focusedSelectors: string[] = [];
 
@@ -123,6 +123,7 @@ function createPantryHarness() {
 		allowlist: createPageModulePreset({
 			svelte,
 			'svelte/animate': svelteAnimate,
+			...(workflowsOverride ? { '#lib/kitchen-workflows.ts': workflowsOverride } : {}),
 			'#lib/motion.ts': {
 				...defaultMotionStub,
 				prefersReducedMotion: () => true
@@ -1005,4 +1006,201 @@ test('stepping or toggling an expired pantry item to zero removes it from expire
 	} finally {
 		harness.dispose();
 	}
+});
+
+test('pantry stepper and stock toggle run a single grouping pass when grouped by category', async () => {
+	let groupCalls = 0;
+	let sortCalls = 0;
+	const instrumentedWorkflows: typeof workflowsMod = {
+		...workflowsMod,
+		groupPantryByCategory(pantry) {
+			groupCalls += 1;
+			return workflowsMod.groupPantryByCategory(pantry);
+		},
+		sortPantryItems(pantry, sort) {
+			sortCalls += 1;
+			return workflowsMod.sortPantryItems(pantry, sort);
+		}
+	};
+
+	const harness = createPantryHarness(instrumentedWorkflows);
+	try {
+		const { api } = harness;
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [
+				{ id: 'p-rice', name: 'Arborio rice', quantity: 2, unit: 'cups', category: 'Grains' },
+				{ id: 'p-milk', name: 'Almond milk', quantity: 1, unit: 'carton', category: 'Dairy' },
+				{ id: 'p-basil', name: 'Basil', quantity: 1, unit: 'bunch', category: 'Produce' }
+			]
+		};
+		api.page = 'pantry';
+		// Prime initial derived state before measuring stepper updates
+		void api.pantryCategories;
+		await api.adjustPantryQuantity(api.kitchen.pantry[0]!, 0.5);
+
+		groupCalls = 0;
+		sortCalls = 0;
+		await api.adjustPantryQuantity(api.kitchen.pantry[0]!, -0.5);
+		assert.equal(groupCalls, 1, 'expected a single groupPantryByCategory pass per stepper tap');
+		assert.equal(
+			sortCalls,
+			0,
+			'expected visiblePantry to flatten groupedPantry without re-sorting'
+		);
+
+		groupCalls = 0;
+		sortCalls = 0;
+		await api.togglePantryStock(api.kitchen.pantry[0]!);
+		assert.equal(groupCalls, 1, 'expected a single groupPantryByCategory pass per stock toggle');
+		assert.equal(sortCalls, 0, 'expected stock toggle not to invoke sortPantryItems when grouped');
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('PantryView reuses parent-provided derivations without re-sorting and preserves standalone SSR fallback parity', () => {
+	let filterCalls = 0;
+	let groupCalls = 0;
+	let sortCalls = 0;
+	let listCategoryCalls = 0;
+	const instrumentedWorkflows: typeof workflowsMod = {
+		...workflowsMod,
+		filterPantryItems(pantry, filters, now) {
+			filterCalls += 1;
+			return workflowsMod.filterPantryItems(pantry, filters, now);
+		},
+		groupPantryByCategory(pantry) {
+			groupCalls += 1;
+			return workflowsMod.groupPantryByCategory(pantry);
+		},
+		sortPantryItems(pantry, sort) {
+			sortCalls += 1;
+			return workflowsMod.sortPantryItems(pantry, sort);
+		},
+		listPantryCategories(pantry, activeCategory) {
+			listCategoryCalls += 1;
+			return workflowsMod.listPantryCategories(pantry, activeCategory);
+		}
+	};
+
+	const ToggleButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ToggleButton.svelte'),
+			'src/lib/components/ToggleButton.svelte'
+		),
+		{ '#lib/focus.ts': focusMod },
+		{},
+		'ToggleButton.svelte'
+	);
+	const DisclosureButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/DisclosureButton.svelte'),
+			'src/lib/components/DisclosureButton.svelte'
+		),
+		{},
+		{},
+		'DisclosureButton.svelte'
+	);
+	const PantryViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/PantryView.svelte'),
+			'src/lib/components/PantryView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/kitchen-workflows.ts': instrumentedWorkflows,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/recipe-collection.ts': recipeCollectionMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer),
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer)
+		},
+		{},
+		'PantryView.svelte'
+	);
+
+	const now = new Date(2026, 11, 8, 12);
+	const pantry: AppState['pantry'] = [
+		{ id: 'p-rice', name: 'Jasmine rice', quantity: 2, unit: 'cups', category: 'Grains' },
+		{ id: 'p-milk', name: 'Almond milk', quantity: 1, unit: 'carton', category: 'Dairy & eggs' },
+		{ id: 'p-yogurt', name: 'Greek yogurt', quantity: 1, unit: 'tub', category: 'Dairy & eggs' },
+		{ id: 'p-basil', name: 'Basil', quantity: 1, unit: 'bunch', category: 'Produce' }
+	];
+	const baseProps = {
+		pantry,
+		pantrySort: 'category' as const,
+		now,
+		hasSampleRecords: false,
+		scanBusy: false,
+		busy: false,
+		voiceBusy: false,
+		commitInlineEdits: () => {},
+		onAddIngredients: () => {},
+		onRestock: () => {},
+		onFreshKitchen: () => {},
+		onScanClick: () => {},
+		onDictate: () => {},
+		onUseFirst: () => {},
+		onCookFromPantry: () => {}
+	};
+
+	// 1. Standalone grouped render (pantrySort = 'category', pantryCategory = 'all'):
+	// runs at most one groupPantryByCategory pass and zero sortPantryItems passes.
+	const standaloneGroupedBody = render(PantryViewServer, {
+		props: { ...baseProps, pantryCategory: 'all' }
+	}).body;
+	assert.equal(filterCalls, 1);
+	assert.equal(groupCalls, 1);
+	assert.equal(sortCalls, 0);
+	assert.equal(listCategoryCalls, 1);
+
+	// 2. Parent-provided grouped render produces identical HTML with zero redundant passes.
+	const preFiltered = workflowsMod.filterPantryItems(pantry, { category: 'all' }, now);
+	const preGrouped = workflowsMod.groupPantryByCategory(preFiltered);
+	const preVisible = preGrouped.flatMap((group) => group.items);
+	const preCategories = workflowsMod.listPantryCategories(pantry, 'all');
+	filterCalls = 0;
+	groupCalls = 0;
+	sortCalls = 0;
+	listCategoryCalls = 0;
+	const sharedGroupedBody = render(PantryViewServer, {
+		props: {
+			...baseProps,
+			pantryCategory: 'all',
+			filteredPantry: preFiltered,
+			groupedPantry: preGrouped,
+			visiblePantry: preVisible,
+			pantryCategories: preCategories
+		}
+	}).body;
+	assert.equal(filterCalls, 0);
+	assert.equal(groupCalls, 0);
+	assert.equal(sortCalls, 0);
+	assert.equal(listCategoryCalls, 0);
+	assert.equal(sharedGroupedBody, standaloneGroupedBody);
+
+	// 3. Category-filtered edge case (pantrySort = 'category', pantryCategory != 'all'):
+	// shouldGroupPantry is false and visiblePantry still sorts via sortPantryItems.
+	filterCalls = 0;
+	groupCalls = 0;
+	sortCalls = 0;
+	listCategoryCalls = 0;
+	const standaloneFilteredBody = render(PantryViewServer, {
+		props: { ...baseProps, pantryCategory: 'dairy & eggs' }
+	}).body;
+	assert.equal(filterCalls, 1);
+	assert.equal(groupCalls, 0);
+	assert.equal(sortCalls, 1);
+	assert.ok(
+		standaloneFilteredBody.indexOf('Almond milk') < standaloneFilteredBody.indexOf('Greek yogurt'),
+		'expected filtered category items to stay sorted alphabetically'
+	);
 });
