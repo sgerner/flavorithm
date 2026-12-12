@@ -784,6 +784,14 @@ main {
 	color: var(--ink);
 	border: 1px solid var(--control-border);
 }
+.recipe-random-button {
+	min-height: 44px;
+	padding: 8px 14px;
+	background: var(--surface);
+	color: var(--ink);
+	white-space: nowrap;
+	flex: 0 0 auto;
+}
 .active-recipe-filters {
 	display: flex;
 	flex-wrap: wrap;
@@ -2222,6 +2230,16 @@ textarea[aria-invalid='true'] {
 }
 .picker-note-form + .pick-list {
 	margin-top: 14px;
+}
+.picker-random-action {
+	width: 100%;
+	min-height: 44px;
+	margin-top: 12px;
+	background: var(--surface);
+	color: var(--ink);
+}
+.picker-random-action + .pick-list {
+	margin-top: 12px;
 }
 .picker-note-action {
 	display: flex;
@@ -4622,7 +4640,8 @@ textarea[aria-invalid='true'] {
 
 	.recipe-facet-picker,
 	.recipe-filter-select,
-	.recipe-sort-control {
+	.recipe-sort-control,
+	.recipe-random-button {
 		width: 100%;
 	}
 

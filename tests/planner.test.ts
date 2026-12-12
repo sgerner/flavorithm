@@ -138,6 +138,8 @@ function injectPlannerHook(svelteSource: string): string {
 		mealSlotKey,
 		formatCompletedDate,
 		openRecipeDetail,
+		pickRandomVisibleRecipe,
+		get lastRandomRecipeId() { return lastRandomRecipeId; },
 		openShoppingAttributionRecipe,
 		restorePinnedButlerRecipe,
 		adoptKitchen,
@@ -154,6 +156,7 @@ function injectPlannerHook(svelteSource: string): string {
 		get pickerQuery() { return pickerQuery; },
 		set pickerQuery(value: string) { pickerQuery = value; },
 		addPickerNote,
+		pickRandomPlannerRecipe,
 		choosePickedRecipe,
 		planRecipe,
 		addMeal,
@@ -641,6 +644,8 @@ type PlannerHarnessApi = {
 		tab?: 'recipe' | 'nutrition',
 		mealId?: string | null
 	) => void;
+	pickRandomVisibleRecipe: () => void;
+	readonly lastRandomRecipeId: string | null;
 	openShoppingAttributionRecipe: (dish: workflowsMod.ShoppingDishLink) => void;
 	restorePinnedButlerRecipe: () => void;
 	adoptKitchen: (state: AppState) => void;
@@ -658,6 +663,7 @@ type PlannerHarnessApi = {
 	openRecipePicker: (slotTarget?: { date: string; slot: string }) => void;
 	pickerQuery: string;
 	addPickerNote: (event?: SubmitEvent) => Promise<void>;
+	pickRandomPlannerRecipe: () => void;
 	choosePickedRecipe: (recipe: Recipe) => void;
 	planRecipe: (recipe: Recipe, servings?: number, initialDate?: string) => void;
 	addMeal: (event?: SubmitEvent) => Promise<void>;
@@ -12904,4 +12910,108 @@ test('reusable menus capture visible week, apply with keep/replace/guards, and u
 	if (capacityResult.ok) return;
 	assert.equal(capacityResult.reason, 'capacity');
 	assert.equal(capacityResult.error, plannerMod.MEAL_STORAGE_LIMIT_MESSAGE);
+});
+
+test('toolbar and planner random recipe pickers cycle selections, guard empty lists, and preserve choosePickedRecipe undo and validation', () => {
+	// 1. SSR renders the toolbar Pick random button (enabled when recipes exist, disabled when empty).
+	const { html: withRecipesHtml } = renderPlannerHtml((api) => {
+		api.page = 'discover';
+	});
+	assert.match(withRecipesHtml, /class="secondary recipe-random-button"[^>]*>.*Pick random/s);
+	assert.doesNotMatch(withRecipesHtml, /class="secondary recipe-random-button"[^>]*disabled=/);
+
+	const { html: emptyRecipesHtml } = renderPlannerHtml((api) => {
+		api.page = 'discover';
+		api.kitchen = { ...dataMod.createNewUserState(), recipes: [], meals: [] };
+	});
+	assert.match(emptyRecipesHtml, /class="secondary recipe-random-button"[^>]*disabled=""/);
+
+	// 2. SSR renders Pick random recipe in pickRecipe modal only on recipes tab when rankedPickerRecipes is non-empty.
+	const { html: pickerWithRecipesHtml } = renderPlannerHtml((api) => {
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [makeRecipe('r-a', 'Pasta Primavera'), makeRecipe('r-b', 'Lemon Soup')],
+			meals: []
+		};
+		api.openRecipePicker({ date: '2026-12-15', slot: 'Dinner' });
+	});
+	assert.match(
+		pickerWithRecipesHtml,
+		/class="secondary picker-random-action"[^>]*>.*Pick random recipe/s
+	);
+
+	const { html: pickerEmptyHtml } = renderPlannerHtml((api) => {
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			recipes: [makeRecipe('r-a', 'Pasta Primavera')],
+			meals: []
+		};
+		api.openRecipePicker({ date: '2026-12-15', slot: 'Dinner' });
+		api.pickerQuery = 'nonexistent-query-xyz';
+	});
+	assert.doesNotMatch(pickerEmptyHtml, /picker-random-action/);
+
+	// 3. Reactive toolbar and planner random pickers handle cycling, empty guards, and undo via choosePickedRecipe.
+	const harness = createReactivePlanner();
+	try {
+		const { api } = harness;
+		const r1 = makeRecipe('r-rand-1', 'Garlic Noodles');
+		const r2 = makeRecipe('r-rand-2', 'Roasted Squash');
+		const tomorrowDate = new Date();
+		tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+		const tomorrowKey = api.dateKey(tomorrowDate);
+		const yesterdayDate = new Date();
+		yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+		const yesterdayKey = api.dateKey(yesterdayDate);
+
+		// Empty recipes -> toolbar random pick is a no-op.
+		api.kitchen = { ...dataMod.createNewUserState(), recipes: [], meals: [] };
+		api.pickRandomVisibleRecipe();
+		assert.equal(api.selectedId, null);
+
+		// Two recipes -> repeat toolbar clicks cycle to the other recipe.
+		api.kitchen = { ...dataMod.createNewUserState(), recipes: [r1, r2], meals: [] };
+		api.pickRandomVisibleRecipe();
+		const firstPicked = api.selectedId;
+		assert.ok(firstPicked === r1.id || firstPicked === r2.id);
+		assert.equal(api.lastRandomRecipeId, firstPicked);
+
+		api.pickRandomVisibleRecipe();
+		const secondPicked = api.selectedId;
+		assert.ok(secondPicked === r1.id || secondPicked === r2.id);
+		assert.notEqual(secondPicked, firstPicked);
+
+		// Planner empty-list guard when pickerQuery matches nothing.
+		api.openRecipePicker({ date: tomorrowKey, slot: 'Dinner' });
+		api.pickerQuery = 'definitely-no-match';
+		assert.equal(api.rankedPickerRecipes.length, 0);
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.modal, 'pickRecipe');
+
+		// Planner random pick schedules a matching recipe through choosePickedRecipe and supports Undo.
+		api.pickerQuery = '';
+		assert.equal(api.rankedPickerRecipes.length, 2);
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.kitchen.meals.length, 1);
+		assert.equal(api.modal, '');
+		const scheduledMeal = api.kitchen.meals[0]!;
+		assert.ok(scheduledMeal.recipeId === r1.id || scheduledMeal.recipeId === r2.id);
+		assert.equal(scheduledMeal.date, tomorrowKey);
+		assert.equal(scheduledMeal.slot, 'Dinner');
+		assert.equal(typeof api.toastUndo, 'function');
+
+		// Undo removes the randomly scheduled meal.
+		api.toastUndo?.();
+		assert.equal(api.kitchen.meals.length, 0);
+
+		// Past-date validation in choosePickedRecipe still blocks random planner selection.
+		api.openRecipePicker({ date: yesterdayKey, slot: 'Lunch' });
+		api.pickRandomPlannerRecipe();
+		assert.equal(api.kitchen.meals.length, 0);
+		assert.equal(api.modal, 'pickRecipe');
+		assert.equal(api.toast, 'Choose today or a later date for this meal.');
+	} finally {
+		harness.dispose();
+	}
 });
