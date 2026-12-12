@@ -3122,8 +3122,13 @@ test('registration cleanup strips untouched sample items, validates schemas, and
 	const fractionalMealState = createInitialState();
 	fractionalMealState.meals[0].servings = 1.5;
 	fractionalMealState.meals[0].leftoverServings = 0;
-	assert.equal(stateSchemaMod.isKitchenState(fractionalMealState), false);
-	assert.equal(validateAppState(fractionalMealState), null);
+	assert.equal(stateSchemaMod.isKitchenState(fractionalMealState), true);
+	assert.ok(validateAppState(fractionalMealState));
+	const tooLowMealState = createInitialState();
+	tooLowMealState.meals[0].servings = 0.1;
+	tooLowMealState.meals[0].leftoverServings = 0;
+	assert.equal(stateSchemaMod.isKitchenState(tooLowMealState), false);
+	assert.equal(validateAppState(tooLowMealState), null);
 	assert.equal(
 		ButlerCommandSchema.safeParse({
 			type: 'meal.upsert',
