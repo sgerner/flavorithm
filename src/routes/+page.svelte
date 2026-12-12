@@ -71,7 +71,8 @@
 		focusFirstMatching,
 		focusHandoff,
 		focusTrap,
-		hasLostFocus
+		hasLostFocus,
+		isFocusableElement
 	} from '#lib/focus.ts';
 	import {
 		classifyAuthServerError,
@@ -3481,7 +3482,16 @@
 		batchTagDraftStates = {};
 		batchCustomAddedTags = [];
 		if (restoreFocus) {
-			void tick().then(() => selectRecipesButton?.focus({ preventScroll: true }));
+			void tick().then(() => {
+				if (isFocusableElement(selectRecipesButton)) {
+					selectRecipesButton.focus({ preventScroll: true });
+					return;
+				}
+				focusFirstMatching(
+					['.empty-state button', '.recipe-actions button', '#kitchen-content'],
+					activeFocusDoc()
+				);
+			});
 		}
 	}
 	function toggleSelectingRecipes() {
@@ -4223,6 +4233,9 @@
 		batchDeleteRecipeIds
 			.map((id) => recipesById.get(id))
 			.filter((item): item is Recipe => Boolean(item))
+	);
+	let batchDeleteHiddenCount = $derived(
+		batchDeleteRecipes.filter((item) => !visibleBatchRecipeIdSet.has(item.id)).length
 	);
 	let batchDeleteImpactedMealCount = $derived.by(() => {
 		if (!batchDeleteRecipes.length) return 0;
@@ -15152,21 +15165,26 @@
 											? `${selectedBatchCount} saved ${selectedBatchCount === 1 ? 'recipe' : 'recipes'} selected`
 											: 'Select saved recipes below to edit tags, unsave, hide, or delete in batch'}</strong
 									>
-									{#if hiddenSelectedBatchCount > 0}<span class="batch-hidden-note"
-											>· {hiddenSelectedBatchCount} hidden by filters</span
-										>{/if}
 								</div>
-								<div class="batch-recipe-actions">
-									{#if hiddenSelectedBatchCount > 0}<button
+								{#if hiddenSelectedBatchCount > 0}<div class="batch-hidden-warning" role="status">
+										<span
+											>Includes {hiddenSelectedBatchCount}
+											{hiddenSelectedBatchCount === 1 ? 'recipe' : 'recipes'} hidden by active filters
+											— batch actions apply to
+											{hiddenSelectedBatchCount === 1 ? 'it' : 'them'} too.</span
+										>
+										<button
 											type="button"
 											class="text-button batch-drop-hidden"
 											use:focusHandoff={{
-												within: '.batch-recipe-actions',
+												within: '.batch-recipe-bar',
 												target: '.batch-edit-tags-button',
 												fallback: '.batch-cancel-selection'
 											}}
 											onclick={dropHiddenBatchRecipes}>Drop hidden</button
-										>{/if}
+										>
+									</div>{/if}
+								<div class="batch-recipe-actions">
 									{#if recipes.length > 0 && recipes.some((item) => item.saved && !selectedBatchRecipeIds[item.id])}<button
 											type="button"
 											class="text-button batch-select-visible"
@@ -15315,7 +15333,10 @@
 										class="secondary batch-action-button"
 										disabled={selectedBatchCount === 0}
 										onclick={applyBatchUnsave}
-										><BookmarkX size={15} aria-hidden="true" />Unsave</button
+										><BookmarkX
+											size={15}
+											aria-hidden="true"
+										/>Unsave{#if selectedBatchCount > 0}{' '}({selectedBatchCount}){/if}</button
 									>
 									<button
 										type="button"
@@ -15325,14 +15346,20 @@
 										>{#if allSelectedBatchHidden}<Eye
 												size={15}
 												aria-hidden="true"
-											/>Restore{:else}<EyeOff size={15} aria-hidden="true" />Hide{/if}</button
+											/>Restore{:else}<EyeOff
+												size={15}
+												aria-hidden="true"
+											/>Hide{/if}{#if selectedBatchCount > 0}{' '}({selectedBatchCount}){/if}</button
 									>
 									<button
 										type="button"
 										class="secondary batch-action-button batch-delete-button"
 										disabled={selectedBatchCount === 0}
 										onclick={openBatchDeleteModal}
-										><Trash size={15} aria-hidden="true" />Delete</button
+										><Trash
+											size={15}
+											aria-hidden="true"
+										/>Delete{#if selectedBatchCount > 0}{' '}({selectedBatchCount}){/if}</button
 									>
 									<button
 										type="button"
@@ -15384,14 +15411,17 @@
 												/><span class="select-recipe-box" aria-hidden="true"
 													>{#if selectedBatchRecipeIds[recipe.id]}<Check size={14} />{/if}</span
 												></label
-											>{/if}<button
-											class:saved={recipe.saved}
-											class="save-recipe"
-											onclick={() => saveRecipe(recipe)}
-											aria-label={cardLabels?.save ??
-												prefixSafeLabel(bookmarkLabel(recipe.saved), recipe.title)}
-											><Bookmark size={18} fill={recipe.saved ? 'currentColor' : 'none'} /></button
-										>
+											>{/if}{#if !(page === 'saved' && selectingRecipes)}<button
+												class:saved={recipe.saved}
+												class="save-recipe"
+												onclick={() => saveRecipe(recipe)}
+												aria-label={cardLabels?.save ??
+													prefixSafeLabel(bookmarkLabel(recipe.saved), recipe.title)}
+												><Bookmark
+													size={18}
+													fill={recipe.saved ? 'currentColor' : 'none'}
+												/></button
+											>{/if}
 									</div>
 									<div class="recipe-info">
 										<div class="recipe-kicker">
@@ -17952,8 +17982,23 @@
 					: `${batchDeleteRecipes.length} saved recipes will be removed from your collection.`}
 				This also removes {batchDeleteImpactedMealCount} planned or cooked meal
 				{batchDeleteImpactedMealCount === 1 ? 'entry' : 'entries'} and your personal
-				{batchDeleteRecipes.length === 1 ? 'rating' : 'ratings'}.
+				{batchDeleteRecipes.length === 1 ? 'rating' : 'ratings'}. This action cannot be undone.
 			</p>
+			{#if batchDeleteRecipes.length > 0}<ul
+					class="batch-delete-list"
+					aria-label="Recipes to delete"
+				>
+					{#each batchDeleteRecipes.slice(0, 5) as target (target.id)}<li>{target.title}</li>{/each}
+					{#if batchDeleteRecipes.length > 5}<li class="batch-delete-more">
+							+{batchDeleteRecipes.length - 5} more
+							{batchDeleteRecipes.length - 5 === 1 ? 'recipe' : 'recipes'}
+						</li>{/if}
+				</ul>{/if}
+			{#if batchDeleteHiddenCount > 0}<p class="batch-delete-hidden-warning" role="status">
+					Includes {batchDeleteHiddenCount}
+					{batchDeleteHiddenCount === 1 ? 'recipe' : 'recipes'} hidden by active filters. Permanent deletion
+					cannot be undone.
+				</p>{/if}
 			<div class="dialog-actions">
 				<button class="secondary" onclick={closeDialog}
 					>Keep {batchDeleteRecipes.length === 1 ? 'recipe' : 'recipes'}</button
