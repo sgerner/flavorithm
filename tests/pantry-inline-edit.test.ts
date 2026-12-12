@@ -969,7 +969,7 @@ test('inline pantry steppers and stock toggle commit active drafts, sync shoppin
 	}
 });
 
-test('stepping or toggling an expired pantry item to zero removes it from expired-in-stock actions until refilled', async () => {
+test('stepping or toggling an expired pantry item to zero removes it from expired-in-stock actions and refilling clears the stale date with undo', async () => {
 	const harness = createPantryHarness();
 	try {
 		const { api } = harness;
@@ -992,15 +992,25 @@ test('stepping or toggling an expired pantry item to zero removes it from expire
 					category: 'Produce',
 					expires: '2020-01-02'
 				}
+			],
+			shopping: [
+				{
+					id: 'shop-yogurt',
+					name: 'Greek yogurt',
+					quantity: 1,
+					unit: 'tub',
+					checked: true
+				}
 			]
 		};
 		api.page = 'pantry';
 
-		// Step Greek yogurt down to 0: preserves restockQuantity and excludes it from bulk expired discard
+		// Step Greek yogurt down to 0: preserves restockQuantity and expires, and excludes it from bulk expired discard
 		await api.adjustPantryQuantity(api.kitchen.pantry[0]!, -1);
 		const depletedYogurt = api.kitchen.pantry.find((item) => item.id === 'exp-yogurt');
 		assert.equal(depletedYogurt?.quantity, 0);
 		assert.equal(depletedYogurt?.restockQuantity, 1);
+		assert.equal(depletedYogurt?.expires, '2020-01-01');
 
 		await api.discardExpiredPantryItemsHandler();
 		assert.deepEqual(
@@ -1008,15 +1018,31 @@ test('stepping or toggling an expired pantry item to zero removes it from expire
 			['exp-yogurt']
 		);
 
-		// Toggle Greek yogurt back in stock: restores quantity 1 and allows expired restock again without retiring shopping rows prematurely
+		// Toggle Greek yogurt back in stock: restores quantity 1, clears stale expired date, retires checked shopping row, and excludes it from expired restock
 		await api.togglePantryStock(api.kitchen.pantry[0]!);
 		assert.equal(api.kitchen.pantry[0]?.quantity, 1);
-		await api.restockExpiredPantryItemsHandler(['exp-yogurt']);
-		assert.equal(api.kitchen.pantry.length, 0);
+		assert.equal(api.kitchen.pantry[0]?.expires, undefined);
 		assert.equal(
-			api.kitchen.shopping.some((item) => item.name === 'Greek yogurt' && item.quantity === 1),
+			api.kitchen.shopping.some((item) => item.id === 'shop-yogurt'),
+			false
+		);
+		assert.equal(api.availablePantryNames.has('greek yogurt'), true);
+		assert.ok(api.toast?.undo, 'expected undoable toast when refilling clears an expired date');
+
+		await api.restockExpiredPantryItemsHandler(['exp-yogurt']);
+		assert.equal(api.kitchen.pantry.length, 1);
+		assert.equal(api.kitchen.pantry[0]?.id, 'exp-yogurt');
+
+		// Undo restores the depleted item, its prior expired date, and the checked shopping item
+		api.toast?.undo?.();
+		const undoneYogurt = api.kitchen.pantry.find((item) => item.id === 'exp-yogurt');
+		assert.equal(undoneYogurt?.quantity, 0);
+		assert.equal(undoneYogurt?.expires, '2020-01-01');
+		assert.equal(
+			api.kitchen.shopping.some((item) => item.id === 'shop-yogurt' && item.checked),
 			true
 		);
+		assert.equal(api.availablePantryNames.has('greek yogurt'), false);
 	} finally {
 		harness.dispose();
 	}

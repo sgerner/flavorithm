@@ -151,13 +151,15 @@ export function applyPantryDraft(pantry: readonly Ingredient[], draft: PantryDra
 
 /**
  * Adjust a pantry item's quantity by `delta`, clamping to `[0, MAX_SHOPPING_QUANTITY]`,
- * promoting sample ingredients on change, and preserving a monotonic high-water `restockQuantity`
- * baseline across decrements and partial refills.
+ * promoting sample ingredients on change, preserving a monotonic high-water `restockQuantity`
+ * baseline across decrements and partial refills, and clearing past `expires` dates when
+ * refilling from `<= 0` to a positive quantity.
  */
 export function adjustPantryItemQuantity(
 	pantry: readonly Ingredient[],
 	itemId: string,
-	delta: number
+	delta: number,
+	now: Date = new Date()
 ): Ingredient[] {
 	if (!Number.isFinite(delta) || delta === 0) return [...pantry];
 	return pantry.map((item) => {
@@ -183,6 +185,9 @@ export function adjustPantryItemQuantity(
 			...promoteSampleIngredient(item),
 			quantity: nextQuantity
 		};
+		if (currentQuantity <= 0 && nextQuantity > 0 && expiryStatus(item.expires, now) === 'expired') {
+			delete updated.expires;
+		}
 		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
 		else delete updated.restockQuantity;
 		return updated;
@@ -191,9 +196,14 @@ export function adjustPantryItemQuantity(
 
 /**
  * Toggle a pantry item between in-stock and out-of-stock (`0`), preserving `restockQuantity`
- * when depleting and restoring it (or falling back to `defaultRestockQuantity`) when refilling.
+ * when depleting, restoring it (or falling back to `defaultRestockQuantity`) when refilling,
+ * and clearing past `expires` dates when refilling from `<= 0` to a positive quantity.
  */
-export function togglePantryItemStock(pantry: readonly Ingredient[], itemId: string): Ingredient[] {
+export function togglePantryItemStock(
+	pantry: readonly Ingredient[],
+	itemId: string,
+	now: Date = new Date()
+): Ingredient[] {
 	return pantry.map((item) => {
 		if (item.id !== itemId) return item;
 		const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
@@ -216,6 +226,9 @@ export function togglePantryItemStock(pantry: readonly Ingredient[], itemId: str
 			...promoteSampleIngredient(item),
 			quantity: nextQuantity
 		};
+		if (depleted && nextQuantity > 0 && expiryStatus(item.expires, now) === 'expired') {
+			delete updated.expires;
+		}
 		if (restockQuantity !== undefined) updated.restockQuantity = restockQuantity;
 		else delete updated.restockQuantity;
 		return updated;
