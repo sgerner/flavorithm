@@ -13764,7 +13764,7 @@ test('retireCheckedShoppingItems allocates dated lots against dated meal require
 	assert.ok(Math.abs((afterCrossDim[0]?.requirementQuantity ?? 0) - 10 * cupBase) < 1e-6);
 });
 
-test('reopenMeal and note conversion restore cleared dated lots with expires and category without merging into undated lots', () => {
+test('reopenMeal and note conversion restore cleared dated lots with expires, category, and minQuantity', () => {
 	const now = new Date('2026-12-08T12:00:00Z');
 	const weekScope = 'week:2026-12-07';
 	const roastChicken = recipe({
@@ -13781,7 +13781,8 @@ test('reopenMeal and note conversion restore cleared dated lots with expires and
 				unit: 'g',
 				category: 'Meat',
 				expires: '2026-12-09',
-				restockQuantity: 500
+				restockQuantity: 500,
+				minQuantity: 750
 			}
 		],
 		recipes: [roastChicken],
@@ -13818,7 +13819,8 @@ test('reopenMeal and note conversion restore cleared dated lots with expires and
 			quantity: 500,
 			unit: 'g',
 			category: 'Meat',
-			expires: '2026-12-09'
+			expires: '2026-12-09',
+			minQuantity: 750
 		}
 	]);
 
@@ -13830,6 +13832,7 @@ test('reopenMeal and note conversion restore cleared dated lots with expires and
 	assert.equal(restoredLot.expires, '2026-12-09');
 	assert.equal(restoredLot.category, 'Meat');
 	assert.equal(restoredLot.quantity, 500);
+	assert.equal(restoredLot.minQuantity, 750);
 	// Saturday's 2026-12-12 meal cannot use the 2026-12-09 lot, so the 500 g deficit remains intact
 	const uncheckedChicken = reopened.shopping.filter(
 		(item) => !item.checked && item.name.toLowerCase() === 'chicken'
@@ -13847,6 +13850,7 @@ test('reopenMeal and note conversion restore cleared dated lots with expires and
 	assert.ok(restoredFromNote);
 	assert.equal(restoredFromNote.expires, '2026-12-09');
 	assert.equal(restoredFromNote.category, 'Meat');
+	assert.equal(restoredFromNote.minQuantity, 750);
 
 	// Dated deductions falling back past directLot never merge into an undated lot
 	const undatedOnly: Ingredient[] = [

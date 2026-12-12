@@ -515,13 +515,19 @@ function sanitizePantryDeduction(value: unknown): PantryDeduction | null {
 		typeof value.expires === 'string' && value.expires.trim()
 			? value.expires.trim().slice(0, 50)
 			: undefined;
+	const parsedMinQuantity = parseFiniteNumber(value.minQuantity);
+	const minQuantity =
+		parsedMinQuantity !== undefined && parsedMinQuantity > 0
+			? Math.min(1_000_000, parsedMinQuantity)
+			: undefined;
 	return {
 		pantryId,
 		name,
 		quantity: clampNumber(value.quantity, 0, 1_000_000, 0),
 		unit: clampString(value.unit, 40),
 		...(category !== undefined ? { category } : {}),
-		...(expires !== undefined ? { expires } : {})
+		...(expires !== undefined ? { expires } : {}),
+		...(minQuantity !== undefined ? { minQuantity } : {})
 	};
 }
 

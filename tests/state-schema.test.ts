@@ -583,15 +583,15 @@ test('savedFilters schema validates, normalizes, enforces fast-path parity, and 
 	assert.equal(isStrictlyNormalizedKitchenState(blankId), false);
 });
 
-test('PantryDeduction accepts legacy fixtures and preserves optional category and expires across schema and guest-storage', async () => {
+test('PantryDeduction preserves optional category, expires, and minQuantity across schema and guest storage', async () => {
 	const { sanitizeKitchenState } = await import('../src/lib/guest-storage.ts');
 	const base = buildFullNormalizedState();
 
-	// 1. Legacy fixture without category/expires remains strictly normalized
+	// Legacy deductions without optional metadata remain strictly normalized
 	assert.equal(isStrictlyNormalizedKitchenState(base), true);
 	assert.equal(appStateSchema.safeParse(base).success, true);
 
-	// 2. Updated fixture with category and expires validates on both fast path and Zod path
+	// Updated fixture with metadata validates on both fast path and Zod path
 	const withMeta: AppState = {
 		...base,
 		meals: [
@@ -604,7 +604,8 @@ test('PantryDeduction accepts legacy fixtures and preserves optional category an
 						quantity: 500,
 						unit: 'g',
 						category: 'Meat',
-						expires: '2026-12-09'
+						expires: '2026-12-09',
+						minQuantity: 750
 					}
 				]
 			}
@@ -615,7 +616,7 @@ test('PantryDeduction accepts legacy fixtures and preserves optional category an
 	assert.equal(parsed.success, true);
 	assert.deepEqual(parsed.data?.meals[0]?.pantryDeductions, withMeta.meals[0]?.pantryDeductions);
 
-	// 3. Whitespace-padded category/expires trim cleanly and blank values are omitted
+	// Whitespace-padded category/expires trim; minQuantity persists and blank optional text is omitted
 	const padded = {
 		...base,
 		meals: [
@@ -628,7 +629,8 @@ test('PantryDeduction accepts legacy fixtures and preserves optional category an
 						quantity: 500,
 						unit: 'g',
 						category: '  Meat  ',
-						expires: '  2026-12-09  '
+						expires: '  2026-12-09  ',
+						minQuantity: 750
 					},
 					{
 						pantryId: 'p-2',
@@ -652,7 +654,8 @@ test('PantryDeduction accepts legacy fixtures and preserves optional category an
 			quantity: 500,
 			unit: 'g',
 			category: 'Meat',
-			expires: '2026-12-09'
+			expires: '2026-12-09',
+			minQuantity: 750
 		},
 		{
 			pantryId: 'p-2',
@@ -662,12 +665,19 @@ test('PantryDeduction accepts legacy fixtures and preserves optional category an
 		}
 	]);
 
-	// 4. guest-storage sanitizer preserves category and expires
+	// Guest-storage sanitizer preserves all deduction metadata
 	const sanitized = sanitizeKitchenState(padded);
 	assert.deepEqual(
 		sanitized.meals[0]?.pantryDeductions,
 		validatedPadded.meals[0]?.pantryDeductions
 	);
+
+	for (const badMinQuantity of [0, -1, 1_000_001, '750']) {
+		const invalid = structuredClone(withMeta);
+		invalid.meals[0]!.pantryDeductions![0]!.minQuantity = badMinQuantity as number;
+		assert.equal(appStateSchema.safeParse(invalid).success, false);
+		assert.equal(isStrictlyNormalizedKitchenState(invalid), false);
+	}
 });
 
 test('appStateSchema and validateKitchenState accept fractional servings from 0.25 to 10,000 and reject out-of-range values', () => {

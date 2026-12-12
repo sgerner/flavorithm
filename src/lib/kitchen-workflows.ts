@@ -4820,7 +4820,8 @@ function consumePantryDetailed(
 				quantity: deducted,
 				unit: before.unit,
 				...(category ? { category } : {}),
-				...(expires ? { expires } : {})
+				...(expires ? { expires } : {}),
+				...(before.minQuantity !== undefined ? { minQuantity: before.minQuantity } : {})
 			});
 		}
 	}
@@ -5692,6 +5693,11 @@ export function creditPantryDeductions(
 						unit: trimmedUnit
 					}),
 				...(deductionExpires !== undefined ? { expires: deductionExpires } : {}),
+				...(deduction.minQuantity !== undefined &&
+				Number.isFinite(deduction.minQuantity) &&
+				deduction.minQuantity > 0
+					? { minQuantity: Math.min(1_000_000, deduction.minQuantity) }
+					: {}),
 				restockQuantity: clampedQty
 			});
 			changed = true;
@@ -5723,6 +5729,11 @@ export function creditPantryDeductions(
 						unit: trimmedUnit
 					}),
 				...(deductionExpires !== undefined ? { expires: deductionExpires } : {}),
+				...(deduction.minQuantity !== undefined &&
+				Number.isFinite(deduction.minQuantity) &&
+				deduction.minQuantity > 0
+					? { minQuantity: Math.min(1_000_000, deduction.minQuantity) }
+					: {}),
 				restockQuantity: clampedQty
 			});
 			changed = true;
