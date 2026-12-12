@@ -18875,39 +18875,6 @@
 			animation: none;
 		}
 	}
-	.household-members {
-		margin-top: 10px;
-	}
-	.member-copy {
-		min-width: 0;
-		flex: 1 1 125px;
-		display: flex;
-		flex-direction: column;
-		gap: 3px;
-	}
-	.member-remove {
-		min-width: 44px;
-		min-height: 44px;
-		padding-inline: 6px;
-		font-size: 13px;
-	}
-	.household-invites {
-		margin-top: 22px;
-		padding: 18px 0 4px;
-		border-top: 1px solid var(--line);
-	}
-	.invite-list {
-		margin: 8px 0 14px;
-	}
-	.invite-row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		min-height: 44px;
-		border-bottom: 1px solid var(--line);
-		font-size: 14px;
-	}
 	.staged-scan-section {
 		margin: 18px 0 8px;
 		padding: 14px;
@@ -19323,36 +19290,6 @@
 		margin: 6px 0 0;
 		font-size: 13px;
 		color: var(--muted);
-	}
-	.backup-cover-progress {
-		display: grid;
-		gap: 8px;
-		margin-top: 12px;
-		padding: 10px 14px;
-		background: var(--wash);
-		color: var(--ink);
-		border: 1px solid var(--line);
-		border-left: 3px solid var(--green);
-		font-size: 13px;
-	}
-	.backup-cover-progress-bar {
-		width: 100%;
-		height: 8px;
-		accent-color: var(--green);
-	}
-	.backup-cover-retry {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		flex-wrap: wrap;
-		margin-top: 12px;
-		padding: 10px 14px;
-		background: var(--wash);
-		color: var(--ink);
-		border: 1px solid var(--line);
-		border-left: 3px solid var(--accent);
-		font-size: 13px;
 	}
 	.backup-status-banner {
 		display: flex;
