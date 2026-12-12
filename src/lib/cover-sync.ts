@@ -203,7 +203,7 @@ export function createCoverManifestTracker() {
 			ensureHousehold(householdId);
 			for (const id of ids) {
 				if (isValidCoverId(id)) {
-					checkedIds.add(id);
+					checkedIds.delete(id);
 					verifiedIds.delete(id);
 					unavailableIds.delete(id);
 				}
