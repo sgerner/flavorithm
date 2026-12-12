@@ -816,32 +816,48 @@ export function groupPantryByLocation(pantry: Ingredient[]): PantryLocationGroup
 		{
 			key: string;
 			label: string;
-			entries: Array<{ item: Ingredient; index: number; expiryOrdinal: number }>;
+			entries: Array<{
+				item: Ingredient;
+				index: number;
+				expiryOrdinal: number;
+				trimmedName: string;
+			}>;
 		}
 	>();
-	const unassignedEntries: Array<{ item: Ingredient; index: number; expiryOrdinal: number }> = [];
+	const unassignedEntries: Array<{
+		item: Ingredient;
+		index: number;
+		expiryOrdinal: number;
+		trimmedName: string;
+	}> = [];
 	pantry.forEach((item, index) => {
 		const label = item.location?.trim() || '';
 		const expiryOrdinal = pantryExpiryOrdinal(item.expires);
+		const trimmedName = item.name.trim();
 		if (!label || label.toLowerCase() === UNASSIGNED_PANTRY_LOCATION_KEY) {
-			unassignedEntries.push({ item, index, expiryOrdinal });
+			unassignedEntries.push({ item, index, expiryOrdinal, trimmedName });
 			return;
 		}
 		const key = label.toLowerCase();
 		const existing = byKey.get(key);
 		if (existing) {
-			existing.entries.push({ item, index, expiryOrdinal });
+			existing.entries.push({ item, index, expiryOrdinal, trimmedName });
 		} else {
-			byKey.set(key, { key, label, entries: [{ item, index, expiryOrdinal }] });
+			byKey.set(key, { key, label, entries: [{ item, index, expiryOrdinal, trimmedName }] });
 		}
 	});
 	const sortEntries = (
-		entries: Array<{ item: Ingredient; index: number; expiryOrdinal: number }>
+		entries: Array<{
+			item: Ingredient;
+			index: number;
+			expiryOrdinal: number;
+			trimmedName: string;
+		}>
 	) =>
 		[...entries]
 			.sort(
 				(a, b) =>
-					comparePantryText(a.item.name.trim(), b.item.name.trim()) ||
+					comparePantryText(a.trimmedName, b.trimmedName) ||
 					a.expiryOrdinal - b.expiryOrdinal ||
 					a.index - b.index
 			)

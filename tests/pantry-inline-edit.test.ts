@@ -47,9 +47,14 @@ const hookedPageSource = injectScriptHook(
 		set pantryQuery(value: string) { pantryQuery = value; },
 		get pantryCategory() { return pantryCategory; },
 		set pantryCategory(value: string) { pantryCategory = value; },
+		get pantryLocation() { return pantryLocation; },
+		set pantryLocation(value: string) { pantryLocation = value; },
+		get pantrySort() { return pantrySort; },
+		set pantrySort(value: PantrySort) { pantrySort = value; },
 		get pantryStock() { return pantryStock; },
 		set pantryStock(value: PantryStockFilter) { pantryStock = value; },
 		get pantryCategories() { return pantryCategories; },
+		get pantryLocations() { return pantryLocations; },
 		get pantryDraft() { return pantryDraft; },
 		set pantryDraft(value: PantryDraft | null) { pantryDraft = value; },
 		get pantryCategoryOverflow() { return pantryCategoryOverflow; },
@@ -90,8 +95,11 @@ type PantryTestApi = {
 	readonly availablePantryNames: Set<string>;
 	pantryQuery: string;
 	pantryCategory: string;
+	pantryLocation: string;
+	pantrySort: workflowsMod.PantrySort;
 	pantryStock: PantryStockFilter;
 	readonly pantryCategories: Array<{ key: string; label: string; count: number }>;
+	readonly pantryLocations: Array<{ key: string; label: string; count: number }>;
 	pantryDraft: PantryDraft | null;
 	readonly pantryCategoryOverflow: { left: boolean; right: boolean };
 	setPantryCategoryTabs: (el: HTMLDivElement | null) => void;
@@ -1203,4 +1211,240 @@ test('PantryView reuses parent-provided derivations without re-sorting and prese
 		standaloneFilteredBody.indexOf('Almond milk') < standaloneFilteredBody.indexOf('Greek yogurt'),
 		'expected filtered category items to stay sorted alphabetically'
 	);
+});
+
+test('pantry stepper and stock toggle run a single location grouping pass and preserve focus handoff under location filters', async () => {
+	let groupLocationCalls = 0;
+	let sortCalls = 0;
+	const instrumentedWorkflows: typeof workflowsMod = {
+		...workflowsMod,
+		groupPantryByLocation(pantry) {
+			groupLocationCalls += 1;
+			return workflowsMod.groupPantryByLocation(pantry);
+		},
+		sortPantryItems(pantry, sort) {
+			sortCalls += 1;
+			return workflowsMod.sortPantryItems(pantry, sort);
+		}
+	};
+
+	const harness = createPantryHarness(instrumentedWorkflows);
+	try {
+		const { api, focusedSelectors } = harness;
+		api.kitchen = {
+			...dataMod.createNewUserState(),
+			pantry: [
+				{
+					id: 'p-milk',
+					name: 'Almond milk',
+					quantity: 2,
+					unit: 'cartons',
+					category: 'Dairy & eggs',
+					location: 'Fridge'
+				},
+				{
+					id: 'p-yogurt',
+					name: 'Greek yogurt',
+					quantity: 1,
+					unit: 'tub',
+					category: 'Dairy & eggs',
+					location: 'Fridge'
+				},
+				{
+					id: 'p-rice',
+					name: 'Arborio rice',
+					quantity: 2,
+					unit: 'cups',
+					category: 'Grains',
+					location: 'Pantry'
+				}
+			]
+		};
+		api.page = 'pantry';
+		api.pantrySort = 'location';
+		void api.pantryLocations;
+		await api.adjustPantryQuantity(api.kitchen.pantry[0]!, 1);
+
+		groupLocationCalls = 0;
+		sortCalls = 0;
+		await api.adjustPantryQuantity(api.kitchen.pantry[0]!, -1);
+		assert.equal(
+			groupLocationCalls,
+			1,
+			'expected a single groupPantryByLocation pass per stepper tap'
+		);
+		assert.equal(
+			sortCalls,
+			0,
+			'expected visiblePantry to flatten location groupedPantry without re-sorting'
+		);
+
+		groupLocationCalls = 0;
+		sortCalls = 0;
+		await api.togglePantryStock(api.kitchen.pantry[0]!);
+		assert.equal(
+			groupLocationCalls,
+			1,
+			'expected a single groupPantryByLocation pass per stock toggle'
+		);
+		assert.equal(
+			sortCalls,
+			0,
+			'expected stock toggle not to invoke sortPantryItems when grouped by location'
+		);
+
+		// Restore milk and verify focus handoff when stock toggle hides a row under active location + stock filters
+		await api.togglePantryStock(api.kitchen.pantry[0]!);
+		api.pantryLocation = 'Fridge';
+		api.pantryStock = 'in-stock';
+		focusedSelectors.length = 0;
+		await api.togglePantryStock(api.kitchen.pantry[0]!);
+		assert.ok(
+			focusedSelectors.includes('.pantry-row:not([inert]) [data-pantry-stock-toggle="p-yogurt"]'),
+			`expected focus handoff to surviving Fridge row, got: ${JSON.stringify(focusedSelectors)}`
+		);
+	} finally {
+		harness.dispose();
+	}
+});
+
+test('PantryView reuses parent-provided location derivations without re-sorting and preserves standalone SSR fallback parity', () => {
+	let filterCalls = 0;
+	let groupLocationCalls = 0;
+	let sortCalls = 0;
+	let listLocationCalls = 0;
+	const instrumentedWorkflows: typeof workflowsMod = {
+		...workflowsMod,
+		filterPantryItems(pantry, filters, now) {
+			filterCalls += 1;
+			return workflowsMod.filterPantryItems(pantry, filters, now);
+		},
+		groupPantryByLocation(pantry) {
+			groupLocationCalls += 1;
+			return workflowsMod.groupPantryByLocation(pantry);
+		},
+		sortPantryItems(pantry, sort) {
+			sortCalls += 1;
+			return workflowsMod.sortPantryItems(pantry, sort);
+		},
+		listPantryLocations(pantry, activeLocation) {
+			listLocationCalls += 1;
+			return workflowsMod.listPantryLocations(pantry, activeLocation);
+		}
+	};
+
+	const ToggleButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/ToggleButton.svelte'),
+			'src/lib/components/ToggleButton.svelte'
+		),
+		{ '#lib/focus.ts': focusMod },
+		{},
+		'ToggleButton.svelte'
+	);
+	const DisclosureButtonServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/DisclosureButton.svelte'),
+			'src/lib/components/DisclosureButton.svelte'
+		),
+		{},
+		{},
+		'DisclosureButton.svelte'
+	);
+	const PantryViewServer = loadSvelteServerComponent(
+		compileSvelteServer(
+			readRepoFile('src/lib/components/PantryView.svelte'),
+			'src/lib/components/PantryView.svelte'
+		),
+		{
+			svelte,
+			'svelte/animate': svelteAnimate,
+			'@lucide/svelte': iconProxy,
+			'#lib/action-labels.ts': actionLabelsMod,
+			'#lib/aria-labels.ts': ariaLabelsMod,
+			'#lib/domain.ts': domainMod,
+			'#lib/focus.ts': focusMod,
+			'#lib/form-validation.ts': formValidationMod,
+			'#lib/kitchen-workflows.ts': instrumentedWorkflows,
+			'#lib/list-editors.ts': listEditorsMod,
+			'#lib/recipe-collection.ts': recipeCollectionMod,
+			'#lib/motion.ts': defaultMotionStub,
+			'#lib/components/DisclosureButton.svelte': componentModule(DisclosureButtonServer),
+			'#lib/components/ToggleButton.svelte': componentModule(ToggleButtonServer)
+		},
+		{},
+		'PantryView.svelte'
+	);
+
+	const now = new Date(2026, 11, 8, 12);
+	const pantry: AppState['pantry'] = [
+		{
+			id: 'p-milk',
+			name: 'Almond milk',
+			quantity: 1,
+			unit: 'carton',
+			category: 'Dairy & eggs',
+			location: 'Fridge'
+		},
+		{
+			id: 'p-rice',
+			name: 'Jasmine rice',
+			quantity: 2,
+			unit: 'cups',
+			category: 'Grains',
+			location: 'Pantry'
+		},
+		{ id: 'p-basil', name: 'Basil', quantity: 1, unit: 'bunch', category: 'Produce' }
+	];
+	const baseProps = {
+		pantry,
+		pantrySort: 'location' as const,
+		now,
+		hasSampleRecords: false,
+		scanBusy: false,
+		busy: false,
+		voiceBusy: false,
+		commitInlineEdits: () => {},
+		onAddIngredients: () => {},
+		onRestock: () => {},
+		onFreshKitchen: () => {},
+		onScanClick: () => {},
+		onDictate: () => {},
+		onUseFirst: () => {},
+		onCookFromPantry: () => {}
+	};
+
+	const standaloneBody = render(PantryViewServer, {
+		props: { ...baseProps, pantryLocation: 'all' }
+	}).body;
+	assert.equal(filterCalls, 1);
+	assert.equal(groupLocationCalls, 1);
+	assert.equal(sortCalls, 0);
+	assert.equal(listLocationCalls, 1);
+
+	const preFiltered = workflowsMod.filterPantryItems(pantry, { location: 'all' }, now);
+	const preGrouped = workflowsMod.groupPantryByLocation(preFiltered);
+	const preVisible = preGrouped.flatMap((group) => group.items);
+	const preCategories = workflowsMod.listPantryCategories(pantry, 'all');
+	const preLocations = workflowsMod.listPantryLocations(pantry, 'all');
+	filterCalls = 0;
+	groupLocationCalls = 0;
+	sortCalls = 0;
+	listLocationCalls = 0;
+	const sharedBody = render(PantryViewServer, {
+		props: {
+			...baseProps,
+			pantryLocation: 'all',
+			filteredPantry: preFiltered,
+			groupedPantry: preGrouped,
+			visiblePantry: preVisible,
+			pantryCategories: preCategories,
+			pantryLocations: preLocations
+		}
+	}).body;
+	assert.equal(filterCalls, 0);
+	assert.equal(groupLocationCalls, 0);
+	assert.equal(sortCalls, 0);
+	assert.equal(listLocationCalls, 0);
+	assert.equal(sharedBody, standaloneBody);
 });

@@ -3927,6 +3927,7 @@ function reconcileMealPantryDeductions(
 						normalizeDeductionName(creditingPost.name) === normalizeDeductionName(recreated.name)
 					) {
 						if (creditingPost.category) recreated.category = creditingPost.category;
+						if (creditingPost.location !== undefined) recreated.location = creditingPost.location;
 						if (creditingPost.expires !== undefined) recreated.expires = creditingPost.expires;
 					}
 				}
