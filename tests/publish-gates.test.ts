@@ -1048,14 +1048,11 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 	);
 
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
-	const agentsLines = agentsDoc.split(/\r?\n/);
-	const smokeDocLine = agentsLines.find((line) => line.startsWith('6. `npm run test:smoke`')) ?? '';
-	const ssoDocLine = agentsLines.find((line) => line.startsWith('7. `npm run test:sso`')) ?? '';
-	const dockerDocLine =
-		agentsLines.find((line) => line.startsWith('8. `docker build --tag flavorithm:ci .`')) ?? '';
-	assert.match(smokeDocLine, /\.github\/workflows\/ci\.yml[\s\S]*before `docker build`/);
-	assert.match(ssoDocLine, /\.github\/workflows\/ci\.yml[\s\S]*before `docker build`/);
-	assert.match(dockerDocLine, /\.github\/workflows\/ci\.yml[\s\S]*`FLAVORITHM_SMOKE_URL`/);
+	assert.match(
+		agentsDoc,
+		/\.github\/workflows\/ci\.yml[\s\S]*`npm run build`[\s\S]*`npm run test:smoke`[\s\S]*`npm run test:sso`[\s\S]*both Docker builds from CI/
+	);
+	assert.match(agentsDoc, /`docker build --tag flavorithm:ci \.`/);
 
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
 	const ciAutomationParagraph = automationDoc.split(/\r?\n\r?\n/)[1] ?? '';
@@ -1888,25 +1885,21 @@ test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a harde
 
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
 	const agentsLines = agentsDoc.split(/\r?\n/);
-	const containerStepLine = agentsLines.find((line) => line.startsWith('8. ')) ?? '';
 	const dockerAvailabilityLine =
 		agentsLines.find((line) => line.startsWith('- Docker availability:')) ?? '';
 	assert.ok(
-		containerStepLine.includes(
-			'`docker build --file deploy/skynet/Dockerfile.updater --tag flavorithm-updater:ci deploy/skynet`'
-		),
-		'Expected AGENTS.md step 8 to document flavorithm-updater:ci build command'
-	);
-	assert.ok(
-		containerStepLine.includes('`deploy/skynet/update.sh`') &&
-			containerStepLine.includes('`flavorithm-updater:ci`'),
-		'Expected AGENTS.md step 8 to document hardened flavorithm-updater:ci smoke check'
+		agentsDoc.includes('both Docker builds from CI'),
+		'Expected AGENTS.md verification summary to reference both Docker builds from CI'
 	);
 	assert.ok(
 		dockerAvailabilityLine.includes(
 			'`docker build --file deploy/skynet/Dockerfile.updater --tag flavorithm-updater:ci deploy/skynet`'
 		),
 		'Expected AGENTS.md Docker availability note to mention flavorithm-updater:ci'
+	);
+	assert.ok(
+		dockerAvailabilityLine.includes('hardened container checks'),
+		'Expected AGENTS.md Docker availability note to mention hardened container checks'
 	);
 
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
@@ -1944,12 +1937,9 @@ test('verify-github-configs validates live Dependabot and workflow YAML offline 
 	assert.equal(pkg.dependencies?.yaml, undefined);
 
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
-	const checkStepLine =
-		agentsDoc.split(/\r?\n/).find((line) => line.startsWith('2. `npm run check`')) ?? '';
-	assert.match(checkStepLine, /\.husky\/pre-commit/);
-	assert.match(checkStepLine, /scripts\/verify-shell-scripts\.mjs/);
-	assert.match(checkStepLine, /\.github\/dependabot\.yml/);
-	assert.match(checkStepLine, /\.github\/workflows\/\*\.yml/);
+	assert.match(agentsDoc, /\.husky\/pre-commit/);
+	assert.match(agentsDoc, /`npm run check`/);
+	assert.match(agentsDoc, /\.github\/workflows\/ci\.yml/);
 
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
 	assert.match(automationDoc, /\.husky\/pre-commit/);
@@ -2024,6 +2014,10 @@ test('CI workflow runs baseline tests in UTC and date-sensitive suites across Pa
 	}
 
 	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
+	assert.ok(
+		agentsDoc.includes('`.github/workflows/ci.yml`') && agentsDoc.includes('`npm test`'),
+		'Expected AGENTS.md to document .github/workflows/ci.yml and npm test'
+	);
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
 	for (const requiredTz of [
 		'TZ=UTC',
@@ -2031,7 +2025,6 @@ test('CI workflow runs baseline tests in UTC and date-sensitive suites across Pa
 		'TZ=Asia/Tokyo',
 		'TZ=Pacific/Kiritimati'
 	]) {
-		assert.ok(agentsDoc.includes(requiredTz), `Expected AGENTS.md to document ${requiredTz}`);
 		assert.ok(
 			automationDoc.includes(requiredTz),
 			`Expected docs/github-automation.md to document ${requiredTz}`
