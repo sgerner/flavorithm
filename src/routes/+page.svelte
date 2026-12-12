@@ -267,6 +267,7 @@
 		gatePantryIntake,
 		hasSampleData,
 		indexUsablePantry,
+		isPantryItemLowStock,
 		listPantryCategories,
 		listShoppingSourceScopes,
 		matchRecipePantry,
@@ -289,6 +290,7 @@
 		resolveShoppingSourceFilter,
 		restockDepletedPantryItems,
 		restockExpiredPantryItems,
+		restockLowStockPantryItems,
 		restoreShoppingRow,
 		retireCheckedShoppingItems,
 		retireOtherMealPlanScopes,
@@ -11034,6 +11036,71 @@
 			}
 		}
 	}
+	async function restockLowStockPantryItemsHandler(selectedIds?: string[]) {
+		if (!requireActiveHouseholdSession()) return;
+		commitInlineEdits();
+		const now = currentCalendarNow();
+		const previousVisibleIds = page === 'pantry' ? visiblePantry.map((entry) => entry.id) : [];
+		const targetId =
+			selectedIds?.[0] ??
+			kitchen.pantry.find(
+				(item) => previousVisibleIds.includes(item.id) && isPantryItemLowStock(item, now)
+			)?.id ??
+			'';
+		const applied = applyPantryShoppingMutation({
+			mutate: (previous) => {
+				const result = restockLowStockPantryItems(
+					previous.pantry,
+					previous.shopping,
+					selectedIds,
+					undefined,
+					now
+				);
+				if (!result.restockedCount) return null;
+				const singleName =
+					selectedIds?.length === 1
+						? previous.pantry.find((item) => item.id === selectedIds[0])?.name
+						: undefined;
+				const message = singleName
+					? result.addedCount
+						? `${singleName} added to your shopping list.`
+						: result.updatedCount
+							? `Updated ${singleName} on your shopping list.`
+							: `${singleName} is already on your shopping list.`
+					: result.addedCount && result.updatedCount
+						? `Added ${result.addedCount} and updated ${result.updatedCount} low-stock item${result.updatedCount === 1 ? '' : 's'} on your shopping list.`
+						: result.addedCount
+							? `${result.addedCount} low-stock item${result.addedCount === 1 ? '' : 's'} added to your shopping list.`
+							: result.updatedCount
+								? `Updated ${result.updatedCount} low-stock item${result.updatedCount === 1 ? '' : 's'} on your shopping list.`
+								: 'Low-stock items are already covered on your shopping list.';
+				return { pantry: result.pantry, shopping: result.shopping, message };
+			},
+			staleMessage: 'Your kitchen changed again. Review the current items before editing.'
+		});
+		if (!applied) return;
+		if (page === 'pantry') {
+			const survivingIds = sortPantryItems(
+				filterPantryItems(
+					kitchen.pantry,
+					{
+						query: pantryQuery,
+						category: pantryCategory,
+						expiry: pantryFilter,
+						stock: pantryStock
+					},
+					now
+				),
+				pantrySort
+			).map((entry) => entry.id);
+			const nextRowId = resolveNextSurvivingRowId(previousVisibleIds, targetId, survivingIds);
+			await tick();
+			const doc = activeFocusDoc();
+			if (selectedIds?.length || hasLostFocus(doc)) {
+				focusFirstMatching(pantryFocusSelectors(nextRowId, 'restock'), doc);
+			}
+		}
+	}
 	async function discardExpiredPantryItemsHandler(selectedIds?: string[]) {
 		if (!requireActiveHouseholdSession()) return;
 		commitInlineEdits();
@@ -15291,6 +15358,7 @@
 						onAnnounceFilter={announcePantryFilter}
 						onAddIngredients={() => openModal('pantry')}
 						onRestock={restockPantryItems}
+						onRestockLowStock={restockLowStockPantryItemsHandler}
 						onRestockExpired={restockExpiredPantryItemsHandler}
 						onDiscardExpired={discardExpiredPantryItemsHandler}
 						onRemoveItem={removePantryItem}

@@ -28,6 +28,7 @@
 		expiryStatus,
 		filterPantryItems,
 		groupPantryByCategory,
+		isPantryItemLowStock,
 		listPantryCategories,
 		sortPantryItems,
 		summarizePantryStock,
@@ -77,6 +78,7 @@
 		onAnnounceFilter,
 		onAddIngredients,
 		onRestock,
+		onRestockLowStock,
 		onRestockExpired,
 		onDiscardExpired,
 		onRemoveItem,
@@ -114,6 +116,7 @@
 		onAnnounceFilter?: (debounced?: boolean) => void;
 		onAddIngredients: () => void;
 		onRestock: (selectedIds?: string[]) => void | Promise<void>;
+		onRestockLowStock?: (selectedIds?: string[]) => void | Promise<void>;
 		onRestockExpired?: (selectedIds?: string[]) => void | Promise<void>;
 		onDiscardExpired?: (selectedIds?: string[]) => void | Promise<void>;
 		onRemoveItem?: (item: AppState['pantry'][number]) => void | Promise<void>;
@@ -137,7 +140,7 @@
 			: undefined
 	);
 
-	let pantryStockSummary = $derived(summarizePantryStock(pantry));
+	let pantryStockSummary = $derived(summarizePantryStock(pantry, now));
 	let stockOptions = $derived(buildPantryStockOptions(pantryStockSummary));
 	let filteredPantry = $derived(
 		filterPantryItems(
@@ -184,6 +187,7 @@
 			const editing = pantryDraft?.id === item.id;
 			const depleted = Number.isFinite(item.quantity) && item.quantity <= 0;
 			const expiry = expiryStatus(item.expires, now);
+			const lowStock = isPantryItemLowStock(item, now);
 			const expiresText = item.expires?.trim();
 			const amountText =
 				`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`.trim();
@@ -194,7 +198,11 @@
 						? disambiguateUseFirst(prefixSafeLabel('Use first', name, lotQualifier))
 						: undefined,
 				restock:
-					!editing && depleted ? disambiguateRestock(prefixSafeLabel('Restock', name)) : undefined,
+					!editing && depleted
+						? disambiguateRestock(prefixSafeLabel('Restock', name))
+						: !editing && lowStock
+							? disambiguateRestock(prefixSafeLabel('Restock', name, lotQualifier))
+							: undefined,
 				discardRestock:
 					!editing && !depleted && expiry === 'expired' && item.quantity > 0
 						? disambiguateDiscardRestock(prefixSafeLabel('Discard & restock', name, lotQualifier))
@@ -500,8 +508,8 @@
 {#snippet pantryRowContent(item: AppState['pantry'][number])}
 	{@const expiry = expiryStatus(item.expires, now)}{@const itemDomId = encodeURIComponent(
 		item.id
-	)}{@const depleted = Number.isFinite(item.quantity) && item.quantity <= 0}{@const rowLabels =
-		pantryRowLabels.get(item.id)}
+	)}{@const depleted = Number.isFinite(item.quantity) && item.quantity <= 0}{@const lowStock =
+		isPantryItemLowStock(item, now)}{@const rowLabels = pantryRowLabels.get(item.id)}
 	{#if pantryDraft?.id === item.id}<form
 			class="pantry-edit-form"
 			bind:this={pantryEditForm}
@@ -573,6 +581,35 @@
 					/>{#if pantryEditErrors?.quantity}<small
 							class="field-error"
 							id={`pantry-amount-${itemDomId}-error`}>{pantryEditErrors.quantity}</small
+						>{/if}
+				</div>
+				<div class="pantry-field">
+					<label class="pantry-field-label" for={`pantry-min-stock-${itemDomId}`}
+						><span>Min stock</span><span class="visually-hidden">{` for ${item.name}`}</span></label
+					><input
+						{...fieldAria(`pantry-min-stock-${itemDomId}`, {
+							error: pantryEditErrors?.minQuantity
+						}).props}
+						type="number"
+						min="0"
+						max="1000000"
+						step="any"
+						placeholder="Optional"
+						bind:value={
+							() => pantryDraft?.minQuantity ?? null,
+							(value) => {
+								if (pantryDraft) pantryDraft.minQuantity = value;
+							}
+						}
+						use:focusHandoff={{
+							row: '.pantry-row',
+							target: '.pantry-edit-button',
+							fallback: pantryEditFallback
+						}}
+						onkeydown={handlePantryInputKeydown}
+					/>{#if pantryEditErrors?.minQuantity}<small
+							class="field-error"
+							id={`pantry-min-stock-${itemDomId}-error`}>{pantryEditErrors.minQuantity}</small
 						>{/if}
 				</div>
 				<div class="pantry-field">
@@ -716,17 +753,29 @@
 							}}
 							onclick={() => void onRestockExpired?.([item.id])}
 							><ShoppingBasket size={14} aria-hidden="true" />Discard &amp; restock</button
-						>{:else if expiry === 'soon' && item.quantity > 0}<button
-							type="button"
-							class="text-button use-first"
-							aria-label={rowLabels?.useFirst ?? prefixSafeLabel('Use first', item.name)}
-							use:focusHandoff={{
-								target: '.discover-pantry-bar button, .filter-tabs button.active',
-								fallback: '#kitchen-content'
-							}}
-							onclick={() => onUseFirst([item])}
-							><Sparkles size={14} aria-hidden="true" />Use first</button
-						>{/if}</span
+						>{:else}{#if lowStock}<button
+								type="button"
+								class="text-button restock-item"
+								data-pantry-restock={item.id}
+								aria-label={rowLabels?.restock ?? prefixSafeLabel('Restock', item.name)}
+								use:focusHandoff={{
+									row: '.pantry-row',
+									target: '.restock-item, .pantry-edit-button',
+									fallback: pantryRestockFallback
+								}}
+								onclick={() => void onRestockLowStock?.([item.id])}
+								><ShoppingBasket size={14} aria-hidden="true" />Restock</button
+							>{/if}{#if expiry === 'soon' && item.quantity > 0}<button
+								type="button"
+								class="text-button use-first"
+								aria-label={rowLabels?.useFirst ?? prefixSafeLabel('Use first', item.name)}
+								use:focusHandoff={{
+									target: '.discover-pantry-bar button, .filter-tabs button.active',
+									fallback: '#kitchen-content'
+								}}
+								onclick={() => onUseFirst([item])}
+								><Sparkles size={14} aria-hidden="true" />Use first</button
+							>{/if}{/if}</span
 				></span
 			>
 		</span>
@@ -751,13 +800,13 @@
 			>
 		</div>
 		<span class="pantry-expiry"
-			><small
-				class="expiry-badge"
-				class:depleted
-				class:expired={!depleted && expiry === 'expired'}
-				class:soon={!depleted && expiry === 'soon'}
-				>{depleted ? 'Depleted' : expiryBadgeLabel(expiry)}</small
-			>{#if item.expires}<small class="pantry-date">{item.expires}</small>{/if}</span
+			>{#if depleted}<small class="expiry-badge depleted">Depleted</small
+				>{:else}{#if lowStock}<small class="expiry-badge low-stock">Low stock</small
+					>{/if}{#if !lowStock || expiry === 'soon' || expiry === 'expired'}<small
+						class="expiry-badge"
+						class:expired={expiry === 'expired'}
+						class:soon={expiry === 'soon'}>{expiryBadgeLabel(expiry)}</small
+					>{/if}{/if}{#if item.expires}<small class="pantry-date">{item.expires}</small>{/if}</span
 		>
 		<div class="pantry-row-actions" role="group" aria-labelledby={`pantry-item-${itemDomId}`}>
 			<button
@@ -813,14 +862,25 @@
 <div class="pantry-summary">
 	<span class="pantry-summary-meta"
 		><span class="pantry-summary-counts"
-			><span><b>{pantryStockSummary.inStock}</b> in stock</span><span
+			><span><b>{pantryStockSummary.inStock}</b> in stock</span
+			>{#if pantryStockSummary.lowStock > 0}<span class="pantry-summary-divider" aria-hidden="true"
+					>·</span
+				><span><b>{pantryStockSummary.lowStock}</b> low stock</span>{/if}<span
 				class="pantry-summary-divider"
 				aria-hidden="true">·</span
 			><span><b>{pantryStockSummary.depleted}</b> depleted</span>{#if expiredInStockCount > 0}<span
 					class="pantry-summary-divider"
 					aria-hidden="true">·</span
 				><span><b>{expiredInStockCount}</b> expired</span>{/if}</span
-		>{#if pantryStockSummary.depleted > 0}<span class="depleted-actions"
+		>{#if pantryStockSummary.lowStock > 0}<span class="low-stock-actions"
+				><button
+					type="button"
+					class="text-button restock-low-stock"
+					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
+					onclick={() => void onRestockLowStock?.()}
+					><ShoppingBasket size={16} aria-hidden="true" />Restock low stock</button
+				></span
+			>{/if}{#if pantryStockSummary.depleted > 0}<span class="depleted-actions"
 				><button
 					class="text-button restock-depleted"
 					use:focusHandoff={{ within: '.pantry-summary', target: 'button' }}
@@ -1315,6 +1375,7 @@
 		padding: 6px 0;
 		font-size: 13px;
 	}
+	.low-stock-actions,
 	.depleted-actions,
 	.expired-actions {
 		display: flex;
@@ -1322,6 +1383,7 @@
 		align-items: center;
 		gap: 14px;
 	}
+	.low-stock-actions button,
 	.depleted-actions button,
 	.expired-actions button {
 		min-height: 44px;
@@ -1408,10 +1470,9 @@
 	}
 	.pantry-edit-fields {
 		display: grid;
-		grid-template-columns: minmax(90px, 0.8fr) minmax(100px, 1fr) minmax(130px, 1.2fr) minmax(
-				140px,
-				1.2fr
-			);
+		grid-template-columns:
+			minmax(80px, 0.8fr) minmax(85px, 0.85fr) minmax(90px, 0.9fr) minmax(120px, 1.15fr)
+			minmax(135px, 1.2fr);
 		gap: 10px;
 	}
 	.pantry-field {

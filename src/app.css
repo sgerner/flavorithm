@@ -5998,7 +5998,8 @@ textarea[aria-invalid='true'] {
 	color: var(--ink);
 	font-weight: 600;
 }
-.expiry-badge.soon {
+.expiry-badge.soon,
+.expiry-badge.low-stock {
 	background: var(--warning-surface);
 	color: var(--warning-ink);
 	font-weight: 600;
