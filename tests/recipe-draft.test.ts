@@ -43,6 +43,7 @@ import {
 	moveDraftItem,
 	moveDraftStep,
 	normalizePinnedTags,
+	resolveRecipeNutritionStale,
 	normalizeRecipeSourceUrl,
 	NUTRITION_FIELDS,
 	openClosedImportNotes,
@@ -339,6 +340,88 @@ test('manual nutrition overrides keep nutritionStale false even when quantities 
 	assert.equal(result.recipe.nutrition.protein, 22);
 });
 
+test('resolveRecipeNutritionStale handles combined edits, zero macros, untouched fixtures, and mismatched macro sources', () => {
+	const zeroNutrition = {
+		calories: 0,
+		fat: 0,
+		saturatedFat: 0,
+		sodium: 0,
+		carbs: 0,
+		fiber: 0,
+		sugar: 0,
+		protein: 0
+	};
+	const nonZeroNutrition = {
+		...zeroNutrition,
+		calories: 480,
+		protein: 32
+	};
+
+	// Combined quantity + non-zero macro update clears staleness when quantities match macro source.
+	assert.equal(
+		resolveRecipeNutritionStale({
+			nutrition: nonZeroNutrition,
+			previousStale: true,
+			quantitiesChanged: true,
+			nutritionChanged: true
+		}),
+		false
+	);
+
+	// Quantity-only edit marks nutrition stale.
+	assert.equal(
+		resolveRecipeNutritionStale({
+			nutrition: nonZeroNutrition,
+			previousStale: false,
+			quantitiesChanged: true,
+			nutritionChanged: false
+		}),
+		true
+	);
+
+	// Concurrent household quantity mismatch keeps nutrition stale even when non-zero macros changed.
+	assert.equal(
+		resolveRecipeNutritionStale({
+			nutrition: nonZeroNutrition,
+			previousStale: false,
+			quantitiesChanged: false,
+			nutritionChanged: true,
+			quantitiesMismatchNutritionSource: true
+		}),
+		true
+	);
+
+	// All-zero macros mark stale when manual or when macros were cleared, while preserving undefined on untouched non-manual fixtures.
+	assert.equal(
+		resolveRecipeNutritionStale({
+			nutrition: zeroNutrition,
+			provenance: 'manual',
+			quantitiesChanged: false,
+			nutritionChanged: false
+		}),
+		true
+	);
+	assert.equal(
+		resolveRecipeNutritionStale({
+			nutrition: zeroNutrition,
+			provenance: 'web-import',
+			quantitiesChanged: false,
+			nutritionChanged: true
+		}),
+		true
+	);
+	assert.equal(
+		resolveRecipeNutritionStale({
+			nutrition: zeroNutrition,
+			provenance: 'web-import',
+			previousStale: undefined,
+			quantitiesChanged: false,
+			nutritionChanged: false
+		}),
+		undefined
+	);
+});
+
 test('shouldOpenDraftNutrition opens disclosure for stale or invalid drafts and preserves partial-macro staleness until manually edited', () => {
 	assert.equal(shouldOpenDraftNutrition(null, null), false);
 	assert.equal(shouldOpenDraftNutrition(undefined, undefined), false);
@@ -426,8 +509,8 @@ test('invalid nutrition values fail validation and flag nutritionInvalid to open
 	}
 });
 
-test('rejects fractional or out-of-range servings and supports whole yields up to 10,000', () => {
-	for (const invalid of [0, -2, 1.5, 2.25, 10_001, Number.NaN, null as unknown as number]) {
+test('rejects out-of-range servings and supports fractional and whole yields from 0.25 to 10,000', () => {
+	for (const invalid of [0, -2, 0.24, 10_001, Number.NaN, null as unknown as number]) {
 		assert.equal(isValidServings(invalid), false);
 		const draft = sampleDraft({ servings: invalid });
 		const result = validateRecipeDraft(draft, { baseline: createDraftBaseline(sampleDraft()) });
@@ -435,7 +518,7 @@ test('rejects fractional or out-of-range servings and supports whole yields up t
 		if (!result.ok) assert.equal(result.nutritionInvalid, false);
 	}
 
-	for (const valid of [1, 24, 25, 100, MAX_SERVINGS]) {
+	for (const valid of [0.25, 0.5, 1, 1.5, 2.25, 24, 25, 100, MAX_SERVINGS]) {
 		assert.equal(isValidServings(valid), true);
 		const draft = sampleDraft({ servings: valid });
 		const baseline = createDraftBaseline(draft);

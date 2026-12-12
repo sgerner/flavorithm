@@ -2913,14 +2913,23 @@ textarea[aria-invalid='true'] {
 	.pantry-summary > div {
 		flex-direction: column;
 	}
+	.pantry-table {
+		overflow-x: auto;
+		max-width: 100%;
+	}
 	.table-head,
 	.pantry-row {
-		grid-template-columns: minmax(0, 1.4fr) minmax(150px, 1.1fr) minmax(90px, 0.75fr) minmax(
+		grid-template-columns: minmax(140px, 1.4fr) minmax(150px, 1.1fr) minmax(90px, 0.75fr) minmax(
 				185px,
 				auto
 			);
 		padding-left: 0;
 		padding-right: 0;
+	}
+	.table-head,
+	.pantry-sections,
+	.pantry-list {
+		min-width: 595px;
 	}
 	.pantry-row.editing {
 		padding-left: 0;
@@ -3623,6 +3632,12 @@ textarea[aria-invalid='true'] {
 	.pantry-table {
 		margin-top: 6px;
 		border-top: 1px solid var(--line);
+		overflow-x: visible;
+	}
+
+	.pantry-sections,
+	.pantry-list {
+		min-width: 0;
 	}
 
 	.pantry-row {

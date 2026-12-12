@@ -2,6 +2,8 @@ import { z } from 'zod';
 import { HOST_CONNECTION_ID } from '#lib/ai-connections.ts';
 import { COVER_PATH, MAX_RECIPES } from '#lib/domain.ts';
 import {
+	MAX_SERVINGS,
+	MIN_SERVINGS,
 	isHttpsUrl,
 	normalizePinnedTags,
 	normalizeRecipeTagLabel,
@@ -121,7 +123,7 @@ const rawRecipeSchema = z
 		time: z.number().min(0).max(100_000),
 		prepTime: z.number().int().min(0).max(100_000).optional(),
 		cookTime: z.number().int().min(0).max(100_000).optional(),
-		servings: z.number().int().min(1).max(10_000),
+		servings: z.number().min(MIN_SERVINGS).max(MAX_SERVINGS),
 		difficulty: z.string().max(80),
 		cuisine: z.string().max(100),
 		tags: z.array(z.string().max(100)).max(100),
@@ -312,7 +314,7 @@ const rawMenuEntrySchema = z
 		dayOffset: z.number().int().min(0).max(6),
 		slot: z.string().trim().min(1).max(100),
 		recipeId: z.string().min(1).max(100).optional(),
-		servings: z.number().int().min(1).max(10_000).optional(),
+		servings: z.number().min(MIN_SERVINGS).max(MAX_SERVINGS).optional(),
 		note: z.string().trim().min(1).max(MAX_MEAL_NOTE_LENGTH).optional()
 	})
 	.superRefine((entry, ctx) => {
@@ -327,7 +329,7 @@ const rawMenuEntrySchema = z
 			ctx.addIssue({
 				code: 'custom',
 				path: ['servings'],
-				message: 'Recipe menu entries require whole-number servings.'
+				message: 'Recipe menu entries require servings.'
 			});
 		}
 	});
@@ -345,7 +347,7 @@ const rawMealSchema = z
 		date: z.string().max(50),
 		slot: z.string().max(100),
 		recipeId: z.string().min(1).max(100).optional(),
-		servings: z.number().int().min(1).max(10_000).optional(),
+		servings: z.number().min(MIN_SERVINGS).max(MAX_SERVINGS).optional(),
 		note: z.string().trim().min(1).max(MAX_MEAL_NOTE_LENGTH).optional(),
 		completedAt: z.string().max(50).optional(),
 		leftoverServings: z.number().min(0).max(10_000).optional(),
@@ -365,7 +367,7 @@ const rawMealSchema = z
 			ctx.addIssue({
 				code: 'custom',
 				path: ['servings'],
-				message: 'Recipe meals require whole-number servings.'
+				message: 'Recipe meals require servings.'
 			});
 		}
 		if (meal.retiredShopping) {
@@ -932,8 +934,7 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 						!Number.isInteger(recipe.cookTime))) ||
 				(recipe.prepTime ?? 0) + (recipe.cookTime ?? 0) > 100_000 ||
 				recipe.time < (recipe.prepTime ?? 0) + (recipe.cookTime ?? 0) ||
-				!isCanonicalNumber(recipe.servings, 1, 10_000) ||
-				!Number.isInteger(recipe.servings) ||
+				!isCanonicalNumber(recipe.servings, MIN_SERVINGS, MAX_SERVINGS) ||
 				!isBoundedString(recipe.difficulty, 0, 80) ||
 				!isBoundedString(recipe.cuisine, 0, 100)
 			) {
@@ -1025,7 +1026,7 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 			(meal.recipeId !== undefined && !isBoundedString(meal.recipeId, 1, 100)) ||
 			(meal.recipeId !== undefined && meal.servings === undefined) ||
 			(meal.servings !== undefined &&
-				(!isCanonicalNumber(meal.servings, 1, 10_000) || !Number.isInteger(meal.servings))) ||
+				!isCanonicalNumber(meal.servings, MIN_SERVINGS, MAX_SERVINGS)) ||
 			(meal.note !== undefined && !isAlreadyTrimmedString(meal.note, 1, MAX_MEAL_NOTE_LENGTH)) ||
 			(meal.completedAt !== undefined && !isAlreadyTrimmedString(meal.completedAt, 1, 50)) ||
 			(meal.leftoverServings !== undefined &&
@@ -1119,7 +1120,7 @@ function isFastStrictlyNormalizedKitchenState(value: unknown): value is AppState
 					(entry.recipeId !== undefined && !isBoundedString(entry.recipeId, 1, 100)) ||
 					(entry.recipeId !== undefined && entry.servings === undefined) ||
 					(entry.servings !== undefined &&
-						(!isCanonicalNumber(entry.servings, 1, 10_000) || !Number.isInteger(entry.servings))) ||
+						!isCanonicalNumber(entry.servings, MIN_SERVINGS, MAX_SERVINGS)) ||
 					(entry.note !== undefined && !isAlreadyTrimmedString(entry.note, 1, MAX_MEAL_NOTE_LENGTH))
 				) {
 					return false;

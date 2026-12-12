@@ -31,6 +31,7 @@
 		groupPantryByLocation,
 		listPantryCategories,
 		listPantryLocations,
+		pantryQuantityStep,
 		sortPantryItems,
 		summarizePantryStock,
 		UNASSIGNED_PANTRY_LOCATION_KEY,
@@ -232,6 +233,10 @@
 			const amountText =
 				`${formatRecipeQuantity(item.quantity)}${item.unit ? ` ${item.unit}` : ''}`.trim();
 			const lotQualifier = expiresText ? `expires ${expiresText}` : amountText || undefined;
+			const step = pantryQuantityStep(item.unit, item.quantity);
+			const unitText = normalizeLabelPart(item.unit);
+			const stepText = `${formatRecipeQuantity(step)}${unitText ? ` ${unitText}` : ''}`;
+			const stepQualifier = lotQualifier && lotQualifier !== stepText ? lotQualifier : undefined;
 			map.set(item.id, {
 				useFirst:
 					!editing && !depleted && expiry === 'soon' && item.quantity > 0
@@ -244,10 +249,10 @@
 						? disambiguateDiscardRestock(prefixSafeLabel('Discard & restock', name, lotQualifier))
 						: undefined,
 				dec: !editing
-					? disambiguateDec(prefixSafeLabel('Decrease quantity', name, lotQualifier))
+					? disambiguateDec(prefixSafeLabel('Decrease', `${name} by ${stepText}`, stepQualifier))
 					: undefined,
 				inc: !editing
-					? disambiguateInc(prefixSafeLabel('Increase quantity', name, lotQualifier))
+					? disambiguateInc(prefixSafeLabel('Increase', `${name} by ${stepText}`, stepQualifier))
 					: undefined,
 				stockToggle: !editing
 					? disambiguateStockToggle(
@@ -579,7 +584,16 @@
 	{@const expiry = expiryStatus(item.expires, now)}{@const itemDomId = encodeURIComponent(
 		item.id
 	)}{@const depleted = Number.isFinite(item.quantity) && item.quantity <= 0}{@const rowLabels =
-		pantryRowLabels.get(item.id)}
+		pantryRowLabels.get(item.id)}{@const step = pantryQuantityStep(
+		item.unit,
+		item.quantity
+	)}{@const unitText = normalizeLabelPart(
+		item.unit
+	)}{@const stepText = `${formatRecipeQuantity(step)}${unitText ? ` ${unitText}` : ''}`}{@const fallbackName =
+		normalizeLabelPart(item.name) || 'ingredient'}{@const decLabel =
+		rowLabels?.dec ??
+		prefixSafeLabel('Decrease', `${fallbackName} by ${stepText}`)}{@const incLabel =
+		rowLabels?.inc ?? prefixSafeLabel('Increase', `${fallbackName} by ${stepText}`)}
 	{#if pantryDraft?.id === item.id}<form
 			class="pantry-edit-form"
 			bind:this={pantryEditForm}
@@ -844,8 +858,9 @@
 				class="pantry-step-button"
 				data-pantry-dec={item.id}
 				disabled={depleted}
-				aria-label={rowLabels?.dec ?? prefixSafeLabel('Decrease quantity', item.name)}
-				onclick={() => void adjustPantryQuantity(item, -1)}
+				aria-label={decLabel}
+				title={decLabel}
+				onclick={() => void adjustPantryQuantity(item, -step)}
 				><Minus size={14} aria-hidden="true" /></button
 			><span class="pantry-amount" class:depleted
 				>{formatRecipeQuantity(item.quantity)}{item.unit ? ` ${item.unit}` : ''}</span
@@ -853,8 +868,9 @@
 				type="button"
 				class="pantry-step-button"
 				data-pantry-inc={item.id}
-				aria-label={rowLabels?.inc ?? prefixSafeLabel('Increase quantity', item.name)}
-				onclick={() => void adjustPantryQuantity(item, 1)}
+				aria-label={incLabel}
+				title={incLabel}
+				onclick={() => void adjustPantryQuantity(item, step)}
 				><Plus size={14} aria-hidden="true" /></button
 			>
 		</div>
@@ -1122,7 +1138,13 @@
 			</div>
 		</div>{/if}
 </div>
-<div class="pantry-table">
+<!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable pantry table needs keyboard focus at tablet widths.) -->
+<div
+	class="pantry-table"
+	role={visiblePantry.length ? 'region' : undefined}
+	aria-label={visiblePantry.length ? 'Pantry ingredients table' : undefined}
+	tabindex={visiblePantry.length ? 0 : undefined}
+>
 	{#if pantryDraft}<datalist id="pantry-category-suggestions">
 			{#each pantryCategorySuggestions as suggestion}<option value={suggestion}></option>{/each}
 		</datalist><datalist id="pantry-location-suggestions">
@@ -1488,6 +1510,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: flex-end;
+		flex-wrap: wrap;
 		gap: 8px;
 	}
 	.pantry-stock-toggle {
