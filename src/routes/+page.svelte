@@ -1969,7 +1969,11 @@
 		options?: { preserveCoverQueue?: boolean }
 	) {
 		if (!user || sessionExpired) return;
-		if (!options?.preserveCoverQueue) clearCoverUploadQueueForUser(user);
+		const preserveCoverQueue = options?.preserveCoverQueue ?? true;
+		const retainedCoverIds = preserveCoverQueue
+			? readCoverUploadQueue(safeBrowserStorage('localStorage'), user).ids
+			: [];
+		if (!preserveCoverQueue) clearCoverUploadQueueForUser(user);
 		dismissToast();
 		kitchenPersistence?.flush();
 		if (syncEditable && shouldStageHouseholdKitchen({ user, sessionExpired })) {
@@ -1989,9 +1993,13 @@
 		resumeDialog = '';
 		clearOnlineSearchState();
 		clearHouseholdViewState();
-		abortCoverRestore(true, { clearCache: !options?.preserveCoverQueue });
-		if (options?.preserveCoverQueue) hydrateCoverQueueForUser(user);
-		else void clearCachedCovers();
+		abortCoverRestore(true, { clearCache: retainedCoverIds.length === 0 });
+		if (preserveCoverQueue) {
+			hydrateCoverQueueForUser(user);
+			void clearCachedCoversExcept(retainedCoverIds);
+		} else {
+			void clearCachedCovers();
+		}
 		if (modal && !['auth', 'recover', 'reset', 'settings'].includes(modal)) {
 			openModal('');
 			error = '';
@@ -5491,7 +5499,7 @@
 						if (online) kitchenSync?.failLoad((error as Error).message);
 						markSessionExpired((error as Error).message, { preserveCoverQueue: true });
 					} else if (cachedUser) {
-						void clearCachedCovers();
+						void clearCachedCoversExcept(readCoverUploadQueue(store, cachedUser).ids);
 						kitchenPersistence?.cancel();
 						clearHouseholdViewState();
 						kitchen = createNewUserState();
@@ -6306,7 +6314,12 @@
 					const retainedCoverIds = preserveGuestStaging
 						? collectReferencedCoverIds(initialKitchen)
 						: readCoverUploadQueue(safeBrowserStorage('localStorage'), nextUser).ids;
-					clearCoverUploadQueueForUser(previousUser);
+					if (
+						previousUser &&
+						(previousUser.id !== nextUser.id || previousUser.householdId !== nextUser.householdId)
+					) {
+						clearCoverUploadQueueForUser(previousUser);
+					}
 					abortCoverRestore(true, { clearCache: retainedCoverIds.length === 0 });
 					void clearCachedCoversExcept(retainedCoverIds);
 					const nextOwner = `${nextUser.id}:${nextUser.householdId}`;
@@ -6425,7 +6438,9 @@
 				);
 				void loadModelCatalog();
 			} else {
-				void clearCachedCovers();
+				void clearCachedCoversExcept(
+					readCoverUploadQueue(safeBrowserStorage('localStorage'), authenticatedUser).ids
+				);
 			}
 			const nextStep = resolvePostSetupAction(pendingAIContinuation, isAIReady());
 			const voiceNextStep = resolveVoicePostAuth(pendingVoiceContinuation);
@@ -12937,6 +12952,7 @@
 		const unavailable: string[] = [];
 		let lastError = '';
 		let hitIdentityMismatch = false;
+		let hitSessionExpiry = false;
 		const workerCount = Math.min(3, queue.length);
 
 		const runWorker = async () => {
@@ -13008,6 +13024,14 @@
 						return;
 					}
 					const reason = (cause as Error)?.message || 'Could not upload a cover photo.';
+					if (
+						status === 401 &&
+						handleSessionExpiryFailure(status, { code, error: reason }, reason)
+					) {
+						hitSessionExpiry = true;
+						controller.abort();
+						return;
+					}
 					failed.push(id);
 					failedReasons[id] = reason;
 					lastError = reason;
@@ -13016,7 +13040,7 @@
 		};
 
 		await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-		if (runId !== coverRestoreRunId) return;
+		if (runId !== coverRestoreRunId || hitSessionExpiry) return;
 		if (unavailable.length > 0) {
 			coverManifestTracker.markUnavailable(activeUser.householdId, unavailable);
 		}
@@ -14385,6 +14409,7 @@
 						{detachedRecoveryEntries}
 						{discardRecovery}
 						coverPendingCount={coverPendingIds.length}
+						retryCovers={retryMissingCovers}
 						{dismissMissingCovers}
 						syncNow={() => {
 							void syncKitchenNow();
