@@ -691,7 +691,7 @@ test('savedFilters schema validates, normalizes, enforces fast-path parity, and 
 	assert.equal(isStrictlyNormalizedKitchenState(blankId), false);
 });
 
-test('PantryDeduction preserves optional category, expires, and minQuantity across schema and guest storage', async () => {
+test('PantryDeduction preserves optional category, location, expires, and minQuantity across schema and guest storage', async () => {
 	const { sanitizeKitchenState } = await import('../src/lib/guest-storage.ts');
 	const base = buildFullNormalizedState();
 
@@ -712,6 +712,7 @@ test('PantryDeduction preserves optional category, expires, and minQuantity acro
 						quantity: 500,
 						unit: 'g',
 						category: 'Meat',
+						location: 'Freezer',
 						expires: '2026-12-09',
 						minQuantity: 750
 					}
@@ -724,7 +725,7 @@ test('PantryDeduction preserves optional category, expires, and minQuantity acro
 	assert.equal(parsed.success, true);
 	assert.deepEqual(parsed.data?.meals[0]?.pantryDeductions, withMeta.meals[0]?.pantryDeductions);
 
-	// Whitespace-padded category/expires trim; minQuantity persists and blank optional text is omitted
+	// Whitespace-padded optional text is trimmed, minQuantity persists, and blank values are omitted
 	const padded = {
 		...base,
 		meals: [
@@ -737,6 +738,7 @@ test('PantryDeduction preserves optional category, expires, and minQuantity acro
 						quantity: 500,
 						unit: 'g',
 						category: '  Meat  ',
+						location: '  Freezer  ',
 						expires: '  2026-12-09  ',
 						minQuantity: 750
 					},
@@ -762,6 +764,7 @@ test('PantryDeduction preserves optional category, expires, and minQuantity acro
 			quantity: 500,
 			unit: 'g',
 			category: 'Meat',
+			location: 'Freezer',
 			expires: '2026-12-09',
 			minQuantity: 750
 		},
@@ -786,6 +789,10 @@ test('PantryDeduction preserves optional category, expires, and minQuantity acro
 		assert.equal(appStateSchema.safeParse(invalid).success, false);
 		assert.equal(isStrictlyNormalizedKitchenState(invalid), false);
 	}
+	const tooLongLocation = structuredClone(withMeta);
+	tooLongLocation.meals[0]!.pantryDeductions![0]!.location = 'x'.repeat(101);
+	assert.equal(appStateSchema.safeParse(tooLongLocation).success, false);
+	assert.equal(isStrictlyNormalizedKitchenState(tooLongLocation), false);
 });
 
 test('appStateSchema and validateKitchenState accept fractional servings from 0.25 to 10,000 and reject out-of-range values', () => {

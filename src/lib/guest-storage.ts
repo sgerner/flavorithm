@@ -514,6 +514,10 @@ function sanitizePantryDeduction(value: unknown): PantryDeduction | null {
 		typeof value.category === 'string' && value.category.trim()
 			? value.category.trim().slice(0, 100)
 			: undefined;
+	const location =
+		typeof value.location === 'string' && value.location.trim()
+			? value.location.trim().slice(0, 100)
+			: undefined;
 	const expires =
 		typeof value.expires === 'string' && value.expires.trim()
 			? value.expires.trim().slice(0, 50)
@@ -529,6 +533,7 @@ function sanitizePantryDeduction(value: unknown): PantryDeduction | null {
 		quantity: clampNumber(value.quantity, 0, 1_000_000, 0),
 		unit: clampString(value.unit, 40),
 		...(category !== undefined ? { category } : {}),
+		...(location !== undefined ? { location } : {}),
 		...(expires !== undefined ? { expires } : {}),
 		...(minQuantity !== undefined ? { minQuantity } : {})
 	};

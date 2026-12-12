@@ -5294,6 +5294,7 @@ function consumePantryDetailed(
 		const deducted = roundPantryQuantity(before.quantity - after.quantity);
 		if (Number.isFinite(deducted) && deducted > 0) {
 			const category = before.category.trim().slice(0, 100);
+			const location = canonicalizePantryLocation(before.location);
 			const expires = before.expires?.trim().slice(0, 50);
 			deductions.push({
 				pantryId: before.id,
@@ -5301,6 +5302,7 @@ function consumePantryDetailed(
 				quantity: deducted,
 				unit: before.unit,
 				...(category ? { category } : {}),
+				...(location ? { location } : {}),
 				...(expires ? { expires } : {}),
 				...(before.minQuantity !== undefined ? { minQuantity: before.minQuantity } : {})
 			});
@@ -6149,6 +6151,7 @@ export function creditPantryDeductions(
 		const clampedQty = roundPantryQuantity(Math.min(MAX_SHOPPING_QUANTITY, deduction.quantity));
 		if (!(clampedQty > 0)) continue;
 		const deductionCategory = deduction.category?.trim().slice(0, 100) || undefined;
+		const deductionLocation = canonicalizePantryLocation(deduction.location);
 		const deductionExpires = deduction.expires?.trim().slice(0, 50) || undefined;
 
 		const directLot = nextPantry.find((lot) => lot.id === deduction.pantryId);
@@ -6173,6 +6176,7 @@ export function creditPantryDeductions(
 						name: trimmedName,
 						unit: trimmedUnit
 					}),
+				...(deductionLocation !== undefined ? { location: deductionLocation } : {}),
 				...(deductionExpires !== undefined ? { expires: deductionExpires } : {}),
 				...(deduction.minQuantity !== undefined &&
 				Number.isFinite(deduction.minQuantity) &&
@@ -6209,6 +6213,7 @@ export function creditPantryDeductions(
 						name: trimmedName,
 						unit: trimmedUnit
 					}),
+				...(deductionLocation !== undefined ? { location: deductionLocation } : {}),
 				...(deductionExpires !== undefined ? { expires: deductionExpires } : {}),
 				...(deduction.minQuantity !== undefined &&
 				Number.isFinite(deduction.minQuantity) &&

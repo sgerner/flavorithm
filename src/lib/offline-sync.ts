@@ -3016,6 +3016,7 @@ type MealPantryDeductionDelta = {
 	name: string;
 	unit: string;
 	category?: string;
+	location?: string;
 	expires?: string;
 	minQuantity?: number;
 	baseQuantity: number;
@@ -3088,6 +3089,7 @@ function computeMealPantryDeductionDeltas(
 					name: primaryBase.name,
 					unit: primaryBase.unit,
 					...(primaryBase.category !== undefined ? { category: primaryBase.category } : {}),
+					...(primaryBase.location !== undefined ? { location: primaryBase.location } : {}),
 					...(primaryBase.expires !== undefined ? { expires: primaryBase.expires } : {}),
 					...(primaryBase.minQuantity !== undefined
 						? { minQuantity: primaryBase.minQuantity }
@@ -3103,6 +3105,7 @@ function computeMealPantryDeductionDeltas(
 					name: primaryTarget.name,
 					unit: primaryTarget.unit,
 					...(primaryTarget.category !== undefined ? { category: primaryTarget.category } : {}),
+					...(primaryTarget.location !== undefined ? { location: primaryTarget.location } : {}),
 					...(primaryTarget.expires !== undefined ? { expires: primaryTarget.expires } : {}),
 					...(primaryTarget.minQuantity !== undefined
 						? { minQuantity: primaryTarget.minQuantity }
@@ -3133,6 +3136,7 @@ function computeMealPantryDeductionDeltas(
 			name: ref.name,
 			unit: ref.unit,
 			...(ref.category !== undefined ? { category: ref.category } : {}),
+			...(ref.location !== undefined ? { location: ref.location } : {}),
 			...(ref.expires !== undefined ? { expires: ref.expires } : {}),
 			...(ref.minQuantity !== undefined ? { minQuantity: ref.minQuantity } : {}),
 			baseQuantity,
@@ -3959,6 +3963,7 @@ function reconcileMealPantryDeductions(
 						quantity: creditQty,
 						unit: entry.unit,
 						...(entry.category !== undefined ? { category: entry.category } : {}),
+						...(entry.location !== undefined ? { location: entry.location } : {}),
 						...(entry.expires !== undefined ? { expires: entry.expires } : {}),
 						...(entry.minQuantity !== undefined ? { minQuantity: entry.minQuantity } : {})
 					}
@@ -4027,6 +4032,7 @@ function reconcileMealPantryDeductions(
 				quantity: entry.delta,
 				unit: entry.unit,
 				...(entry.category !== undefined ? { category: entry.category } : {}),
+				...(entry.location !== undefined ? { location: entry.location } : {}),
 				...(entry.expires !== undefined ? { expires: entry.expires } : {}),
 				...(entry.minQuantity !== undefined ? { minQuantity: entry.minQuantity } : {})
 			});
@@ -4042,6 +4048,7 @@ function reconcileMealPantryDeductions(
 					quantity: entry.baseQuantity,
 					unit: entry.unit,
 					...(entry.category !== undefined ? { category: entry.category } : {}),
+					...(entry.location !== undefined ? { location: entry.location } : {}),
 					...(entry.expires !== undefined ? { expires: entry.expires } : {}),
 					...(entry.minQuantity !== undefined ? { minQuantity: entry.minQuantity } : {})
 				});

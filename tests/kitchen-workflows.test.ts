@@ -14316,6 +14316,7 @@ test('reopenMeal and note conversion restore cleared dated lots with expires, ca
 				quantity: 500,
 				unit: 'g',
 				category: 'Meat',
+				location: 'Freezer',
 				expires: '2026-12-09',
 				restockQuantity: 500,
 				minQuantity: 750
@@ -14355,6 +14356,7 @@ test('reopenMeal and note conversion restore cleared dated lots with expires, ca
 			quantity: 500,
 			unit: 'g',
 			category: 'Meat',
+			location: 'Freezer',
 			expires: '2026-12-09',
 			minQuantity: 750
 		}
@@ -14367,6 +14369,7 @@ test('reopenMeal and note conversion restore cleared dated lots with expires, ca
 	assert.ok(restoredLot);
 	assert.equal(restoredLot.expires, '2026-12-09');
 	assert.equal(restoredLot.category, 'Meat');
+	assert.equal(restoredLot.location, 'Freezer');
 	assert.equal(restoredLot.quantity, 500);
 	assert.equal(restoredLot.minQuantity, 750);
 	// Saturday's 2026-12-12 meal cannot use the 2026-12-09 lot, so the 500 g deficit remains intact
@@ -14386,6 +14389,7 @@ test('reopenMeal and note conversion restore cleared dated lots with expires, ca
 	assert.ok(restoredFromNote);
 	assert.equal(restoredFromNote.expires, '2026-12-09');
 	assert.equal(restoredFromNote.category, 'Meat');
+	assert.equal(restoredFromNote.location, 'Freezer');
 	assert.equal(restoredFromNote.minQuantity, 750);
 
 	// Dated deductions falling back past directLot never merge into an undated lot
