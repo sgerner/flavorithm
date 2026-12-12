@@ -3491,11 +3491,11 @@ export type RetireCheckedShoppingContext = {
  * (prioritizing active scopes ahead of historical checked-only scopes) while keeping
  * standalone `recipe:<id>` scopes and manual unscoped rows independent.
  *
- * For `week:*` and `range:*` scopes, dated additions are only eligible if they expire on
- * or after an uncompleted planned meal needing that ingredient in the scope (or on or after
- * `scope.endDate` when meal context is omitted). Note: when a single scope holds both an
- * earlier and a later meal for the same ingredient, this boolean date filter can still
- * over-retire quantities above the earlier meal's requirement.
+ * For `week:*` and `range:*` scopes, dated additions are allocated in chronological meal
+ * order (soonest-expiring lots first) against uncompleted planned meal requirements in the
+ * scope so short-dated lots only retire quantities for meals they can serve (falling back
+ * to `scope.endDate` when meal context is omitted), while undated additions remain eligible
+ * for any checked quantity in the scope.
  */
 export function retireCheckedShoppingItems(
 	shopping: ShoppingItem[],
@@ -3505,10 +3505,8 @@ export function retireCheckedShoppingItems(
 ): ShoppingItem[] {
 	const safeNow = Number.isFinite(now.getTime()) ? now : new Date();
 	const addedByBucket = new Map<string, number>();
-	const mealPlanLotsByBucket = new Map<
-		string,
-		Array<{ remainingBase: number; expiryOrdinal?: number }>
-	>();
+	type RetirementLot = { remainingBase: number; expiryOrdinal?: number };
+	const mealPlanLotsByBucket = new Map<string, RetirementLot[]>();
 	for (const item of additions) {
 		if (!Number.isFinite(item.quantity) || !(item.quantity > 0) || !item.unit.trim()) continue;
 		const status = expiryStatus(item.expires, safeNow);
@@ -3523,7 +3521,7 @@ export function retireCheckedShoppingItems(
 			expiryOrdinal = dateOrdinal(parsedExpiry);
 		}
 		const unit = unitInfo(item.unit);
-		const key = bucketKey(item.name, item.unit);
+		const key = bucketKeyForUnit(item.name, unit);
 		const quantityBase = item.quantity * unit.factor;
 		addedByBucket.set(key, (addedByBucket.get(key) ?? 0) + quantityBase);
 		const lots = mealPlanLotsByBucket.get(key) ?? [];
@@ -3543,34 +3541,73 @@ export function retireCheckedShoppingItems(
 	const recipesById = hasMealContext
 		? new Map(context.recipes!.map((recipe) => [recipe.id, recipe]))
 		: undefined;
-	const earliestMealOrdinalByScope = new Map<string, Map<string, number>>();
+	const todayKey = localCalendarKey(safeNow);
+	const parsedToday = parseCalendarDate(todayKey);
+	const todayOrdinal = parsedToday ? dateOrdinal(parsedToday) : 0;
+	type DatedMealRequirement = {
+		remainingBase: number;
+		mealOrdinal: number;
+		chronologicalOrdinal: number;
+		slotRank: number;
+	};
+	const mealRequirementsByScope = new Map<string, Map<string, DatedMealRequirement[]>>();
 	const scopeEndOrdinalCache = new Map<string, number | undefined>();
 
-	const getEarliestMealOrdinal = (scope: MealPlanScope, key: string): number | undefined => {
-		let scopeMap = earliestMealOrdinalByScope.get(scope.sourceKey);
+	const getScopeMealRequirements = (scope: MealPlanScope, key: string): DatedMealRequirement[] => {
+		let scopeMap = mealRequirementsByScope.get(scope.sourceKey);
 		if (!scopeMap) {
-			scopeMap = new Map<string, number>();
+			scopeMap = new Map<string, DatedMealRequirement[]>();
 			for (const meal of context?.meals ?? []) {
-				if (meal.completedAt || !meal.recipeId) continue;
+				if (
+					meal.completedAt ||
+					!meal.recipeId ||
+					meal.servings === undefined ||
+					!Number.isFinite(meal.servings) ||
+					meal.servings <= 0
+				) {
+					continue;
+				}
 				const mealDate = meal.date.trim();
 				if (!scopeCoversDate(scope, mealDate)) continue;
 				const parsedMealDate = parseCalendarDate(mealDate);
 				if (!parsedMealDate) continue;
-				const mealOrdinal = dateOrdinal(parsedMealDate);
+				const rawMealOrdinal = dateOrdinal(parsedMealDate);
+				const mealOrdinal = Math.max(todayOrdinal, rawMealOrdinal);
 				const recipe = recipesById?.get(meal.recipeId);
 				if (!recipe) continue;
+				const hasServingBaseline = Number.isFinite(recipe.servings) && recipe.servings > 0;
+				if (!hasServingBaseline) continue;
+				const scale = meal.servings / recipe.servings;
+				const slotRank =
+					meal.slot === 'Breakfast'
+						? 0
+						: meal.slot === 'Lunch'
+							? 1
+							: meal.slot === 'Dinner'
+								? 2
+								: 3;
 				for (const ing of recipe.ingredients) {
 					if (!Number.isFinite(ing.quantity) || !(ing.quantity > 0) || !ing.unit.trim()) continue;
-					const ingKey = bucketKey(ing.name, ing.unit);
-					const prev = scopeMap.get(ingKey);
-					if (prev === undefined || mealOrdinal < prev) {
-						scopeMap.set(ingKey, mealOrdinal);
-					}
+					const ingUnit = unitInfo(ing.unit);
+					const ingKey = bucketKeyForUnit(ing.name, ingUnit);
+					const list = scopeMap.get(ingKey) ?? [];
+					list.push({
+						remainingBase: ing.quantity * scale * ingUnit.factor,
+						mealOrdinal,
+						chronologicalOrdinal: rawMealOrdinal,
+						slotRank
+					});
+					scopeMap.set(ingKey, list);
 				}
 			}
-			earliestMealOrdinalByScope.set(scope.sourceKey, scopeMap);
+			for (const list of scopeMap.values()) {
+				list.sort(
+					(a, b) => a.chronologicalOrdinal - b.chronologicalOrdinal || a.slotRank - b.slotRank
+				);
+			}
+			mealRequirementsByScope.set(scope.sourceKey, scopeMap);
 		}
-		return scopeMap.get(key);
+		return scopeMap.get(key) ?? [];
 	};
 
 	const getScopeEndOrdinal = (scope: MealPlanScope): number | undefined => {
@@ -3581,21 +3618,97 @@ export function retireCheckedShoppingItems(
 		return scopeEndOrdinalCache.get(scope.sourceKey);
 	};
 
-	const isLotEligibleForScope = (
-		lot: { remainingBase: number; expiryOrdinal?: number },
-		scope: MealPlanScope,
-		key: string
-	): boolean => {
+	const isLotEligibleWithoutContext = (lot: RetirementLot, scope: MealPlanScope): boolean => {
 		if (lot.expiryOrdinal === undefined) return true;
-		if (hasMealContext) {
-			const earliest = getEarliestMealOrdinal(scope, key);
-			return earliest !== undefined && lot.expiryOrdinal >= earliest;
-		}
 		const scopeEndOrdinal = getScopeEndOrdinal(scope);
 		return scopeEndOrdinal !== undefined && lot.expiryOrdinal >= scopeEndOrdinal;
 	};
 
-	const todayKey = localCalendarKey(safeNow);
+	const computeEligibleMealPlanBase = (
+		lots: readonly RetirementLot[],
+		scope: MealPlanScope,
+		key: string
+	): number => {
+		if (!hasMealContext) {
+			let eligibleSum = 0;
+			for (const lot of lots) {
+				if (lot.remainingBase > 0 && isLotEligibleWithoutContext(lot, scope)) {
+					eligibleSum += lot.remainingBase;
+				}
+			}
+			return eligibleSum;
+		}
+		const requirements = getScopeMealRequirements(scope, key);
+		const lotRem = lots.map((lot) => lot.remainingBase);
+		let eligibleSum = 0;
+		for (const req of requirements) {
+			let need = req.remainingBase;
+			if (!(need > 0)) continue;
+			for (let i = 0; i < lots.length; i++) {
+				if (!(need > 0)) break;
+				const avail = lotRem[i]!;
+				if (!(avail > 0)) continue;
+				const lotExpiry = lots[i]!.expiryOrdinal;
+				if (lotExpiry !== undefined && lotExpiry < req.mealOrdinal) continue;
+				const taken = Math.min(need, avail);
+				lotRem[i] = avail - taken;
+				need -= taken;
+				eligibleSum += taken;
+			}
+		}
+		for (let i = 0; i < lots.length; i++) {
+			if (lots[i]!.expiryOrdinal === undefined && lotRem[i]! > 0) {
+				eligibleSum += lotRem[i]!;
+			}
+		}
+		return eligibleSum;
+	};
+
+	const consumeEligibleMealPlanBase = (
+		lots: RetirementLot[],
+		scope: MealPlanScope,
+		key: string,
+		usedBase: number
+	): void => {
+		let used = usedBase;
+		if (!(used > 0)) return;
+		if (!hasMealContext) {
+			for (const lot of lots) {
+				if (!(used > 0)) break;
+				if (!(lot.remainingBase > 0) || !isLotEligibleWithoutContext(lot, scope)) continue;
+				const taken = Math.min(used, lot.remainingBase);
+				lot.remainingBase -= taken;
+				used -= taken;
+			}
+			return;
+		}
+		const requirements = getScopeMealRequirements(scope, key);
+		for (const req of requirements) {
+			if (!(used > 0)) break;
+			if (!(req.remainingBase > 0)) continue;
+			for (const lot of lots) {
+				if (!(used > 0) || !(req.remainingBase > 0)) break;
+				if (!(lot.remainingBase > 0)) continue;
+				if (lot.expiryOrdinal !== undefined && lot.expiryOrdinal < req.mealOrdinal) continue;
+				const taken = Math.min(used, req.remainingBase, lot.remainingBase);
+				if (taken > 0) {
+					lot.remainingBase -= taken;
+					req.remainingBase -= taken;
+					used -= taken;
+				}
+			}
+		}
+		for (const lot of lots) {
+			if (!(used > 0)) break;
+			if (lot.expiryOrdinal !== undefined || !(lot.remainingBase > 0)) continue;
+			const taken = Math.min(used, lot.remainingBase);
+			if (taken > 0) {
+				lot.remainingBase -= taken;
+				used -= taken;
+			}
+		}
+	};
+
 	const uncheckedScopeKeys = new Set<string>();
 	for (const item of shopping) {
 		if (!item.checked && item.sourceKey) uncheckedScopeKeys.add(item.sourceKey);
@@ -3632,12 +3745,7 @@ export function retireCheckedShoppingItems(
 			for (const key of candidateKeys) {
 				const lots = mealPlanLotsByBucket.get(key);
 				if (!lots) continue;
-				let eligibleSum = 0;
-				for (const lot of lots) {
-					if (lot.remainingBase > 0 && isLotEligibleForScope(lot, scope, key)) {
-						eligibleSum += lot.remainingBase;
-					}
-				}
+				const eligibleSum = computeEligibleMealPlanBase(lots, scope, key);
 				if (eligibleSum > 0) {
 					eligibleBudget.set(key, eligibleSum);
 					initialEligible.set(key, eligibleSum);
@@ -3645,17 +3753,11 @@ export function retireCheckedShoppingItems(
 			}
 			const [surviving] = retireCheckedByScopeBudget([entry.item], () => eligibleBudget);
 			for (const [key, initial] of initialEligible) {
-				let used = initial - (eligibleBudget.get(key) ?? 0);
+				const used = initial - (eligibleBudget.get(key) ?? 0);
 				if (!(used > 0)) continue;
 				const lots = mealPlanLotsByBucket.get(key);
 				if (!lots) continue;
-				for (const lot of lots) {
-					if (!(used > 0)) break;
-					if (!(lot.remainingBase > 0) || !isLotEligibleForScope(lot, scope, key)) continue;
-					const taken = Math.min(used, lot.remainingBase);
-					lot.remainingBase -= taken;
-					used -= taken;
-				}
+				consumeEligibleMealPlanBase(lots, scope, key, used);
 			}
 			if (surviving) {
 				retiredEntries.push({ index: entry.index, item: surviving });

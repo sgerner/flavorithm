@@ -12834,6 +12834,115 @@ test('retireCheckedShoppingItems and addPantryItems guard dated additions by pla
 	assert.deepEqual(withoutContextOnEnd, []);
 });
 
+test('retireCheckedShoppingItems allocates dated lots against dated meal requirements for mixed dates without over-retiring', () => {
+	const now = new Date('2026-12-08T12:00:00Z');
+	const weekScope = 'week:2026-12-07'; // 2026-12-07..2026-12-13
+	const pancakes = recipe({
+		id: 'pancakes',
+		title: 'Pancakes',
+		servings: 2,
+		ingredients: [{ name: 'Milk', quantity: 1, unit: 'cup' }]
+	});
+	const bigChowder = recipe({
+		id: 'big-chowder',
+		title: 'Big Chowder',
+		servings: 2,
+		ingredients: [{ name: 'Milk', quantity: 5, unit: 'cup' }]
+	});
+	const meals: Meal[] = [
+		{
+			id: 'm-thu',
+			date: '2026-12-10',
+			slot: 'Breakfast',
+			recipeId: pancakes.id,
+			servings: 2 // 1 cup needed Dec 10
+		},
+		{
+			id: 'm-sun',
+			date: '2026-12-13',
+			slot: 'Dinner',
+			recipeId: bigChowder.id,
+			servings: 4 // 10 cups needed Dec 13 (scaled 2x)
+		}
+	];
+	const pooledCheckedMilk = shopping('chk-milk', 'Milk', 11, 'cup', true, weekScope);
+
+	// 1. 10 cups expiring Dec 11 can only cover Dec 10's 1 cup, leaving 10 cups checked for Dec 13 (and no bogus unchecked deficit via addPantryItems)
+	const afterMixedDateAdd = addPantryItems(
+		state({
+			pantry: [],
+			recipes: [pancakes, bigChowder],
+			meals,
+			shopping: [pooledCheckedMilk]
+		}),
+		[{ name: 'Milk', quantity: 10, unit: 'cup', category: 'Dairy', expires: '2026-12-11' }],
+		now,
+		() => 'lot-milk-dec11'
+	);
+	assert.equal(afterMixedDateAdd.shopping.length, 1);
+	assert.equal(afterMixedDateAdd.shopping[0]?.checked, true);
+	assert.equal(afterMixedDateAdd.shopping[0]?.quantity, 10);
+	assert.equal(afterMixedDateAdd.shopping[0]?.unit, 'cup');
+
+	// 2. Unit conversion preserved: adding 2400 ml (= 10 cups) expiring Dec 11 retires only 1 cup (240 ml)
+	const afterConvertedAdd = retireCheckedShoppingItems(
+		[pooledCheckedMilk],
+		[{ name: 'Milk', quantity: 2400, unit: 'ml', expires: '2026-12-11' }],
+		now,
+		{ meals, recipes: [pancakes, bigChowder] }
+	);
+	assert.equal(afterConvertedAdd.length, 1);
+	assert.equal(afterConvertedAdd[0]?.checked, true);
+	assert.equal(afterConvertedAdd[0]?.quantity, 10);
+	assert.equal(afterConvertedAdd[0]?.unit, 'cup');
+
+	// 3. Mixed dated + undated lots: Dec 11 lot covers Dec 10 (1 cup) and 4 undated cups cover part of Dec 13 -> 5 cups retired, 6 cups remain
+	const afterDatedAndUndated = retireCheckedShoppingItems(
+		[pooledCheckedMilk],
+		[
+			{ name: 'Milk', quantity: 10, unit: 'cup', expires: '2026-12-11' },
+			{ name: 'Milk', quantity: 4, unit: 'cup' }
+		],
+		now,
+		{ meals, recipes: [pancakes, bigChowder] }
+	);
+	assert.equal(afterDatedAndUndated.length, 1);
+	assert.equal(afterDatedAndUndated[0]?.quantity, 6);
+
+	// 4. Multiple checked rows in the same scope do not double-count Dec 10's 1-cup requirement
+	const splitCheckedRows: ShoppingItem[] = [
+		shopping('chk-milk-1', 'Milk', 1, 'cup', true, weekScope),
+		shopping('chk-milk-2', 'Milk', 10, 'cup', true, weekScope)
+	];
+	const afterSplitRows = retireCheckedShoppingItems(
+		splitCheckedRows,
+		[{ name: 'Milk', quantity: 10, unit: 'cup', expires: '2026-12-11' }],
+		now,
+		{ meals, recipes: [pancakes, bigChowder] }
+	);
+	assert.equal(afterSplitRows.length, 1);
+	assert.equal(afterSplitRows[0]?.id, 'chk-milk-2');
+	assert.equal(afterSplitRows[0]?.quantity, 10);
+
+	// 5. Cross-dimension edited checked row (requirementKey + requirementQuantity) proportionally retires only Dec 10's share
+	const cupBase = domainUnitInfo('cup').factor;
+	const editedBottleRow: ShoppingItem = {
+		...shopping('chk-milk-jug', 'Milk', 11, 'jug', true, weekScope),
+		requirementKey: workflowsMod.shoppingRequirementKey('Milk', 'cup'),
+		requirementQuantity: 11 * cupBase
+	};
+	const afterCrossDim = retireCheckedShoppingItems(
+		[editedBottleRow],
+		[{ name: 'Milk', quantity: 10, unit: 'cup', expires: '2026-12-11' }],
+		now,
+		{ meals, recipes: [pancakes, bigChowder] }
+	);
+	assert.equal(afterCrossDim.length, 1);
+	assert.equal(afterCrossDim[0]?.quantity, 10);
+	assert.equal(afterCrossDim[0]?.unit, 'jug');
+	assert.ok(Math.abs((afterCrossDim[0]?.requirementQuantity ?? 0) - 10 * cupBase) < 1e-6);
+});
+
 test('reopenMeal and note conversion restore cleared dated lots with expires and category without merging into undated lots', () => {
 	const now = new Date('2026-12-08T12:00:00Z');
 	const weekScope = 'week:2026-12-07';
