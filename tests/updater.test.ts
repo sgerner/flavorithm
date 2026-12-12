@@ -1829,8 +1829,30 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 	assert.doesNotMatch(dockerfileUpdater, /\/root\/\.docker/);
 
 	const entrypointScript = readFileSync(updaterEntrypointPath, 'utf8');
-	assert.match(entrypointScript, /find "\$dir" -xdev -depth -user 0 -exec chown -h/);
-	assert.match(entrypointScript, /setpriv[\s\S]*--inh-caps=-all/);
+	assert.match(
+		entrypointScript,
+		/find "\$dir" -xdev -depth -user 0 -exec chown -h "\$\{target_uid\}:\$\{target_gid\}" \{\} \+\s*$/m
+	);
+	assert.doesNotMatch(
+		entrypointScript,
+		/find "\$dir"[^\n]*(?:2>\/dev\/null|\|\|\s*true)/,
+		'updater-entrypoint.sh must not suppress find or chown ownership repair errors'
+	);
+	const setprivCalls = entrypointScript.match(/exec setpriv[\s\S]*?-- "\$@"/g) ?? [];
+	assert.equal(
+		setprivCalls.length,
+		3,
+		'updater-entrypoint.sh must clear capabilities via setpriv on root fallback and both non-root paths'
+	);
+	for (const call of setprivCalls) {
+		assert.match(call, /--inh-caps=-all/);
+		assert.match(call, /--ambient-caps=-all/);
+		assert.match(call, /--bounding-set=-all/);
+	}
+	assert.match(
+		entrypointScript,
+		/if \[ -z "\$target_uid" \]; then\s*\n\s*exec setpriv[\s\S]*?--inh-caps=-all[\s\S]*?--ambient-caps=-all[\s\S]*?--bounding-set=-all[\s\S]*?-- "\$@"\s*\nfi/
+	);
 
 	const updaterScript = readFileSync(updaterScriptPath, 'utf8');
 	assert.doesNotMatch(updaterScript, /\bapk\s+add\b/, 'update.sh must not run live apk add');
@@ -1953,7 +1975,7 @@ test('bakes updater tools in Dockerfile.updater, configures Dependabot, and hard
 	assert.match(updaterBlock, /^\s*cap_drop:\s*\n\s*-\s*ALL\s*$/m);
 	assert.match(
 		updaterBlock,
-		/^\s*cap_add:\s*\n\s*-\s*CHOWN\s*\n\s*-\s*SETGID\s*\n\s*-\s*SETUID\s*$/m
+		/^\s*cap_add:\s*\n\s*-\s*CHOWN\s*\n\s*-\s*DAC_READ_SEARCH\s*\n\s*-\s*SETGID\s*\n\s*-\s*SETPCAP\s*\n\s*-\s*SETUID\s*$/m
 	);
 	assert.doesNotMatch(updaterBlock, /\bDAC_OVERRIDE\b|\bFOWNER\b/);
 	assert.match(updaterBlock, /^\s*security_opt:\s*\n\s*-\s*no-new-privileges:true\s*$/m);
@@ -2686,7 +2708,7 @@ esac
 		writeFileSync(join(mockBinDir, 'docker'), mockDockerScript);
 		chmodSync(join(mockBinDir, 'docker'), 0o755);
 
-		// Seed legacy root-owned (0:0) files and nested 0700 directories under /state and /app
+		// Seed legacy root-owned (0:0) files inside both root-owned and host-owned 0700 directories under /state and /app
 		const seedLegacy = await runContainer([
 			'run',
 			'--rm',
@@ -2702,16 +2724,42 @@ esac
 			[
 				`printf '%s\\n%s\\n' '${initialSha}' '${initialImage}' > /state/deployed-state`,
 				'chmod 0600 /state/deployed-state',
-				'mkdir -p /state/legacy-root-dir /app/legacy-root-dir',
+				'mkdir -p /state/legacy-root-dir /app/legacy-root-dir /state/host-private-dir /app/host-private-dir',
 				'printf "legacy\\n" > /state/legacy-root-dir/nested',
 				'printf "legacy\\n" > /app/legacy-root-dir/nested',
+				'printf "legacy\\n" > /state/host-private-dir/root-owned-file',
+				'printf "legacy\\n" > /app/host-private-dir/root-owned-file',
 				'printf "legacy\\n" > /app/.git/legacy-root-marker',
-				'chmod 0600 /state/legacy-root-dir/nested /app/legacy-root-dir/nested /app/.git/legacy-root-marker',
-				'chmod 0700 /state/legacy-root-dir /app/legacy-root-dir'
+				'chmod 0600 /state/legacy-root-dir/nested /app/legacy-root-dir/nested /state/host-private-dir/root-owned-file /app/host-private-dir/root-owned-file /app/.git/legacy-root-marker',
+				'chmod 0700 /state/legacy-root-dir /app/legacy-root-dir /state/host-private-dir /app/host-private-dir',
+				`chown ${hostUid}:${hostGid} /state/host-private-dir /app/host-private-dir`
 			].join(' && ')
 		]);
 		assert.equal(seedLegacy.code, 0, seedLegacy.stderr);
 		assert.equal(statSync(join(stateDir, 'deployed-state')).uid, 0);
+		assert.equal(statSync(join(stateDir, 'host-private-dir')).uid, hostUid);
+		assert.equal(statSync(join(stateDir, 'host-private-dir')).mode & 0o777, 0o700);
+		assert.equal(statSync(join(stateDir, 'host-private-dir', 'root-owned-file')).uid, 0);
+		assert.equal(statSync(join(appDir, 'host-private-dir')).uid, hostUid);
+		assert.equal(statSync(join(appDir, 'host-private-dir')).mode & 0o777, 0o700);
+		assert.equal(statSync(join(appDir, 'host-private-dir', 'root-owned-file')).uid, 0);
+
+		const capabilityArgs = [
+			'--cap-drop',
+			'ALL',
+			'--cap-add',
+			'CHOWN',
+			'--cap-add',
+			'DAC_READ_SEARCH',
+			'--cap-add',
+			'SETGID',
+			'--cap-add',
+			'SETPCAP',
+			'--cap-add',
+			'SETUID',
+			'--security-opt',
+			'no-new-privileges:true'
+		];
 
 		const runUpdaterInContainer = (nextImage: string, nextHealth: string) =>
 			runContainer([
@@ -2723,16 +2771,7 @@ esac
 				'--read-only',
 				'--tmpfs',
 				'/tmp:rw,noexec,nosuid,size=32m,mode=1777',
-				'--cap-drop',
-				'ALL',
-				'--cap-add',
-				'CHOWN',
-				'--cap-add',
-				'SETGID',
-				'--cap-add',
-				'SETUID',
-				'--security-opt',
-				'no-new-privileges:true',
+				...capabilityArgs,
 				'-w',
 				'/app',
 				'-v',
@@ -2807,8 +2846,66 @@ esac
 		);
 		assert.equal(statSync(join(stateDir, 'legacy-root-dir', 'nested')).uid, hostUid);
 		assert.equal(statSync(join(appDir, 'legacy-root-dir', 'nested')).uid, hostUid);
+		assert.equal(statSync(join(stateDir, 'host-private-dir', 'root-owned-file')).uid, hostUid);
+		assert.equal(statSync(join(appDir, 'host-private-dir', 'root-owned-file')).uid, hostUid);
 		assert.equal(git(appDir, ['rev-parse', 'HEAD']), targetSha);
 		git(appDir, ['fetch', '--no-tags', originDir, 'main']);
+
+		// Verify all Linux capability sets are zeroed on both non-root and root-owned fallback paths
+		const assertAllCapsZero = (statusOutput: string, label: string) => {
+			for (const field of ['CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb']) {
+				assert.match(
+					statusOutput,
+					new RegExp(`^${field}:\\s+0000000000000000$`, 'm'),
+					`${label}: expected ${field} to be 0000000000000000, got:\n${statusOutput}`
+				);
+			}
+		};
+
+		const nonRootCapsRes = await runContainer([
+			'run',
+			'--rm',
+			'--init',
+			'--read-only',
+			'--tmpfs',
+			'/tmp:rw,noexec,nosuid,size=32m,mode=1777',
+			...capabilityArgs,
+			'-v',
+			`${appDir}:/app`,
+			'-v',
+			`${stateDir}:/state`,
+			imageTag,
+			'/bin/sh',
+			'-eu',
+			'-c',
+			'printf "uid=%s gid=%s\\n" "$(id -u)" "$(id -g)" && grep -E "^Cap(Inh|Prm|Eff|Bnd|Amb):" /proc/self/status'
+		]);
+		assert.equal(nonRootCapsRes.code, 0, nonRootCapsRes.stderr);
+		assert.match(nonRootCapsRes.stdout, new RegExp(`^uid=${hostUid} gid=${hostGid}$`, 'm'));
+		assertAllCapsZero(nonRootCapsRes.stdout, 'non-root path');
+
+		const rootFallbackCapsRes = await runContainer([
+			'run',
+			'--rm',
+			'--init',
+			'--read-only',
+			'--tmpfs',
+			'/tmp:rw,noexec,nosuid,size=32m,mode=1777',
+			'--tmpfs',
+			'/app:rw,uid=0,gid=0,mode=0755',
+			'--tmpfs',
+			'/state:rw,uid=0,gid=0,mode=0755',
+			...capabilityArgs,
+			imageTag,
+			'/bin/sh',
+			'-eu',
+			'-c',
+			'printf "uid=%s gid=%s\\n" "$(id -u)" "$(id -g)" && grep -E "^Cap(Inh|Prm|Eff|Bnd|Amb):" /proc/self/status && printf "ok" > /state/probe && cat /state/probe'
+		]);
+		assert.equal(rootFallbackCapsRes.code, 0, rootFallbackCapsRes.stderr);
+		assert.match(rootFallbackCapsRes.stdout, /^uid=0 gid=0$/m);
+		assertAllCapsZero(rootFallbackCapsRes.stdout, 'root-owned fallback path');
+		assert.match(rootFallbackCapsRes.stdout, /ok$/);
 
 		// Part 2: Roll back an unhealthy commit as the host owner and verify 0644 failed-sha + host git access
 		writeFileSync(join(seedDir, 'release.txt'), 'v3-broken\n');
