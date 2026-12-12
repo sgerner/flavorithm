@@ -16,9 +16,11 @@ import {
 } from '../src/lib/kitchen-workflows.ts';
 import {
 	captureJournalWriterRefs,
+	causallyIncludesDelta,
 	clearPendingJournalRecords,
 	cloneKitchenValue,
 	composePendingKitchenJournalForSync,
+	derivePostHandoffBase,
 	filterUnfoldedJournalRecords,
 	isKitchenState,
 	jsonEqual,
@@ -35,7 +37,12 @@ import {
 	writePending,
 	writePendingJournal
 } from '../src/lib/offline-sync.ts';
-import { isStrictlyNormalizedKitchenState, validateKitchenState } from '../src/lib/state-schema.ts';
+import {
+	appStateSchema,
+	isStrictlyNormalizedKitchenState,
+	MAX_MENUS,
+	validateKitchenState
+} from '../src/lib/state-schema.ts';
 import type { AppState, Meal, Recipe } from '../src/lib/types.ts';
 
 function createSeededRng(seed: number): () => number {
@@ -4997,4 +5004,175 @@ test('mergeKitchenStates preserves pantry minQuantity alongside concurrent quant
 	assert.equal(merged.state.pantry[0]?.quantity, 200);
 	assert.equal(merged.state.pantry[0]?.minQuantity, 500);
 	assert.ok(validateKitchenState(merged.state));
+});
+
+test('mergeKitchenStates handles optional kitchen.menus deletion, empty omission, and MAX_MENUS capacity conflicts', () => {
+	const menuA = {
+		id: 'menu-a',
+		name: 'Weeknight Favorites',
+		days: 2,
+		items: [{ dayOffset: 0, slot: 'Dinner', note: 'Pasta night' }]
+	};
+	const menuB = {
+		id: 'menu-b',
+		name: 'Sunday Prep',
+		days: 3,
+		items: [{ dayOffset: 1, slot: 'Lunch', note: 'Grain bowls' }]
+	};
+
+	// 1. Deleting the last menu on one branch while adding a new menu on another branch merges cleanly
+	const baseOne = createNewUserState();
+	baseOne.menus = [menuA];
+	const localDeletedLast = createNewUserState();
+	const remoteAddedSecond = structuredClone(baseOne);
+	remoteAddedSecond.menus = [menuA, menuB];
+
+	const mergedDeleteAndAdd = mergeKitchenStates(baseOne, localDeletedLast, remoteAddedSecond);
+	assert.equal(mergedDeleteAndAdd.conflicts.length, 0);
+	assert.deepEqual(
+		mergedDeleteAndAdd.state.menus?.map((m) => m.id),
+		['menu-b']
+	);
+	assert.ok(appStateSchema.safeParse(mergedDeleteAndAdd.state).success);
+
+	// 2. Deleting two different menus concurrently so zero remain omits `menus` from merged AppState
+	const baseTwo = createNewUserState();
+	baseTwo.menus = [menuA, menuB];
+	const localDeletedA = structuredClone(baseTwo);
+	localDeletedA.menus = [menuB];
+	const remoteDeletedB = structuredClone(baseTwo);
+	remoteDeletedB.menus = [menuA];
+
+	const mergedEmpty = mergeKitchenStates(baseTwo, localDeletedA, remoteDeletedB);
+	assert.equal(mergedEmpty.conflicts.length, 0);
+	assert.equal(Object.hasOwn(mergedEmpty.state, 'menus'), false);
+	assert.equal(mergedEmpty.state.menus, undefined);
+	assert.ok(appStateSchema.safeParse(mergedEmpty.state).success);
+
+	// 3. Merging 30 local menus and 25 remote menus surfaces a kitchen.menus conflict and stays schema-valid
+	const emptyBase = createNewUserState();
+	const makeMenus = (prefix: string, count: number) =>
+		Array.from({ length: count }, (_, idx) => ({
+			id: `${prefix}-${idx}`,
+			name: `${prefix} Menu ${idx + 1}`,
+			days: 1,
+			items: [{ dayOffset: 0, slot: 'Dinner', note: `Meal ${idx + 1}` }]
+		}));
+	const localThirty = createNewUserState();
+	localThirty.menus = makeMenus('local', 30);
+	const remoteTwentyFive = createNewUserState();
+	remoteTwentyFive.menus = makeMenus('remote', 25);
+
+	const mergedPreferRemote = mergeKitchenStates(emptyBase, localThirty, remoteTwentyFive, 'remote');
+	assert.deepEqual(
+		mergedPreferRemote.conflicts.map((entry) => entry.path),
+		['kitchen.menus']
+	);
+	assert.equal(mergedPreferRemote.state.menus?.length, 25);
+	assert.ok((mergedPreferRemote.state.menus?.length ?? 0) <= MAX_MENUS);
+	assert.ok(appStateSchema.safeParse(mergedPreferRemote.state).success);
+
+	const mergedPreferLocal = mergeKitchenStates(emptyBase, localThirty, remoteTwentyFive, 'local');
+	assert.deepEqual(
+		mergedPreferLocal.conflicts.map((entry) => entry.path),
+		['kitchen.menus']
+	);
+	assert.equal(mergedPreferLocal.state.menus?.length, 30);
+	assert.ok((mergedPreferLocal.state.menus?.length ?? 0) <= MAX_MENUS);
+	assert.ok(appStateSchema.safeParse(mergedPreferLocal.state).success);
+});
+
+test('mergePendingKitchenJournal, causallyIncludesDelta, and derivePostHandoffBase support optional kitchen.menus', () => {
+	const menuA = {
+		id: 'tab-menu-a',
+		name: 'Tab A Menu',
+		days: 2,
+		items: [{ dayOffset: 0, slot: 'Dinner', note: 'Tacos' }]
+	};
+	const menuB = {
+		id: 'tab-menu-b',
+		name: 'Tab B Menu',
+		days: 2,
+		items: [{ dayOffset: 0, slot: 'Lunch', note: 'Salad' }]
+	};
+	const menuC = {
+		id: 'tab-menu-c',
+		name: 'Tab C Menu',
+		days: 1,
+		items: [{ dayOffset: 0, slot: 'Breakfast', note: 'Pancakes' }]
+	};
+
+	// 1. Multi-tab offline menu creations from empty state compose cleanly and preserve both menus
+	const emptyBase = createNewUserState();
+	const tabALocal = createNewUserState();
+	tabALocal.menus = [menuA];
+	const tabBLocal = createNewUserState();
+	tabBLocal.menus = [menuB];
+
+	const records: PendingJournalRecord[] = [
+		{
+			writerId: 'tab-a',
+			keys: [],
+			pending: {
+				userId: 'u-1',
+				householdId: 'h-1',
+				base: emptyBase,
+				local: tabALocal,
+				etag: '"e1"',
+				createdAt: 1000,
+				updatedAt: 1000
+			}
+		},
+		{
+			writerId: 'tab-b',
+			keys: [],
+			pending: {
+				userId: 'u-1',
+				householdId: 'h-1',
+				base: emptyBase,
+				local: tabBLocal,
+				etag: '"e1"',
+				createdAt: 2000,
+				updatedAt: 2000
+			}
+		}
+	];
+
+	const journalMerged = mergePendingKitchenJournal(records, emptyBase);
+	assert.equal(journalMerged.conflicts.length, 0);
+	assert.deepEqual(journalMerged.state.menus?.map((m) => m.id).sort(), [
+		'tab-menu-a',
+		'tab-menu-b'
+	]);
+	assert.ok(appStateSchema.safeParse(journalMerged.state).success);
+
+	// 2. causallyIncludesDelta handles undefined <-> non-empty transitions without false negatives
+	const targetWithAB = createNewUserState();
+	targetWithAB.menus = [menuA, menuB];
+	assert.equal(causallyIncludesDelta(emptyBase, tabALocal, targetWithAB), true);
+
+	const baseWithA = createNewUserState();
+	baseWithA.menus = [menuA];
+	const targetWithOnlyB = createNewUserState();
+	targetWithOnlyB.menus = [menuB];
+	// Local deleted last menu A (menus -> undefined); target has B without A
+	assert.equal(causallyIncludesDelta(baseWithA, emptyBase, targetWithOnlyB), true);
+	// Target still has A, so deletion is not causally included
+	assert.equal(causallyIncludesDelta(baseWithA, emptyBase, targetWithAB), false);
+
+	// 3. derivePostHandoffBase derives a clean base without unnecessary needsPeerSupersede
+	const nextLocalABC = createNewUserState();
+	nextLocalABC.menus = [menuA, menuB, menuC];
+	const handoff = derivePostHandoffBase(emptyBase, tabALocal, targetWithAB, nextLocalABC);
+	assert.equal(handoff.needsPeerSupersede, false);
+	assert.deepEqual(
+		handoff.base.menus?.map((m) => m.id),
+		['tab-menu-b']
+	);
+	assert.ok(appStateSchema.safeParse(handoff.base).success);
+
+	// When derived handoff base has no menus left, menus is omitted
+	const handoffEmptyBase = derivePostHandoffBase(emptyBase, tabALocal, tabALocal, tabALocal);
+	assert.equal(handoffEmptyBase.needsPeerSupersede, false);
+	assert.equal(Object.hasOwn(handoffEmptyBase.base, 'menus'), false);
 });
