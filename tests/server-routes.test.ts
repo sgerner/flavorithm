@@ -598,6 +598,72 @@ test('/api/auth completes logout without clientAddress and returns 403 for other
 	assert.match(loggedOut.response.headers.get('cache-control') ?? '', /no-store/);
 });
 
+test('/api/auth sets secure session cookie from ORIGIN even over internal http requests and when event.url is omitted', async () => {
+	const previousOrigin = process.env.ORIGIN;
+	const previousAuthMode = process.env.FLAVORITHM_AUTH_MODE;
+	try {
+		process.env.FLAVORITHM_AUTH_MODE = 'local';
+		process.env.ORIGIN = 'https://kitchen.example.test';
+		const jar = cookieJar();
+		const request = new Request('http://127.0.0.1:3000/api/auth', {
+			method: 'POST',
+			headers: {
+				origin: 'http://127.0.0.1:3000',
+				'content-type': 'application/json'
+			},
+			body: JSON.stringify({
+				action: 'register',
+				name: 'Origin Cookie User',
+				email: 'origin-cookie@example.test',
+				password: 'secure password for origin cookie'
+			})
+		});
+		const response = await authApiRoute.POST({
+			request,
+			locals: { user: null, authMode: 'local' },
+			cookies: jar.cookies,
+			getClientAddress: () => '203.0.113.55'
+		} as never);
+		assert.equal(response.status, 201);
+		assert.equal(jar.setCalls.length, 1);
+		assert.equal(jar.setCalls[0]?.name, 'flavorithm_session');
+		assert.equal(jar.setCalls[0]?.options.secure, true);
+		assert.equal(jar.setCalls[0]?.options.httpOnly, true);
+		assert.equal(jar.setCalls[0]?.options.sameSite, 'lax');
+		assert.equal(jar.setCalls[0]?.options.path, '/');
+
+		process.env.ORIGIN = 'http://127.0.0.1:3000';
+		const loginJar = cookieJar();
+		const loginRequest = new Request('http://127.0.0.1:3000/api/auth', {
+			method: 'POST',
+			headers: {
+				origin: 'http://127.0.0.1:3000',
+				'content-type': 'application/json'
+			},
+			body: JSON.stringify({
+				action: 'login',
+				email: 'origin-cookie@example.test',
+				password: 'secure password for origin cookie'
+			})
+		});
+		const loginResponse = await authApiRoute.POST({
+			request: loginRequest,
+			url: new URL(loginRequest.url),
+			locals: { user: null, authMode: 'local' },
+			cookies: loginJar.cookies,
+			getClientAddress: () => '203.0.113.55'
+		} as never);
+		assert.equal(loginResponse.status, 200);
+		assert.equal(loginJar.setCalls.length, 1);
+		assert.equal(loginJar.setCalls[0]?.options.secure, false);
+	} finally {
+		if (previousOrigin === undefined) delete process.env.ORIGIN;
+		else process.env.ORIGIN = previousOrigin;
+		if (previousAuthMode === undefined) delete process.env.FLAVORITHM_AUTH_MODE;
+		else process.env.FLAVORITHM_AUTH_MODE = previousAuthMode;
+	}
+});
+
 function assertAuthHtmlError(
 	response: Response,
 	body: string,

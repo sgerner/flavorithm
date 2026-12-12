@@ -1,6 +1,7 @@
 import type { RequestHandler } from './$types';
 import { ApiError, clientAddress, consumeRateLimit, getSessionBinding } from '#lib/server/db.ts';
 import { ChatGPTOAuthError, handleHostedChatGPTCallback } from '#lib/server/chatgpt-oauth.ts';
+import { SESSION_COOKIE } from '#lib/server/sso.ts';
 
 export const GET: RequestHandler = async (event) => {
 	try {
@@ -14,7 +15,7 @@ export const GET: RequestHandler = async (event) => {
 		consumeRateLimit(`chatgpt-oauth-callback:${address}`, 30, 15 * 60 * 1000);
 		return await handleHostedChatGPTCallback(event.url, {
 			userId: event.locals.user?.id ?? null,
-			sessionBinding: getSessionBinding(event.cookies.get('flavorithm_session'))
+			sessionBinding: getSessionBinding(event.cookies.get(SESSION_COOKIE))
 		});
 	} catch (error) {
 		if (error instanceof ApiError) {

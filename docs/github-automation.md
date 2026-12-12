@@ -1,10 +1,13 @@
 # GitHub automation
 
-CI (`.github/workflows/ci.yml`) checks Svelte and TypeScript (service worker, Node modules, `server.mjs`, and scripts), offline `.husky/pre-commit`, POSIX `deploy/skynet/*.sh`, and workflow `run:` shell syntax and portability checks (`npm run check`), tests (pinning the full `npm test` suite to `TZ=UTC` and running date-sensitive suites in fresh processes under `TZ=Pacific/Honolulu`, `TZ=Asia/Tokyo`, and `TZ=Pacific/Kiritimati`), and the production build. It runs host `npm run test:smoke` and `npm run test:sso` (covering both `proxy` and `oidc` modes) against `./build/handler.js` before `docker build`, builds the production and updater containers (`flavorithm:ci` and `flavorithm-updater:ci`), smoke-tests the hardened `flavorithm:ci` production container in `local`, `proxy`, and `oidc` modes via `FLAVORITHM_SMOKE_URL`, and runs a hardened `deploy/skynet/update.sh` smoke test inside `flavorithm-updater:ci` on pushes and pull requests. Separate TypeScript configs exclude DOM types from Node and server modules. Runs use Ubuntu 24.04 and Node 24, have a 20-minute timeout, and cancel superseded pull-request runs while letting `main`, manual, and scheduled runs finish. Workflows pin GitHub Actions to full 40-character commit SHAs with `# vX.Y.Z` version comments.
+CI (`.github/workflows/ci.yml`) checks Svelte and TypeScript (service worker, Node modules, `server.mjs`, and scripts), offline `.husky/pre-commit`, POSIX `deploy/skynet/*.sh`, workflow `run:` shell syntax and portability checks, and container image `@sha256:` digest pinning across `Dockerfile`, `deploy/skynet/Dockerfile.updater`, and `deploy/skynet/compose.override.yml` (`npm run check`), tests (pinning the full `npm test` suite to `TZ=UTC` and running date-sensitive suites in fresh processes under `TZ=Pacific/Honolulu`, `TZ=Asia/Tokyo`, and `TZ=Pacific/Kiritimati`), and the production build. It runs host `npm run test:smoke` and `npm run test:sso` (covering both `proxy` and `oidc` modes) against `./build/handler.js` before `docker build`, builds the production and updater containers (`flavorithm:ci` and `flavorithm-updater:ci`), smoke-tests the hardened `flavorithm:ci` production container in `local`, `proxy`, and `oidc` modes via `FLAVORITHM_SMOKE_URL`, and runs a hardened `deploy/skynet/update.sh` smoke test inside `flavorithm-updater:ci` on pushes and pull requests. Separate TypeScript configs exclude DOM types from Node and server modules. Runs use Ubuntu 24.04 and Node 24, have a 20-minute timeout, and cancel superseded pull-request runs while letting `main`, manual, and scheduled runs finish. Workflows pin GitHub Actions to full 40-character commit SHAs with `# vX.Y.Z` version comments.
 
 Dependabot checks npm packages, GitHub Actions, `Dockerfile`,
 `deploy/skynet/Dockerfile.updater`, and `deploy/skynet/compose.override.yml`
-weekly. Minor and patch `prettier*`
+weekly. `Dockerfile` pins a single shared `base` stage to an exact Node.js
+version tag and `@sha256:` digest (matching `deploy/skynet/Dockerfile.updater`
+and external images in `deploy/skynet/compose.override.yml`), enforced offline
+by `npm run check` (`scripts/verify-container-pins.mjs`). Minor and patch `prettier*`
 updates are isolated in a `formatters` group, other minor and patch npm updates
 share `compatible-updates`, and major npm updates remain separate for review.
 GitHub Actions updates in `.github/dependabot.yml` open weekly grouped pull
@@ -46,15 +49,19 @@ broken `sha-<commit>` tag. Once verified, `publish` authenticates with
 `--password-stdin`, logs out of `ghcr.io` on `EXIT`, retries transient
 `docker login ghcr.io` and `docker push` errors up to three times with bounded
 exponential backoff, and fails immediately on permanent `401`, `403`, or
-`denied` errors. Job conditionals skip the gate runner on failed, fork,
-pull-request, scheduled, and manual CI or Security `workflow_run` events, so
-non-push CI and Security runs cannot trigger publication. To recover a missed
+`denied` errors. Top-level concurrency routes ineligible runs (failed, fork,
+pull-request, scheduled, manual CI or Security `workflow_run` events, and
+non-`main` or empty-SHA dispatches) into isolated per-run concurrency groups so
+skipped runs cannot cancel or evict queued `main` releases, and job conditionals
+skip the gate runner on those events as defense in depth so non-push CI and
+Security runs cannot trigger publication. To recover a missed
 `main` release, `Publish container` can be dispatched manually on `main` with a
 full 40-character `commit_sha`; the gate verifies that the commit is on `main`
 (`identical` or `behind`), has passing CI and Security `push` runs on `main`,
 and does not already exist in GHCR before exporting the verified SHA to
-`publish`. Per-commit concurrency and commit tags avoid duplicate pushes or a
-delayed run overwriting a newer release tag. The workflow uses the built-in
+`publish`. Per-commit concurrency for qualifying runs and commit tags avoid
+duplicate pushes or a delayed run overwriting a newer release tag. The workflow
+uses the built-in
 GITHUB_TOKEN, so no registry password needs to be configured. Package visibility
 and access are controlled separately in GitHub Packages; publishing does not
 make a package public.
