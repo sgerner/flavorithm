@@ -896,9 +896,59 @@ main {
 	font-size: 14px;
 	color: var(--ink);
 }
-.batch-hidden-note {
+.batch-hidden-warning {
+	flex: 1 0 100%;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px 12px;
+	padding: 6px 12px;
+	background: var(--warning-surface);
+	color: var(--warning-ink);
+	border: 1px solid var(--warning-ink);
 	font-size: 13px;
+	line-height: 1.4;
+}
+.batch-hidden-warning .batch-drop-hidden {
+	padding: 6px 0;
+	background: var(--warning-surface);
+	color: var(--warning-ink);
+	font-weight: 700;
+	text-decoration: underline;
+	text-underline-offset: 2px;
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+.batch-delete-list {
+	margin: 12px 0 0;
+	padding: 10px 14px 10px 28px;
+	list-style: disc;
+	background: var(--wash);
+	color: var(--ink);
+	border: 1px solid var(--line);
+	font-size: 14px;
+	line-height: 1.5;
+	display: grid;
+	gap: 4px;
+}
+.batch-delete-more {
+	list-style: none;
+	margin-left: -14px;
 	color: var(--muted);
+	background: var(--wash);
+	font-size: 13px;
+	font-weight: 600;
+}
+.batch-delete-hidden-warning {
+	margin: 12px 0 0;
+	padding: 10px 12px;
+	background: var(--warning-surface);
+	color: var(--warning-ink);
+	border: 1px solid var(--warning-ink);
+	font-size: 13px;
+	line-height: 1.45;
+	font-weight: 600;
 }
 .batch-count-badge {
 	display: inline-grid;
@@ -1496,6 +1546,13 @@ span.cuisine-badge {
 	color: var(--green);
 	margin-left: auto;
 	font-size: 14px;
+}
+.recipe-meta .pantry-match.ready {
+	color: var(--green);
+	font-weight: 500;
+}
+.recipe-meta .pantry-match.partial {
+	color: var(--muted);
 }
 .browse-link {
 	display: flex;
@@ -6145,6 +6202,8 @@ textarea[aria-invalid='true'] {
 	.flavor-dialog,
 	.recipe-dialog,
 	.batch-recipe-bar,
+	.batch-hidden-warning,
+	.batch-delete-hidden-warning,
 	.batch-tag-popover,
 	.select-recipe-box {
 		border: 1px solid CanvasText;
