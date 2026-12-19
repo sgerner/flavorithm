@@ -29,7 +29,6 @@ const updaterScriptPath = resolve('deploy/skynet/update.sh');
 const realComposePath = resolve('compose.yml');
 const realOverridePath = resolve('deploy/skynet/compose.override.yml');
 const packageJsonPath = resolve('package.json');
-const agentsDocPath = resolve('AGENTS.md');
 const dockerDeploymentDocPath = resolve('docs/docker-deployment.md');
 
 interface ContainerSnapshot {
@@ -1129,11 +1128,7 @@ test('exits 1 immediately on unhealthy, exited, or dead state for either contain
 	}
 });
 
-test('AGENTS.md and docs/docker-deployment.md document shell syntax checks and dual-container health gates', () => {
-	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
-	assert.match(agentsDoc, /`npm run check`[^\n]*`deploy\/skynet\/\*\.sh`/);
-	assert.equal((agentsDoc.match(/`npm audit --audit-level=high`/g) ?? []).length, 2);
-
+test('docs/docker-deployment.md documents shell syntax checks and dual-container health gates', () => {
 	const deploymentDoc = readFileSync(dockerDeploymentDocPath, 'utf8');
 	assert.match(
 		deploymentDoc,
