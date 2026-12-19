@@ -225,6 +225,7 @@ jobs:
             --tmpfs /tmp:rw,noexec,nosuid,size=32m,mode=1777 \
             --cap-drop ALL \
             --security-opt no-new-privileges:true \
+            --user 65534:65534 \
             flavorithm-updater:ci \
             /bin/sh -eu -c 'docker --version && docker compose version && git --version && curl --version | head -n 1 && jq --version && setpriv --version'
 

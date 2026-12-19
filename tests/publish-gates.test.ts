@@ -2537,8 +2537,8 @@ test('workflow validator enforces YAML validity, repo CI security policies, and 
 		{
 			label: 'mismatched codeql-action SHAs within job',
 			yaml: liveSecurity.replace(
-				'uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5',
-				'uses: github/codeql-action/analyze@0000000000000000000000000000000000000000 # v4.39.5'
+				/uses: github\/codeql-action\/analyze@[a-f0-9]{40}/,
+				'uses: github/codeql-action/analyze@0000000000000000000000000000000000000000'
 			),
 			expectedError: /codeql-action.*same commit SHA/
 		},
@@ -2702,8 +2702,8 @@ test('workflow validator enforces YAML validity, repo CI security policies, and 
 		{
 			label: 'mixed-case GitHub/CodeQL-Action with mismatched SHA',
 			yaml: liveSecurity.replace(
-				'uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5',
-				'uses: GitHub/CodeQL-Action/analyze@0000000000000000000000000000000000000000 # v4.39.5'
+				/uses: github\/codeql-action\/analyze@[a-f0-9]{40}/,
+				'uses: GitHub/CodeQL-Action/analyze@0000000000000000000000000000000000000000'
 			),
 			expectedError: /codeql-action.*same commit SHA/
 		},
