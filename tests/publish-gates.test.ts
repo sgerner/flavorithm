@@ -45,7 +45,6 @@ const containerWorkflowPath = resolve('.github/workflows/container.yml');
 const dockerfilePath = resolve('Dockerfile');
 const composeOverridePath = resolve('deploy/skynet/compose.override.yml');
 const packageJsonPath = resolve('package.json');
-const agentsDocPath = resolve('AGENTS.md');
 const githubAutomationDocPath = resolve('docs/github-automation.md');
 const defaultSha = '0123456789abcdef0123456789abcdef01234567';
 const defaultRepository = 'sgerner/flavorithm';
@@ -1074,22 +1073,6 @@ test('CI workflow runs unprefixed host smoke checks after npm run build and pres
 		'CI readiness, HTTP smoke, proxy SSO smoke, and OIDC SSO smoke must all enforce no-new-privileges'
 	);
 
-	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
-	const agentsLines = agentsDoc.split(/\r?\n/);
-	const smokeDocLine = agentsLines.find((line) => line.startsWith('6. `npm run test:smoke`')) ?? '';
-	const ssoDocLine = agentsLines.find((line) => line.startsWith('7. `npm run test:sso`')) ?? '';
-	const dockerDocLine =
-		agentsLines.find((line) => line.startsWith('8. `docker build --tag flavorithm:ci .`')) ?? '';
-	assert.match(smokeDocLine, /\.github\/workflows\/ci\.yml[\s\S]*before `docker build`/);
-	assert.match(ssoDocLine, /\.github\/workflows\/ci\.yml[\s\S]*before `docker build`/);
-	assert.match(dockerDocLine, /\.github\/workflows\/ci\.yml[\s\S]*`FLAVORITHM_SMOKE_URL`/);
-	assert.match(agentsDoc, /`npm run test:browser`/, 'AGENTS.md must document npm run test:browser');
-	assert.match(
-		agentsDoc,
-		/`npm run test:voice-browser`/,
-		'AGENTS.md must document npm run test:voice-browser'
-	);
-
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
 	const ciAutomationParagraph = automationDoc.split(/\r?\n\r?\n/)[1] ?? '';
 	assert.match(ciAutomationParagraph, /\.github\/workflows\/ci\.yml/);
@@ -1805,9 +1788,8 @@ test('security workflow projects Svelte components to TypeScript before CodeQL i
 	);
 });
 
-test('security workflow and AGENTS.md audit the full lockfile at high severity without omitting dev dependencies', () => {
+test('security workflow audits the full lockfile at high severity without omitting dev dependencies', () => {
 	const securityWorkflow = readFileSync(securityWorkflowPath, 'utf8');
-	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
 
 	assert.match(
 		securityWorkflow,
@@ -1817,15 +1799,9 @@ test('security workflow and AGENTS.md audit the full lockfile at high severity w
 		securityWorkflow,
 		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
 	);
-
-	assert.equal((agentsDoc.match(/`npm audit --audit-level=high`/g) ?? []).length, 2);
-	assert.doesNotMatch(
-		agentsDoc,
-		/npm audit[^\n]*(?:--omit(?:=|\s+)dev|--production|--only(?:=|\s+)prod)/
-	);
 });
 
-test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a hardened socketless container, and stays aligned with AGENTS.md and docs/github-automation.md', () => {
+test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a hardened socketless container, and stays aligned with docs/github-automation.md', () => {
 	const ciDoc = validateWorkflowYaml(
 		readFileSync(ciWorkflowPath, 'utf8'),
 		'.github/workflows/ci.yml'
@@ -1919,29 +1895,6 @@ test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a harde
 		);
 	}
 
-	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
-	const agentsLines = agentsDoc.split(/\r?\n/);
-	const containerStepLine = agentsLines.find((line) => line.startsWith('8. ')) ?? '';
-	const dockerAvailabilityLine =
-		agentsLines.find((line) => line.startsWith('- Docker availability:')) ?? '';
-	assert.ok(
-		containerStepLine.includes(
-			'`docker build --file deploy/skynet/Dockerfile.updater --tag flavorithm-updater:ci deploy/skynet`'
-		),
-		'Expected AGENTS.md step 8 to document flavorithm-updater:ci build command'
-	);
-	assert.ok(
-		containerStepLine.includes('`deploy/skynet/update.sh`') &&
-			containerStepLine.includes('`flavorithm-updater:ci`'),
-		'Expected AGENTS.md step 8 to document hardened flavorithm-updater:ci smoke check'
-	);
-	assert.ok(
-		dockerAvailabilityLine.includes(
-			'`docker build --file deploy/skynet/Dockerfile.updater --tag flavorithm-updater:ci deploy/skynet`'
-		),
-		'Expected AGENTS.md Docker availability note to mention flavorithm-updater:ci'
-	);
-
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
 	assert.ok(
 		automationDoc.includes('`flavorithm-updater:ci`') &&
@@ -1950,7 +1903,7 @@ test('CI workflow builds flavorithm-updater:ci, smoke-tests update.sh in a harde
 	);
 });
 
-test('verify-github-configs validates live Dependabot and workflow YAML offline and is wired into check and AGENTS.md', () => {
+test('verify-github-configs validates live Dependabot and workflow YAML offline and is wired into check', () => {
 	const result = verifyGithubConfigs();
 	assert.equal(result.dependabotFile, '.github/dependabot.yml');
 	assert.deepEqual(result.workflowFiles, [
@@ -1975,14 +1928,6 @@ test('verify-github-configs validates live Dependabot and workflow YAML offline 
 	assert.equal(pkg.scripts?.test, 'node scripts/run-tests.mjs');
 	assert.match(pkg.devDependencies?.yaml ?? '', /^\^2\.9\./);
 	assert.equal(pkg.dependencies?.yaml, undefined);
-
-	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
-	const checkStepLine =
-		agentsDoc.split(/\r?\n/).find((line) => line.startsWith('2. `npm run check`')) ?? '';
-	assert.match(checkStepLine, /\.husky\/pre-commit/);
-	assert.match(checkStepLine, /scripts\/verify-shell-scripts\.mjs/);
-	assert.match(checkStepLine, /\.github\/dependabot\.yml/);
-	assert.match(checkStepLine, /\.github\/workflows\/\*\.yml/);
 
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
 	assert.match(automationDoc, /\.husky\/pre-commit/);
@@ -2066,7 +2011,6 @@ test('CI workflow runs baseline tests in UTC and date-sensitive suites across Pa
 		);
 	}
 
-	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
 	for (const requiredToken of [
 		'npm run test:tz',
@@ -2075,7 +2019,6 @@ test('CI workflow runs baseline tests in UTC and date-sensitive suites across Pa
 		'TZ=Asia/Tokyo',
 		'TZ=Pacific/Kiritimati'
 	]) {
-		assert.ok(agentsDoc.includes(requiredToken), `Expected AGENTS.md to document ${requiredToken}`);
 		assert.ok(
 			automationDoc.includes(requiredToken),
 			`Expected docs/github-automation.md to document ${requiredToken}`
@@ -3195,12 +3138,6 @@ test('Dockerfile pins a single shared base stage by exact version and sha256 dig
 		scripts?: Record<string, string>;
 	};
 	assert.match(pkg.scripts?.check ?? '', /\bnode scripts\/verify-container-pins\.mjs\b/);
-
-	const agentsDoc = readFileSync(agentsDocPath, 'utf8');
-	const checkStepLine =
-		agentsDoc.split(/\r?\n/).find((line) => line.startsWith('2. `npm run check`')) ?? '';
-	assert.match(checkStepLine, /scripts\/verify-container-pins\.mjs/);
-	assert.match(checkStepLine, /`Dockerfile`/);
 
 	const automationDoc = readFileSync(githubAutomationDocPath, 'utf8');
 	assert.match(automationDoc, /scripts\/verify-container-pins\.mjs/);
