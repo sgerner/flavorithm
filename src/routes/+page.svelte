@@ -15266,12 +15266,15 @@
 				</div>
 			</header>
 			<div class="main-content">
-				{#if activeCookingBarSession}{@const cookingServings = resolveCookingSessionServings(
-						activeCookingBarSession.session,
-						activeCookingBarSession.meal?.servings,
-						activeCookingBarSession.recipe.servings
-					)}{@const totalSteps = activeCookingBarSession.recipe.steps.length}{@const doneSteps =
-						activeCookingBarSession.session.completedSteps.length}
+				{#if activeCookingBarSession}{const cookingServings = $derived(
+						resolveCookingSessionServings(
+							activeCookingBarSession.session,
+							activeCookingBarSession.meal?.servings,
+							activeCookingBarSession.recipe.servings
+						)
+					)}{const totalSteps = $derived(
+						activeCookingBarSession.recipe.steps.length
+					)}{const doneSteps = $derived(activeCookingBarSession.session.completedSteps.length)}
 					<div
 						class="cooking-resume-bar"
 						role="region"
@@ -15634,8 +15637,8 @@
 										onclick={toggleQuickAndEasyFilter}
 									>
 										{QUICK_AND_EASY_FILTER}
-									</ToggleButton>{#each RECIPE_PRESET_FILTERS as item (item)}{@const presetActive =
-											selectedPresets.includes(item) || filter === item}<ToggleButton
+									</ToggleButton>{#each RECIPE_PRESET_FILTERS as item (item)}{const presetActive =
+											$derived(selectedPresets.includes(item) || filter === item)}<ToggleButton
 											data-filter={item}
 											class={{ active: presetActive }}
 											pressed={presetActive}
@@ -15882,8 +15885,8 @@
 									>
 										<span>{PANTRY_FILTER}</span><X size={14} aria-hidden="true" />
 									</button>{/if}
-								{#if isPantryFilterActive && pantryReadiness !== 'any'}{@const readinessLabel =
-										formatPantryReadinessLabel(pantryReadiness)}<button
+								{#if isPantryFilterActive && pantryReadiness !== 'any'}{const readinessLabel =
+										$derived(formatPantryReadinessLabel(pantryReadiness))}<button
 										type="button"
 										class="active-filter-chip"
 										data-facet-chip={`pantry-readiness:${pantryReadiness}`}
@@ -15898,7 +15901,9 @@
 									>
 										<span>{readinessLabel}</span><X size={14} aria-hidden="true" />
 									</button>{/if}
-								{#if maxTime !== null}{@const timeLabel = formatRecipeMaxTimeLabel(maxTime)}<button
+								{#if maxTime !== null}{const timeLabel = $derived(
+										formatRecipeMaxTimeLabel(maxTime)
+									)}<button
 										type="button"
 										class="active-filter-chip"
 										data-facet-chip={`max-time:${maxTime}`}
@@ -15913,8 +15918,9 @@
 									>
 										<span>Time: {timeLabel}</span><X size={14} aria-hidden="true" />
 									</button>{/if}
-								{#if ratingFilter !== 'any'}{@const ratingLabel =
-										formatRecipeRatingFilterLabel(ratingFilter)}<button
+								{#if ratingFilter !== 'any'}{const ratingLabel = $derived(
+										formatRecipeRatingFilterLabel(ratingFilter)
+									)}<button
 										type="button"
 										class="active-filter-chip"
 										data-facet-chip={`rating:${ratingFilter}`}
@@ -15980,8 +15986,8 @@
 									>
 										<span>Cuisine: {selectedCuisine}</span><X size={14} aria-hidden="true" />
 									</button>{/if}
-								{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}{@const pinned =
-										isPinnedRecipeTag(kitchen.preferences.pinnedTags, activeTag)}<span
+								{#each selectedTags as activeTag (normalizeRecipeFacetKey(activeTag))}{const pinned =
+										$derived(isPinnedRecipeTag(kitchen.preferences.pinnedTags, activeTag))}<span
 										class="active-tag-chip-group"
 									>
 										<button
@@ -16368,14 +16374,15 @@
 								</div>
 							</div>{/if}
 						<div class="recipe-grid">
-							{#each recipes as recipe, i (recipe.id)}{@const conflict =
+							{#each recipes as recipe, i (recipe.id)}{const conflict = $derived(
 									recipeConflictReports.get(recipe.id) ??
-									evaluateRecipeConflicts(recipe, kitchen.preferences)}{@const cardLabels =
-									recipeCardLabels.get(recipe.id)}{@const pantryMatch = usablePantryMatches.get(
-									recipe.id
-								)}{@const tagDisplay = resolveRecipeCardTags(recipe.tags, selectedTags, {
-									expanded: Boolean(expandedCardTagIds[recipe.id])
-								})}{@const tagListId = `recipe-tags-${i}`}
+										evaluateRecipeConflicts(recipe, kitchen.preferences)
+								)}{const cardLabels = $derived(recipeCardLabels.get(recipe.id))}{const pantryMatch =
+									$derived(usablePantryMatches.get(recipe.id))}{const tagDisplay = $derived(
+									resolveRecipeCardTags(recipe.tags, selectedTags, {
+										expanded: Boolean(expandedCardTagIds[recipe.id])
+									})
+								)}{const tagListId = $derived(`recipe-tags-${i}`)}
 								<article
 									class="recipe-card"
 									class:batch-selected={page === 'saved' &&
@@ -16671,7 +16678,7 @@
 						onToggleStock={togglePantryStock}
 					/>
 				{:else if page === 'planner'}
-					{@const todayKey = dateKey(new Date())}
+					{const todayKey = $derived(dateKey(new Date()))}
 					<section class="page-heading" in:revealMotion|global={{ y: 12, duration: 300 }}>
 						<div>
 							<h1>Meal planner<span class="heading-spark" aria-hidden="true">✷</span></h1>
@@ -16797,16 +16804,20 @@
 						</span>
 					</div>
 					{#if menusPanelOpen}
-						{@const savedMenus = kitchen.menus ?? []}
-						{@const defaultMenuStart = defaultPlannerMealDate({
-							weekStart: visibleWeekStart,
-							todayKey
-						})}
-						{@const effectiveMenuStart =
-							menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : defaultMenuStart}
-						{@const applyButtonLabel =
-							effectiveMenuStart === defaultMenuStart ? 'Apply to week' : 'Apply menu'}
-						{@const menuRowLabels = savedMenuRowLabels(savedMenus, applyButtonLabel)}
+						{const savedMenus = $derived(kitchen.menus ?? [])}
+						{const defaultMenuStart = $derived(
+							defaultPlannerMealDate({
+								weekStart: visibleWeekStart,
+								todayKey
+							})
+						)}
+						{const effectiveMenuStart = $derived(
+							menuStartDateTouched && menuStartDateDraft ? menuStartDateDraft : defaultMenuStart
+						)}
+						{const applyButtonLabel = $derived(
+							effectiveMenuStart === defaultMenuStart ? 'Apply to week' : 'Apply menu'
+						)}
+						{const menuRowLabels = $derived(savedMenuRowLabels(savedMenus, applyButtonLabel))}
 						<section
 							id="planner-menus-panel"
 							class="menus-panel"
@@ -16913,10 +16924,10 @@
 									{#if savedMenus.length > 0}
 										<div class="menus-saved-list">
 											{#each savedMenus as menu (menu.id)}
-												{@const rowLabels = menuRowLabels.get(menu.id)}
+												{const rowLabels = $derived(menuRowLabels.get(menu.id))}
 												<div class="menus-saved-row">
 													{#if renamingMenuId === menu.id}
-														{@const renameErrorId = `menu-rename-error-${menu.id}`}
+														{const renameErrorId = $derived(`menu-rename-error-${menu.id}`)}
 														<form
 															class="menus-rename-form"
 															bind:this={renameMenuFormEl}
@@ -17029,9 +17040,11 @@
 						</section>
 					{/if}
 					{#if weekServingsOpen}
-						{@const weekServingsInvalid = Boolean(
-							weekServingsError ||
-							(weekServingsDraft !== null && validateQuickPlannerServings(weekServingsDraft))
+						{const weekServingsInvalid = $derived(
+							Boolean(
+								weekServingsError ||
+								(weekServingsDraft !== null && validateQuickPlannerServings(weekServingsDraft))
+							)
 						)}
 						<form
 							id="planner-week-servings"
@@ -17132,15 +17145,17 @@
 						</form>
 					{/if}
 					{#if shoppingRangeOpen}
-						{@const rangeFieldErrors = plannerShoppingRangeInvalidFields(
-							shoppingRangeStart,
-							shoppingRangeEnd,
-							Boolean(shoppingRangeError)
+						{const rangeFieldErrors = $derived(
+							plannerShoppingRangeInvalidFields(
+								shoppingRangeStart,
+								shoppingRangeEnd,
+								Boolean(shoppingRangeError)
+							)
 						)}
-						{@const rangeInvalid = Boolean(
-							shoppingRangeError || (shoppingRangeCheck && !shoppingRangeCheck.ok)
+						{const rangeInvalid = $derived(
+							Boolean(shoppingRangeError || (shoppingRangeCheck && !shoppingRangeCheck.ok))
 						)}
-						{@const shoppingRangeEndMax = maxPlannerShoppingEndDate(shoppingRangeStart)}
+						{const shoppingRangeEndMax = $derived(maxPlannerShoppingEndDate(shoppingRangeStart))}
 						<form
 							id="planner-shopping-range"
 							class="shopping-range-panel"
@@ -17257,7 +17272,7 @@
 							onscroll={recordCalendarScroll}
 							in:revealMotion|global={{ y: 8, duration: 220 }}
 						>
-							{#each week as day, dayIndex}{@const dayKey = weekDayKeys[dayIndex]!}
+							{#each week as day, dayIndex}{const dayKey = $derived(weekDayKeys[dayIndex]!)}
 								<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
 									<div class="day-heading">
 										<div class="day-heading-date">
@@ -17280,10 +17295,10 @@
 									{#each MEAL_SLOTS as slot}<div class="meal-slot">
 											<span class="meal-label">
 												{slot}
-											</span>{#each mealsByDateSlot.get(mealSlotKey(dayKey, slot)) ?? [] as meal}{@const recipe =
-													meal.recipeId
-														? recipesById.get(meal.recipeId)
-														: undefined}{#if recipe}<div class="calendar-meal">
+											</span>{#each mealsByDateSlot.get(mealSlotKey(dayKey, slot)) ?? [] as meal}{const recipe =
+													$derived(
+														meal.recipeId ? recipesById.get(meal.recipeId) : undefined
+													)}{#if recipe}<div class="calendar-meal">
 														<button
 															class="meal-open"
 															use:recipeCover={recipe}
@@ -17306,13 +17321,11 @@
 																</small>{/if}
 														</button>
 														<div class="calendar-meal-actions">
-															{#if meal.completedAt}{@const cookedDate = formatCompletedDate(
-																	meal.completedAt,
-																	cookedBadgeFormatter,
-																	''
-																)}{@const calendarLabels = calendarMealLabels.get(meal.id)}<small
-																	class="cooked-badge"
-																>
+															{#if meal.completedAt}{const cookedDate = $derived(
+																	formatCompletedDate(meal.completedAt, cookedBadgeFormatter, '')
+																)}{const calendarLabels = $derived(
+																	calendarMealLabels.get(meal.id)
+																)}<small class="cooked-badge">
 																	{cookedDate ? `Cooked ${cookedDate}` : 'Cooked'}
 																</small>{#if calendarLabels?.reopen}<button
 																		type="button"
@@ -17354,8 +17367,8 @@
 																<X size={13} />
 															</button>
 														</div>
-													</div>{:else if !meal.completedAt && meal.note}{@const noteLabels =
-														calendarMealLabels.get(meal.id)}
+													</div>{:else if !meal.completedAt && meal.note}{const noteLabels =
+														$derived(calendarMealLabels.get(meal.id))}
 													<div class="calendar-meal calendar-note">
 														<div class="calendar-note-body"><b>{meal.note}</b></div>
 														<div class="calendar-meal-actions">
@@ -17400,10 +17413,10 @@
 							</span>
 						</div>
 						{#if renderableCompletedMeals.length}<div class="cooked-history-list">
-								{#each visibleCompletedMeals as meal (meal.id)}{@const recipe = meal.recipeId
-										? recipesById.get(meal.recipeId)
-										: undefined}{@const historyLabels = cookedHistoryLabels.get(
-										meal.id
+								{#each visibleCompletedMeals as meal (meal.id)}{const recipe = $derived(
+										meal.recipeId ? recipesById.get(meal.recipeId) : undefined
+									)}{const historyLabels = $derived(
+										cookedHistoryLabels.get(meal.id)
 									)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
 											<img
 												src={recipe.image || recipePlaceholder(recipe)}
@@ -17789,8 +17802,9 @@
 					'recipeImport',
 					'Opening recipe import…',
 					closeDialog
-				)}{/if}{:else if modal === 'onboarding'}{@const editingSavedPreferences =
-				parentModal === 'settings' || parentModal === 'taste'}
+				)}{/if}{:else if modal === 'onboarding'}{const editingSavedPreferences = $derived(
+				parentModal === 'settings' || parentModal === 'taste'
+			)}
 			<span class="dialog-spark">✷</span>
 			<h2>Recipe preferences</h2>
 			<p class="muted onboarding-intro">
@@ -17912,19 +17926,23 @@
 							<span></span>
 						</div>
 						<div class="staged-scan-list">
-							{#each stagedScanItems as item, i (item.id)}{@const rowError = stagedScanErrors.get(
-									item.id
-								)}{@const expiresError =
-									stagedScanExpiryErrors.get(item.id) ?? ''}{@const nameAria = fieldAria(
-									`staged-scan-${i}-name`,
-									{
+							{#each stagedScanItems as item, i (item.id)}{const rowError = $derived(
+									stagedScanErrors.get(item.id)
+								)}{const expiresError = $derived(
+									stagedScanExpiryErrors.get(item.id) ?? ''
+								)}{const nameAria = $derived(
+									fieldAria(`staged-scan-${i}-name`, {
 										error: rowError?.name
-									}
-								)}{@const qtyAria = fieldAria(`staged-scan-${i}-quantity`, {
-									error: rowError?.quantity
-								})}{@const expiresAria = fieldAria(`staged-scan-${i}-expires`, {
-									error: expiresError
-								})}
+									})
+								)}{const qtyAria = $derived(
+									fieldAria(`staged-scan-${i}-quantity`, {
+										error: rowError?.quantity
+									})
+								)}{const expiresAria = $derived(
+									fieldAria(`staged-scan-${i}-expires`, {
+										error: expiresError
+									})
+								)}
 								<div class="staged-scan-row">
 									<div class="staged-scan-field staged-scan-field-name">
 										<span class="staged-scan-field-label" aria-hidden="true">Ingredient</span>
@@ -18323,9 +18341,10 @@
 							Return to generated recipes ({generatedBatch.candidates.length})
 						</button>{/if}
 				</form>
-			{:else}{@const selectedCount = generatedBatch.candidates.filter((item) =>
-					generatedBatch.selectedIds.includes(item.id)
-				).length}
+			{:else}{const selectedCount = $derived(
+					generatedBatch.candidates.filter((item) => generatedBatch.selectedIds.includes(item.id))
+						.length
+				)}
 				<div class="generate-review" in:revealMotion>
 					<span class="dialog-spark">✴</span>
 					<div class="generate-review-header">
@@ -18348,12 +18367,15 @@
 						</button>
 					</div>
 					<div class="generated-candidates">
-						{#each generatedBatch.candidates as candidate, index (candidate.id)}{@const checkboxId = `generated-recipe-${index}`}{@const checked =
-								generatedBatch.selectedIds.includes(candidate.id)}{@const conflict =
+						{#each generatedBatch.candidates as candidate, index (candidate.id)}{const checkboxId =
+								$derived(`generated-recipe-${index}`)}{const checked = $derived(
+								generatedBatch.selectedIds.includes(candidate.id)
+							)}{const conflict = $derived(
 								evaluateRecipeConflicts(
 									candidate,
 									generatedBatch.preferences ?? kitchen.preferences
-								)}{@const zeroNutrition = hasZeroNutrition(candidate.nutrition)}
+								)
+							)}{const zeroNutrition = $derived(hasZeroNutrition(candidate.nutrition))}
 							<article class="generated-candidate" class:unselected={!checked}>
 								<div class="generated-candidate-top">
 									<div>
@@ -18433,9 +18455,9 @@
 													{group.heading}
 												</h5>{/if}
 											<ul class="generated-ingredients">
-												{#each group.items as item, itemIdx}{@const idx =
-														group.startIndex + itemIdx}{@const reasons =
-														conflict.ingredientReasons[idx]}
+												{#each group.items as item, itemIdx}{const idx = $derived(
+														group.startIndex + itemIdx
+													)}{const reasons = $derived(conflict.ingredientReasons[idx])}
 													<li class:conflict-ingredient={Boolean(reasons)}>
 														<span class="generated-ingredient-qty">
 															{formatRecipeQuantity(item.quantity)}
@@ -18885,7 +18907,7 @@
 						{backupImportError}
 					</p>{/if}
 				{#if pendingBackupReplace}
-					{@const replacePreview = buildBackupReplacePreview(pendingBackupReplace.backup)}
+					{const replacePreview = $derived(buildBackupReplacePreview(pendingBackupReplace.backup))}
 					<div class="unsynced-exit-confirm backup-replace-confirm" role="alert">
 						<p class="backup-replace-title">
 							Replace your current kitchen with <b>{pendingBackupReplace.filename}</b>?
@@ -19107,7 +19129,7 @@
 				</div>
 			{/if}
 		{:else if modal === 'export'}
-			{@const hasPendingChanges = hasPendingExportData()}
+			{const hasPendingChanges = $derived(hasPendingExportData())}
 			<h2>
 				{pendingExport === 'shopping'
 					? 'Export shopping list?'
@@ -19202,20 +19224,23 @@
 				</button>
 			</div>
 		{:else if modal === 'editMeal'}
-			{@const editingMeal = kitchen.meals.find((meal) => meal.id === editingMealId)}
-			{@const isNoteMeal = Boolean(editingMeal && !editingMeal.recipeId && !editingMealRecipeId)}
-			{@const editMealRecipes = isNoteMeal
-				? []
-				: visiblePlannerRecipes(kitchen.recipes, editingMeal?.recipeId || editingMealRecipeId)}
-			{@const selectedEditRecipe = isNoteMeal
-				? undefined
-				: recipesById.get(editingMealRecipeId || editingMeal?.recipeId || '')}
-			{@const editMealConflict = selectedEditRecipe
-				? evaluateRecipeConflicts(selectedEditRecipe, kitchen.preferences)
-				: null}
-			{@const editMealMinDate = minPlannerMealDate(
-				dateKey(new Date()),
-				editingMealOriginalDate || editingMeal?.date
+			{const editingMeal = $derived(kitchen.meals.find((meal) => meal.id === editingMealId))}
+			{const isNoteMeal = $derived(
+				Boolean(editingMeal && !editingMeal.recipeId && !editingMealRecipeId)
+			)}
+			{const editMealRecipes = $derived(
+				isNoteMeal
+					? []
+					: visiblePlannerRecipes(kitchen.recipes, editingMeal?.recipeId || editingMealRecipeId)
+			)}
+			{const selectedEditRecipe = $derived(
+				isNoteMeal ? undefined : recipesById.get(editingMealRecipeId || editingMeal?.recipeId || '')
+			)}
+			{const editMealConflict = $derived(
+				selectedEditRecipe ? evaluateRecipeConflicts(selectedEditRecipe, kitchen.preferences) : null
+			)}
+			{const editMealMinDate = $derived(
+				minPlannerMealDate(dateKey(new Date()), editingMealOriginalDate || editingMeal?.date)
 			)}
 			<h2>{isNoteMeal ? 'Edit planned note' : 'Edit planned meal'}</h2>
 			<form novalidate bind:this={dialogFormEl} onsubmit={saveMealChanges}>
@@ -19262,46 +19287,50 @@
 				</div>
 			</form>
 		{:else if modal === 'cookMeal'}
-			{@const cookingMeal = cookingMealId
-				? kitchen.meals.find((meal) => meal.id === cookingMealId)
-				: undefined}
-			{@const targetRecipeId = cookingMeal?.recipeId ?? cookingRecipeId}
-			{@const cookingRecipe = targetRecipeId ? recipesById.get(targetRecipeId) : undefined}
-			{@const displayCookServings =
+			{const cookingMeal = $derived(
+				cookingMealId ? kitchen.meals.find((meal) => meal.id === cookingMealId) : undefined
+			)}
+			{const targetRecipeId = $derived(cookingMeal?.recipeId ?? cookingRecipeId)}
+			{const cookingRecipe = $derived(targetRecipeId ? recipesById.get(targetRecipeId) : undefined)}
+			{const displayCookServings = $derived(
 				typeof cookingServings === 'number' && isValidServings(cookingServings)
 					? cookingServings
-					: (cookingMeal?.servings ?? cookingRecipe?.servings ?? 1)}
-			{@const cookTodayKey = dateKey(currentCalendarNow())}
-			{@const cookScheduledContext = cookingMeal
-				? formatScheduledMealContext(
-						cookingMeal.date,
-						cookingMeal.slot,
-						displayCookServings,
-						cookTodayKey
-					)
-				: (plannedCookMealId || completeTodaysPlan) && plannedCookMealDate
+					: (cookingMeal?.servings ?? cookingRecipe?.servings ?? 1)
+			)}
+			{const cookTodayKey = $derived(dateKey(currentCalendarNow()))}
+			{const cookScheduledContext = $derived(
+				cookingMeal
 					? formatScheduledMealContext(
-							plannedCookMealDate,
-							plannedCookMealSlot,
+							cookingMeal.date,
+							cookingMeal.slot,
 							displayCookServings,
 							cookTodayKey
 						)
-					: ''}
-			{@const plannedCookMeal =
+					: (plannedCookMealId || completeTodaysPlan) && plannedCookMealDate
+						? formatScheduledMealContext(
+								plannedCookMealDate,
+								plannedCookMealSlot,
+								displayCookServings,
+								cookTodayKey
+							)
+						: ''
+			)}
+			{const plannedCookMeal = $derived(
 				!cookingMeal && plannedCookMealId
 					? kitchen.meals.find((meal) => meal.id === plannedCookMealId)
-					: undefined}
-			{@const cookScheduledNote = cookingMeal
-				? (cookingMeal.note?.trim() ?? '')
-				: completeTodaysPlan
-					? plannedCookMeal
-						? (plannedCookMeal.note?.trim() ?? '')
-						: plannedCookMealNote.trim()
-					: ''}
-			{@const plannedCookOptionLabel = formatPlannedCookOptionLabel(
-				plannedCookMealSlot,
-				plannedCookMealDate,
-				cookTodayKey
+					: undefined
+			)}
+			{const cookScheduledNote = $derived(
+				cookingMeal
+					? (cookingMeal.note?.trim() ?? '')
+					: completeTodaysPlan
+						? plannedCookMeal
+							? (plannedCookMeal.note?.trim() ?? '')
+							: plannedCookMealNote.trim()
+						: ''
+			)}
+			{const plannedCookOptionLabel = $derived(
+				formatPlannedCookOptionLabel(plannedCookMealSlot, plannedCookMealDate, cookTodayKey)
 			)}
 			<h2>Mark meal cooked</h2>
 			<p class="muted">{cookingRecipe?.title}</p>
@@ -19397,11 +19426,12 @@
 				</div>
 			</form>
 		{:else if modal === 'plan'}
-			{@const planMinDate = minPlannerMealDate(dateKey(new Date()))}
-			{@const planConflict =
+			{const planMinDate = $derived(minPlannerMealDate(dateKey(new Date())))}
+			{const planConflict = $derived(
 				!planningNote && plannedRecipe
 					? evaluateRecipeConflicts(plannedRecipe, kitchen.preferences)
-					: null}
+					: null
+			)}
 			<h2>{planningNote ? 'Schedule a note' : 'Schedule a recipe'}</h2>
 			{#if !planningNote}<p class="muted">
 					{plannedRecipe?.title ?? 'This recipe is no longer available.'}
@@ -19434,9 +19464,9 @@
 				</button>
 			</form>
 		{:else if modal === 'pickRecipe'}
-			{@const trimmedPickerNote = pickerQuery.trim()}
-			{@const pickerSavedMenus = kitchen.menus ?? []}
-			{@const pickerMenuStartDate = mealDate || resolveDefaultPlannerDate()}
+			{const trimmedPickerNote = $derived(pickerQuery.trim())}
+			{const pickerSavedMenus = $derived(kitchen.menus ?? [])}
+			{const pickerMenuStartDate = $derived(mealDate || resolveDefaultPlannerDate())}
 			<h2>Choose a recipe</h2>
 			{#if pickerSavedMenus.length > 0}
 				<TabList
@@ -19637,8 +19667,9 @@
 							Pick random recipe
 						</button>
 						<div class="pick-list">
-							{#each rankedPickerRecipes as recipe (recipe.id)}{@const conflict =
-									recipeConflictReports.get(recipe.id)}<button
+							{#each rankedPickerRecipes as recipe (recipe.id)}{const conflict = $derived(
+									recipeConflictReports.get(recipe.id)
+								)}<button
 									type="button"
 									use:recipeCover={recipe}
 									onclick={() => choosePickedRecipe(recipe)}
@@ -19775,7 +19806,7 @@
 				<Plus size={17} aria-hidden="true" />Import text, a link, or a photo
 			</button>
 			<div class="web-results">
-				{#each searchResults as result, i}{@const savedMatch = searchResultMatches[i]}
+				{#each searchResults as result, i}{const savedMatch = $derived(searchResultMatches[i])}
 					<div class="web-result">
 						<a href={result.url} target="_blank" rel="noreferrer">
 							<b>{result.title}<ArrowUpRight size={17} aria-hidden="true" /></b>

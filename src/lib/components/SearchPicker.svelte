@@ -210,7 +210,7 @@
 				class="picker-options"
 			>
 				{#each visible as option, index (option.id)}
-					{@const isSelected = option.selected ?? value === option.id}
+					{const isSelected = $derived(option.selected ?? value === option.id)}
 					{#if hasRemoveHandler && option.removable}
 						<div class="picker-option-row" class:highlighted={active === index}>
 							<button

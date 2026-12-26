@@ -451,10 +451,9 @@
 				class="detail-cook-history"
 			>
 				<RotateCcwClock size={16} aria-hidden="true" />{formatRecipeCookDetailSummary(cookSummary)}
-			</span>{#if cookSummary && cookSummary.recentMeals.length > 1}{@const recentDates =
-					formatRecentCookDates(cookSummary.recentMeals)}{#if recentDates}<span
-						class="detail-recent-cooks"
-					>
+			</span>{#if cookSummary && cookSummary.recentMeals.length > 1}{const recentDates = $derived(
+					formatRecentCookDates(cookSummary.recentMeals)
+				)}{#if recentDates}<span class="detail-recent-cooks">
 						Recent: {recentDates}
 					</span>{/if}{/if}
 		</div>
@@ -517,8 +516,8 @@
 						role="group"
 						aria-label="Available tags"
 					>
-						{#each filteredChecklistTags as tag (tag)}{@const selected = selectedTagKeys.has(
-								normalizeRecipeTagMatchKey(tag) || normalizeFacetKey(tag)
+						{#each filteredChecklistTags as tag (tag)}{const selected = $derived(
+								selectedTagKeys.has(normalizeRecipeTagMatchKey(tag) || normalizeFacetKey(tag))
 							)}<ToggleButton
 								class={{ 'detail-tag-option': true, active: selected }}
 								pressed={selected}
@@ -543,7 +542,7 @@
 						Up to {MAX_DRAFT_UI_TAGS} tags can be applied from the quick editor.
 					</p>{/if}
 			</div>{/if}
-		{#if scheduledMeal}{@const scheduledMealNote = scheduledMeal.note?.trim() ?? ''}
+		{#if scheduledMeal}{const scheduledMealNote = $derived(scheduledMeal.note?.trim() ?? '')}
 			<div class="detail-scheduled-strip">
 				<div class="detail-scheduled-copy">
 					<span class="detail-scheduled-label">
@@ -735,8 +734,9 @@
 								</button>
 							</div>
 							<div class="servings-multipliers" role="group" aria-label="Servings multipliers">
-								{#each SERVING_MULTIPLIERS as multiplier}{@const active =
-										activeMultiplier === multiplier}<button
+								{#each SERVING_MULTIPLIERS as multiplier}{const active = $derived(
+										activeMultiplier === multiplier
+									)}<button
 										type="button"
 										class="servings-multiplier-button"
 										class:active
@@ -752,8 +752,9 @@
 					{#each groupRecipeIngredients(recipe.ingredients) as group}
 						{#if group.heading}<h4 class="recipe-section-subheading">{group.heading}</h4>{/if}
 						<ul class="ingredients-list">
-							{#each group.items as item, itemIdx}{@const idx =
-									group.startIndex + itemIdx}{@const reasons = conflict?.ingredientReasons[idx]}
+							{#each group.items as item, itemIdx}{const idx = $derived(
+									group.startIndex + itemIdx
+								)}{const reasons = $derived(conflict?.ingredientReasons[idx])}
 								<li class:conflict-ingredient={Boolean(reasons)}>
 									<span>
 										{formatScaledIngredientQuantity(item.quantity, recipe.servings, activeServings)}
@@ -782,9 +783,10 @@
 					{#each groupRecipeSteps(recipe.steps, recipe.stepSections) as group}
 						{#if group.heading}<h4 class="recipe-section-subheading">{group.heading}</h4>{/if}
 						<ol class="steps-list" start={group.startIndex + 1}>
-							{#each group.steps as entry}{@const i = entry.index}{@const stepNumber = String(
-									i + 1
-								).padStart(2, '0')}{@const isDone = completed.includes(i)}
+							{#each group.steps as entry}{const i = $derived(entry.index)}{const stepNumber =
+									$derived(String(i + 1).padStart(2, '0'))}{const isDone = $derived(
+									completed.includes(i)
+								)}
 								<li>
 									<ToggleButton
 										class={{ done: isDone }}
@@ -843,12 +845,10 @@
 							</p>
 						</div>
 						<ul class="nutrition-diff-list">
-							{#each NUTRITION_COMPARISON_ROWS as row}{@const currentVal = scaleNutritionValue(
-									recipe.nutrition[row.key],
-									nutritionMultiplier
-								)}{@const estimatedVal = scaleNutritionValue(
-									pendingNutrition[row.key],
-									nutritionMultiplier
+							{#each NUTRITION_COMPARISON_ROWS as row}{const currentVal = $derived(
+									scaleNutritionValue(recipe.nutrition[row.key], nutritionMultiplier)
+								)}{const estimatedVal = $derived(
+									scaleNutritionValue(pendingNutrition[row.key], nutritionMultiplier)
 								)}
 								<li class="nutrition-diff-row">
 									<b>{row.label}</b>

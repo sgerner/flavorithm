@@ -705,17 +705,22 @@
 </script>
 
 {#snippet pantryRowContent(item: AppState['pantry'][number])}
-	{@const expiry = expiryStatus(item.expires, now)}{@const itemDomId = encodeURIComponent(
-		item.id
-	)}{@const depleted = Number.isFinite(item.quantity) && item.quantity <= 0}{@const lowStock =
-		isPantryItemLowStock(item, now)}{@const rowLabels = pantryRowLabels.get(item.id)}{@const step =
-		pantryQuantityStep(item.unit, item.quantity)}{@const unitText = normalizeLabelPart(
-		item.unit
-	)}{@const stepText = `${formatRecipeQuantity(step)}${unitText ? ` ${unitText}` : ''}`}{@const fallbackName =
-		normalizeLabelPart(item.name) || 'ingredient'}{@const decLabel =
-		rowLabels?.dec ??
-		prefixSafeLabel('Decrease', `${fallbackName} by ${stepText}`)}{@const incLabel =
-		rowLabels?.inc ?? prefixSafeLabel('Increase', `${fallbackName} by ${stepText}`)}
+	{const expiry = $derived(expiryStatus(item.expires, now))}{const itemDomId = $derived(
+		encodeURIComponent(item.id)
+	)}{const depleted = $derived(
+		Number.isFinite(item.quantity) && item.quantity <= 0
+	)}{const lowStock = $derived(isPantryItemLowStock(item, now))}{const rowLabels = $derived(
+		pantryRowLabels.get(item.id)
+	)}{const step = $derived(pantryQuantityStep(item.unit, item.quantity))}{const unitText = $derived(
+		normalizeLabelPart(item.unit)
+	)}{const stepText = $derived(
+		`${formatRecipeQuantity(step)}${unitText ? ` ${unitText}` : ''}`
+	)}{const fallbackName = $derived(normalizeLabelPart(item.name) || 'ingredient')}{const decLabel =
+		$derived(
+			rowLabels?.dec ?? prefixSafeLabel('Decrease', `${fallbackName} by ${stepText}`)
+		)}{const incLabel = $derived(
+		rowLabels?.inc ?? prefixSafeLabel('Increase', `${fallbackName} by ${stepText}`)
+	)}
 	{#if pantryDraft?.id === item.id}<form
 			class="pantry-edit-form"
 			bind:this={pantryEditForm}
@@ -1575,14 +1580,18 @@
 			</span><span></span>
 		</div>
 		{#if shouldGroupPantry}<div class="pantry-sections">
-				{#each groupedPantry as group (group.key)}{@const hasEditingItem = group.items.some(
-						(entry) => pantryDraft?.id === entry.id
-					)}{@const isCollapsed = shouldGroupByLocation
-						? Boolean(collapsedPantryLocations[group.key])
-						: Boolean(collapsedPantryCategories[group.key])}{@const isExpanded =
-						!isCollapsed || hasEditingItem}{@const groupPanelId = shouldGroupByLocation
-						? `pantry-location-group-${encodeURIComponent(group.key)}`
-						: `pantry-group-${encodeURIComponent(group.key)}`}
+				{#each groupedPantry as group (group.key)}{const hasEditingItem = $derived(
+						group.items.some((entry) => pantryDraft?.id === entry.id)
+					)}{const isCollapsed = $derived(
+						shouldGroupByLocation
+							? Boolean(collapsedPantryLocations[group.key])
+							: Boolean(collapsedPantryCategories[group.key])
+					)}{const isExpanded = $derived(!isCollapsed || hasEditingItem)}{const groupPanelId =
+						$derived(
+							shouldGroupByLocation
+								? `pantry-location-group-${encodeURIComponent(group.key)}`
+								: `pantry-group-${encodeURIComponent(group.key)}`
+						)}
 					<section class="pantry-category-section">
 						<h2 class="pantry-section-heading">
 							<DisclosureButton

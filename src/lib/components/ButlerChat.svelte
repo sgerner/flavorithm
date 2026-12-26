@@ -466,8 +466,8 @@
 						</p>{/if}
 					{#if message.actions?.length}
 						<div class="butler-actions">
-							{#each message.actions as action (action.id)}{@const labels = actionLabels.get(
-									`${message.id}:${action.id}`
+							{#each message.actions as action (action.id)}{const labels = $derived(
+									actionLabels.get(`${message.id}:${action.id}`)
 								)}
 								<section
 									class="action-card"
@@ -533,8 +533,9 @@
 												Dismiss
 											</button>
 										</div>
-									{:else}{@const upsertedRecipeId =
-											action.status === 'applied' ? appliedUpsertRecipeId(action) : undefined}
+									{:else}{const upsertedRecipeId = $derived(
+											action.status === 'applied' ? appliedUpsertRecipeId(action) : undefined
+										)}
 										<div class="action-applied-footer">
 											<span class="action-result">
 												{#if action.status === 'applied'}<Check

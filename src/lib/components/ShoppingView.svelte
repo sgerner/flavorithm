@@ -1163,11 +1163,12 @@
 		<datalist id="shopping-store-suggestions">
 			{#each storeSuggestions as storeName (storeName)}<option value={storeName}></option>{/each}
 		</datalist>
-		{#each visibleRows as row (row.item.id)}{@const item = row.item}{@const labels =
-				shoppingLabels.get(item.id)}{@const noteLabels = shoppingNoteLabelMap.get(
-				item.id
-			)}{@const isEditingNote =
-				editingShoppingNoteId === item.id && editingShoppingNoteDraft?.id === item.id}
+		{#each visibleRows as row (row.item.id)}{const item = $derived(row.item)}{const labels =
+				$derived(shoppingLabels.get(item.id))}{const noteLabels = $derived(
+				shoppingNoteLabelMap.get(item.id)
+			)}{const isEditingNote = $derived(
+				editingShoppingNoteId === item.id && editingShoppingNoteDraft?.id === item.id
+			)}
 			<div
 				class:checked={item.checked}
 				class="shopping-row"

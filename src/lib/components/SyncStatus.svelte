@@ -549,8 +549,9 @@
 					aria-label="Conflicting kitchen changes"
 				>
 					<ul>
-						{#each conflicts as conflict, i}{@const label =
-								conflictLabels[i] ?? describe(conflict.path)}
+						{#each conflicts as conflict, i}{const label = $derived(
+								conflictLabels[i] ?? describe(conflict.path)
+							)}
 							<li>
 								<strong>{describe(conflict.path)}</strong>
 								<div>Your value: {valueText(conflict.local)?.slice(0, 180)}</div>

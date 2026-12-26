@@ -176,7 +176,9 @@
 </script>
 
 {#if modal === 'household'}
-	{@const showSoloHouseholdHelp = members.length <= 1 && (members.length === 1 || !householdBusy)}
+	{const showSoloHouseholdHelp = $derived(
+		members.length <= 1 && (members.length === 1 || !householdBusy)
+	)}
 	<span class="dialog-spark">✳</span>
 	<h2>Your household</h2>
 	<p class="muted">
@@ -260,8 +262,8 @@
 			{#if householdInvites.length}
 				<div class="invite-list">
 					{#each householdInvites as invite (invite.inviteId)}
-						{@const inviteLabel = householdInviteLabels.get(invite.inviteId)}
-						{@const confirmingRevoke = confirmingInviteId === invite.inviteId}
+						{const inviteLabel = $derived(householdInviteLabels.get(invite.inviteId))}
+						{const confirmingRevoke = $derived(confirmingInviteId === invite.inviteId)}
 						<div class="invite-row" class:confirming={confirmingRevoke}>
 							<span>
 								Expires {inviteLabel?.expiryText ?? inviteExpiryFormatter.format(invite.expiresAt)}
@@ -593,9 +595,9 @@
 		</button>
 	</div>
 {:else if modal === 'leave'}
-	{@const nextHouseholdOwner = canManageHousehold
-		? members.find((member) => member.id !== user?.id)
-		: undefined}
+	{const nextHouseholdOwner = $derived(
+		canManageHousehold ? members.find((member) => member.id !== user?.id) : undefined
+	)}
 	<h2>Leave this household?</h2>
 	<p class="muted">
 		Leaving gives you a new personal kitchen. The shared pantry and recipes stay with your

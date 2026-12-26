@@ -1160,18 +1160,29 @@
 				{validation.ingredientsList}
 			</p>{/if}
 		<div class="draft-ingredients">
-			{#each draft.ingredients as item, i}{@const rowError =
-					validation.ingredients[i]}{@const nameAria = fieldAria(`editor-ingredient-${i}-name`, {
-					error: rowError?.name
-				})}{@const qtyAria = fieldAria(`editor-ingredient-${i}-quantity`, {
-					error: rowError?.quantity
-				})}{@const unitAria = fieldAria(`editor-ingredient-${i}-unit`, {
-					error: rowError?.unit
-				})}{@const noteAria = fieldAria(`editor-ingredient-${i}-note`, {
-					error: rowError?.note
-				})}{@const sectionAria = fieldAria(`editor-ingredient-${i}-section`, {
-					error: rowError?.section
-				})}
+			{#each draft.ingredients as item, i}{const rowError = $derived(
+					validation.ingredients[i]
+				)}{const nameAria = $derived(
+					fieldAria(`editor-ingredient-${i}-name`, {
+						error: rowError?.name
+					})
+				)}{const qtyAria = $derived(
+					fieldAria(`editor-ingredient-${i}-quantity`, {
+						error: rowError?.quantity
+					})
+				)}{const unitAria = $derived(
+					fieldAria(`editor-ingredient-${i}-unit`, {
+						error: rowError?.unit
+					})
+				)}{const noteAria = $derived(
+					fieldAria(`editor-ingredient-${i}-note`, {
+						error: rowError?.note
+					})
+				)}{const sectionAria = $derived(
+					fieldAria(`editor-ingredient-${i}-section`, {
+						error: rowError?.section
+					})
+				)}
 				<div class="draft-ingredient">
 					<input
 						class="ingredient-name"
@@ -1323,11 +1334,14 @@
 				{validation.stepsList}
 			</p>{/if}
 		<div class="draft-steps">
-			{#each draft.steps as _, i}{@const stepError = validation.steps[i] || ''}{@const stepAria =
-					fieldAria(`editor-step-${i}`, { error: stepError })}{@const stepSectionError =
-					validation.stepSections[i] || ''}{@const stepSectionAria = fieldAria(
-					`editor-step-${i}-section`,
-					{ error: stepSectionError }
+			{#each draft.steps as _, i}{const stepError = $derived(
+					validation.steps[i] || ''
+				)}{const stepAria = $derived(
+					fieldAria(`editor-step-${i}`, { error: stepError })
+				)}{const stepSectionError = $derived(
+					validation.stepSections[i] || ''
+				)}{const stepSectionAria = $derived(
+					fieldAria(`editor-step-${i}-section`, { error: stepSectionError })
 				)}
 				<div class="draft-step">
 					<span>{i + 1}</span><input

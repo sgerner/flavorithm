@@ -52,7 +52,7 @@
 
 <div class={className || undefined} role="tablist" aria-label={label} aria-labelledby={labelledBy}>
 	{#each tabs as tab, index (tab.value)}
-		{@const selected = value === tab.value}
+		{const selected = $derived(value === tab.value)}
 		<button
 			bind:this={tabButtons[index]}
 			type="button"

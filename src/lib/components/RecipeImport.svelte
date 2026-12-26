@@ -1877,13 +1877,15 @@
 		{/if}
 	</form>
 {:else}
-	{@const draft = session.draft!}
-	{@const draftSourceUrl =
-		draft.source && isPublicHttpsUrl(draft.source.trim()) ? draft.source.trim() : null}
-	{@const draftSourceName =
+	{const draft = $derived(session.draft!)}
+	{const draftSourceUrl = $derived(
+		draft.source && isPublicHttpsUrl(draft.source.trim()) ? draft.source.trim() : null
+	)}
+	{const draftSourceName = $derived(
 		typeof draft.sourceName === 'string'
 			? draft.sourceName.trim().slice(0, MAX_RECIPE_SOURCE_NAME_LENGTH)
-			: ''}
+			: ''
+	)}
 	<form
 		novalidate
 		bind:this={draftFormEl}
@@ -2057,21 +2059,29 @@
 				{draftValidation.ingredientsList}
 			</p>{/if}
 		<div class="draft-ingredients">
-			{#each draft.ingredients as item, i}{@const rowError =
-					draftValidation.ingredients[i]}{@const nameAria = fieldAria(
-					`import-ingredient-${i}-name`,
-					{
+			{#each draft.ingredients as item, i}{const rowError = $derived(
+					draftValidation.ingredients[i]
+				)}{const nameAria = $derived(
+					fieldAria(`import-ingredient-${i}-name`, {
 						error: rowError?.name
-					}
-				)}{@const qtyAria = fieldAria(`import-ingredient-${i}-quantity`, {
-					error: rowError?.quantity
-				})}{@const unitAria = fieldAria(`import-ingredient-${i}-unit`, {
-					error: rowError?.unit
-				})}{@const noteAria = fieldAria(`import-ingredient-${i}-note`, {
-					error: rowError?.note
-				})}{@const sectionAria = fieldAria(`import-ingredient-${i}-section`, {
-					error: rowError?.section
-				})}
+					})
+				)}{const qtyAria = $derived(
+					fieldAria(`import-ingredient-${i}-quantity`, {
+						error: rowError?.quantity
+					})
+				)}{const unitAria = $derived(
+					fieldAria(`import-ingredient-${i}-unit`, {
+						error: rowError?.unit
+					})
+				)}{const noteAria = $derived(
+					fieldAria(`import-ingredient-${i}-note`, {
+						error: rowError?.note
+					})
+				)}{const sectionAria = $derived(
+					fieldAria(`import-ingredient-${i}-section`, {
+						error: rowError?.section
+					})
+				)}
 				<div class="draft-ingredient">
 					<input
 						class="ingredient-name"
@@ -2223,13 +2233,16 @@
 				{draftValidation.stepsList}
 			</p>{/if}
 		<div class="draft-steps">
-			{#each draft.steps as _, i}{@const stepError =
-					draftValidation.steps[i] || ''}{@const stepAria = fieldAria(`import-step-${i}`, {
-					error: stepError
-				})}{@const stepSectionError =
-					draftValidation.stepSections[i] || ''}{@const stepSectionAria = fieldAria(
-					`import-step-${i}-section`,
-					{ error: stepSectionError }
+			{#each draft.steps as _, i}{const stepError = $derived(
+					draftValidation.steps[i] || ''
+				)}{const stepAria = $derived(
+					fieldAria(`import-step-${i}`, {
+						error: stepError
+					})
+				)}{const stepSectionError = $derived(
+					draftValidation.stepSections[i] || ''
+				)}{const stepSectionAria = $derived(
+					fieldAria(`import-step-${i}-section`, { error: stepSectionError })
 				)}
 				<div class="draft-step">
 					<span>{i + 1}</span><input

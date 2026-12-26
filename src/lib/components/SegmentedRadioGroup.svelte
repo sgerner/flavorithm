@@ -55,7 +55,7 @@
 	aria-labelledby={labelledBy}
 >
 	{#each options as option, index (option.value)}
-		{@const selected = value === option.value}
+		{const selected = $derived(value === option.value)}
 		<button
 			bind:this={radioButtons[index]}
 			type="button"
