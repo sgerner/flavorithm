@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import type { Component } from 'svelte';
+import * as svelteAttachments from 'svelte/attachments';
 import { compile } from 'svelte/compiler';
 import ts from 'typescript';
 
@@ -161,6 +162,7 @@ export function createSvelteRuntimeShims(
 	return {
 		svelte: defaultSvelte,
 		'svelte/animate': { flip: () => ({}) },
+		'svelte/attachments': svelteAttachments,
 		'svelte/internal/client': options?.svelteClient ?? svelteClient,
 		'svelte/internal/server': svelteServer,
 		'svelte/internal/disclose-version': svelteDiscloseVersion,
@@ -435,6 +437,7 @@ export function makeMemoryStorage(initial: Record<string, string> = {}): MemoryS
 export const PAGE_MODULE_SPECIFIERS = [
 	'svelte',
 	'svelte/animate',
+	'svelte/attachments',
 	'@lucide/svelte',
 	'#lib/action-labels.ts',
 	'#lib/ai-connections.ts',
@@ -508,6 +511,7 @@ export function createPageModulePreset(
 	return {
 		svelte: runtimeShims.svelte,
 		'svelte/animate': runtimeShims['svelte/animate'],
+		'svelte/attachments': runtimeShims['svelte/attachments'],
 		'@lucide/svelte': iconProxy,
 		'#lib/action-labels.ts': actionLabelsMod,
 		'#lib/ai-connections.ts': aiConnectionsMod,

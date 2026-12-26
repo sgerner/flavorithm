@@ -1868,9 +1868,9 @@ test('VoiceSettings SSR renders Sign in to connect for local guests and omits it
 	// Verify RecipeImport client runtime & busyAction decoupling (voiceBusy vs voiceBlocking)
 	const rawImportSource = readRepoFile('src/lib/components/RecipeImport.svelte');
 	// Only Use voice uses voiceBusy in busyAction; all other capture/draft controls use voiceBlocking.
-	const busyActionMatches = [...rawImportSource.matchAll(/use:busyAction=\{([^}]+)\}/g)].map((m) =>
-		m[1].trim()
-	);
+	const busyActionMatches = [
+		...rawImportSource.matchAll(/fromAction\(busyAction, \(\) => ([^)]+)\)/g)
+	].map((m) => m[1].trim());
 	assert.deepEqual(
 		busyActionMatches.filter((expr) => expr.includes('voiceBusy')),
 		['busy || reading || voiceBusy || scanBusy']

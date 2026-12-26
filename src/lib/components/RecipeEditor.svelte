@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import {
 		COVER_PATH,
 		createCoverAbortController,
@@ -939,12 +940,12 @@
 			</FormField>
 			<div
 				class="full-field cover-picker"
-				use:recipeCover={{
+				{@attach fromAction(recipeCover, () => ({
 					id: draft.id,
 					title: draft.title,
 					tags: draft.tags,
 					image: draft.image
-				}}
+				}))}
 			>
 				<img src={draft.image || recipePlaceholder(draft)} alt="Recipe cover preview" />
 				{#if canUploadCover}<input
@@ -960,7 +961,7 @@
 						class="secondary"
 						aria-describedby="editor-cover-help"
 						aria-busy={uploading}
-						use:busyAction={uploading}
+						{@attach fromAction(busyAction, () => uploading)}
 						onclick={() => {
 							if (!uploading) photoInput?.click();
 						}}
@@ -970,12 +971,12 @@
 				{#if draft.image}<button
 						type="button"
 						class="text-button"
-						use:busyAction={uploading}
-						use:focusHandoff={{
+						{@attach fromAction(busyAction, () => uploading)}
+						{@attach fromAction(focusHandoff, () => ({
 							within: '.cover-picker',
 							target: 'button',
 							fallback: 'input[placeholder^="https://"], #recipe-editor-title'
-						}}
+						}))}
 						onclick={() => {
 							if (uploading) return;
 							confirmingDiscard = false;
@@ -1080,12 +1081,12 @@
 									type="button"
 									class="draft-tag-chip applied"
 									aria-label={formatRemoveDraftTagLabel(tag)}
-									use:focusHandoff={{
+									{@attach fromAction(focusHandoff, () => ({
 										row: '.draft-tag-chip',
 										target: '.draft-tag-chip',
 										within: '.draft-tag-assist',
 										fallback: '#editor-tags'
-									}}
+									}))}
 									onclick={() => toggleEditorTag(tag)}
 								>
 									<span>{tag}</span><X size={13} aria-hidden="true" />
@@ -1101,12 +1102,12 @@
 									class="draft-tag-chip suggestion"
 									disabled={parsedEditorTags.length >= MAX_DRAFT_UI_TAGS}
 									aria-label={formatAddDraftTagLabel(tag)}
-									use:focusHandoff={{
+									{@attach fromAction(focusHandoff, () => ({
 										row: '.draft-tag-chip',
 										target: '.draft-tag-chip',
 										within: '.draft-tag-assist',
 										fallback: '#editor-tags'
-									}}
+									}))}
 									onclick={() => toggleEditorTag(tag)}
 								>
 									<Plus size={13} aria-hidden="true" /><span>{tag}</span>
@@ -1444,7 +1445,7 @@
 			>
 				{uploadError || pasteIngredientsError || pasteStepsError || validation.summary}
 			</p>{/if}
-		<div class="draft-footer" class:confirming-discard={confirmingDiscard}>
+		<div class={['draft-footer', { 'confirming-discard': confirmingDiscard }]}>
 			{#if confirmingDiscard}
 				<p class="discard-prompt" role="status">Discard unsaved changes?</p>
 				<div class="draft-footer-actions">
@@ -1465,11 +1466,11 @@
 					<button
 						class="secondary"
 						type="button"
-						use:focusHandoff={{
+						{@attach fromAction(focusHandoff, () => ({
 							within: '.draft-footer',
 							target: 'button[type="submit"]',
 							fallback: '#recipe-editor-title'
-						}}
+						}))}
 						onclick={cancelCoverUpload}
 					>
 						Cancel upload
@@ -1484,7 +1485,12 @@
 						Cancel
 					</button>
 				{/if}
-				<button class="primary" type="submit" aria-busy={uploading} use:busyAction={uploading}>
+				<button
+					class="primary"
+					type="submit"
+					aria-busy={uploading}
+					{@attach fromAction(busyAction, () => uploading)}
+				>
 					<Check size={18} />{uploading
 						? 'Uploading cover…'
 						: mode === 'create'

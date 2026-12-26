@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import { ArrowRight, Check, Copy, Download } from '@lucide/svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import type { AuthServerErrorTargets } from '#lib/form-validation.ts';
@@ -115,14 +116,20 @@
 				<button
 					type="button"
 					class="secondary"
-					use:focusHandoff={{ target: '#reset-password', fallback: '.dialog-close' }}
+					{@attach fromAction(focusHandoff, () => ({
+						target: '#reset-password',
+						fallback: '.dialog-close'
+					}))}
 					onclick={onReopenReset}
 				>
 					Reopen password reset
 				</button><button
 					type="button"
 					class="text-button"
-					use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
+					{@attach fromAction(focusHandoff, () => ({
+						target: '#auth-email',
+						fallback: '.dialog-close'
+					}))}
 					onclick={onDismissReset}
 				>
 					Dismiss
@@ -210,10 +217,10 @@
 			<button
 				type="button"
 				class="text-button"
-				use:focusHandoff={{
+				{@attach fromAction(focusHandoff, () => ({
 					target: '#recover-email, #cli-recover-email',
 					fallback: '.dialog-close'
-				}}
+				}))}
 				onclick={onOpenRecover}
 			>
 				{emailDelivery ? 'Forgot your password?' : 'Forgot your password? CLI recovery'}
@@ -234,7 +241,7 @@
 					<button
 						type="button"
 						class="secondary"
-						use:busyAction={busy}
+						{@attach fromAction(busyAction, () => busy)}
 						onclick={() => {
 							if (!busy) onExportKitchen();
 						}}
@@ -243,7 +250,7 @@
 					</button><button
 						type="button"
 						class="primary"
-						use:busyAction={busy}
+						{@attach fromAction(busyAction, () => busy)}
 						onclick={() => {
 							if (!busy) onConfirmInviteSignup();
 						}}
@@ -252,8 +259,11 @@
 					</button><button
 						type="button"
 						class="text-button"
-						use:busyAction={busy}
-						use:focusHandoff={{ target: '#auth-invite-code', fallback: '.dialog-close' }}
+						{@attach fromAction(busyAction, () => busy)}
+						{@attach fromAction(focusHandoff, () => ({
+							target: '#auth-invite-code',
+							fallback: '.dialog-close'
+						}))}
 						onclick={() => {
 							if (!busy) onCancelInviteSignup();
 						}}
@@ -263,7 +273,7 @@
 				</div>
 			</div>
 		{/if}
-		<button type="submit" class="primary full" use:busyAction={busy}>
+		<button type="submit" class="primary full" {@attach fromAction(busyAction, () => busy)}>
 			{busy
 				? 'Opening your kitchen…'
 				: authMode === 'register'
@@ -310,13 +320,17 @@
 			<button
 				type="button"
 				class="secondary"
-				use:busyAction={busy}
+				{@attach fromAction(busyAction, () => busy)}
 				onclick={() => {
 					if (!busy) onCancelDelete();
 				}}
 			>
 				Cancel
-			</button><button type="submit" class="primary danger-button" use:busyAction={busy}>
+			</button><button
+				type="submit"
+				class="primary danger-button"
+				{@attach fromAction(busyAction, () => busy)}
+			>
 				Permanently delete my account
 			</button>
 		</div>
@@ -376,7 +390,7 @@
 			{#if error}
 				<p class="error" id="recover-form-error" role="alert">{error}</p>
 			{/if}
-			<button type="submit" class="primary full" use:busyAction={busy}>
+			<button type="submit" class="primary full" {@attach fromAction(busyAction, () => busy)}>
 				{busy ? 'One moment…' : modal === 'reset' ? 'Reset password' : 'Send reset link'}<ArrowRight
 					size={17}
 				/>
@@ -385,7 +399,10 @@
 		<button
 			type="button"
 			class="text-button full"
-			use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
+			{@attach fromAction(focusHandoff, () => ({
+				target: '#auth-email',
+				fallback: '.dialog-close'
+			}))}
 			onclick={onBackToLogin}
 		>
 			Back to sign in
@@ -443,7 +460,10 @@
 		<button
 			type="button"
 			class="secondary full"
-			use:focusHandoff={{ target: '#auth-email', fallback: '.dialog-close' }}
+			{@attach fromAction(focusHandoff, () => ({
+				target: '#auth-email',
+				fallback: '.dialog-close'
+			}))}
 			onclick={onBackToLogin}
 		>
 			Back to sign in

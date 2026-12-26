@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import type { Snippet } from 'svelte';
 	import type { HTMLButtonAttributes } from 'svelte/elements';
 	import { focusHandoff, type FocusHandoffOptions } from '#lib/focus.ts';
@@ -32,6 +33,12 @@
 	}
 </script>
 
-<button {...rest} {type} aria-pressed={pressed} aria-label={label} use:maybeFocusHandoff={handoff}>
+<button
+	{...rest}
+	{type}
+	aria-pressed={pressed}
+	aria-label={label}
+	{@attach fromAction(maybeFocusHandoff, () => handoff)}
+>
 	{@render children?.()}
 </button>

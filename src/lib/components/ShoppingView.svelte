@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import { tick, type Snippet } from 'svelte';
 	import { flip } from 'svelte/animate';
 	import {
@@ -713,13 +714,12 @@
 
 {#snippet shoppingTransferButton(transfer = false, complete = false)}
 	<button
-		class="text-button"
-		class:shopping-transfer={transfer}
+		class={['text-button', { 'shopping-transfer': transfer }]}
 		data-shopping-complete-transfer={complete ? '' : undefined}
-		use:focusHandoff={{
+		{@attach fromAction(focusHandoff, () => ({
 			target: '.empty-state button',
 			fallback: '.inline-add input'
-		}}
+		}))}
 		onclick={() => void handleMovePurchased()}
 	>
 		{transferPlan.label}
@@ -739,7 +739,7 @@
 		<Share2 size={17} /> Share list
 	</button>
 </section>
-<div class="shopping-layout" class:has-store-rail={kitchen.shopping.length > 0}>
+<div class={['shopping-layout', { 'has-store-rail': kitchen.shopping.length > 0 }]}>
 	{#if kitchen.shopping.length > 0}
 		<aside class="shopping-store-rail" aria-label="Store filters">
 			<div class="shopping-store-rail-header">Stores</div>
@@ -748,8 +748,7 @@
 					<li>
 						<button
 							type="button"
-							class="shopping-store-item"
-							class:active={shoppingStoreFilter === option.key}
+							class={['shopping-store-item', { active: shoppingStoreFilter === option.key }]}
 							aria-current={shoppingStoreFilter === option.key ? 'true' : undefined}
 							data-shopping-store-option={option.key}
 							onclick={() => selectStore(option.key)}
@@ -779,7 +778,7 @@
 				<span style={`width:${progressPercent}%`}></span>
 			</div>
 			<div class="shopping-search-bar">
-				<div class="search-box shopping-search" class:has-clear={shoppingQuery.length > 0}>
+				<div class={['search-box shopping-search', { 'has-clear': shoppingQuery.length > 0 }]}>
 					<Search size={17} aria-hidden="true" /><input
 						type="search"
 						aria-label="Search shopping list"
@@ -793,7 +792,7 @@
 							type="button"
 							class="search-clear"
 							aria-label="Clear search"
-							use:focusHandoff={{ within: '.search-box', target: 'input' }}
+							{@attach fromAction(focusHandoff, () => ({ within: '.search-box', target: 'input' }))}
 							onclick={() => {
 								shoppingQuery = '';
 								if (recentlyAddedShoppingIds.length > 0) recentlyAddedShoppingIds = [];
@@ -820,7 +819,7 @@
 				<div class="shopping-filters" role="group" aria-label="Filter shopping list">
 					{#each [{ id: 'all' as const, label: 'Show all', count: scopedItems.length }, { id: 'unpurchased' as const, label: 'Hide purchased', count: scopedRemainingCount }] as option}<button
 							type="button"
-							class:active={shoppingFilter === option.id}
+							class={{ active: shoppingFilter === option.id }}
 							aria-pressed={shoppingFilter === option.id}
 							onclick={() => {
 								if (option.id === 'unpurchased' && editingShoppingId) {
@@ -900,11 +899,11 @@
 							type="button"
 							class="text-button shopping-scope-expand"
 							data-shopping-scope-expand
-							use:focusHandoff={{
+							{@attach fromAction(focusHandoff, () => ({
 								within: '.shopping-scope-bar',
 								target: '.shopping-scope-picker-toggle',
 								fallback: '#kitchen-content'
-							}}
+							}))}
 							onclick={() => onExpandScopeRange()}
 						>
 							Include {scopeBar.expansion.outsideMealCount}
@@ -915,8 +914,7 @@
 					{#if onToggleScopePicker}
 						<button
 							type="button"
-							class="text-button shopping-scope-picker-toggle"
-							class:active={scopeRangeOpen}
+							class={['text-button shopping-scope-picker-toggle', { active: scopeRangeOpen }]}
 							aria-expanded={scopeRangeOpen}
 							aria-controls={scopeRangeOpen ? 'shopping-scope-range' : undefined}
 							bind:this={scopeRangeToggleEl}
@@ -941,7 +939,7 @@
 						<div class="shopping-range-presets" role="group" aria-label="Quick date ranges">
 							<button
 								type="button"
-								class:active={activeScopePreset === 'upcoming'}
+								class={{ active: activeScopePreset === 'upcoming' }}
 								aria-pressed={activeScopePreset === 'upcoming'}
 								onclick={() => onApplyScopePreset('upcoming')}
 							>
@@ -949,7 +947,7 @@
 							</button>
 							<button
 								type="button"
-								class:active={activeScopePreset === 'next7'}
+								class={{ active: activeScopePreset === 'next7' }}
 								aria-pressed={activeScopePreset === 'next7'}
 								onclick={() => onApplyScopePreset('next7')}
 							>
@@ -957,7 +955,7 @@
 							</button>
 							<button
 								type="button"
-								class:active={activeScopePreset === 'visibleWeek'}
+								class={{ active: activeScopePreset === 'visibleWeek' }}
 								aria-pressed={activeScopePreset === 'visibleWeek'}
 								onclick={() => onApplyScopePreset('visibleWeek')}
 							>
@@ -1090,8 +1088,7 @@
 								role="option"
 								aria-selected={activeSuggestionIndex === index}
 								tabindex="-1"
-								class="shopping-suggestion-option"
-								class:active={activeSuggestionIndex === index}
+								class={['shopping-suggestion-option', { active: activeSuggestionIndex === index }]}
 								onpointerdown={(event) => event.preventDefault()}
 								onclick={() => selectQuickAddSuggestion(suggestion)}
 							>
@@ -1100,8 +1097,10 @@
 									<span class="shopping-suggestion-meta">{suggestion.quantityLabel}</span>
 								</span>
 								<span
-									class="shopping-suggestion-source"
-									class:on-list={suggestion.source === 'on-list'}
+									class={[
+										'shopping-suggestion-source',
+										{ 'on-list': suggestion.source === 'on-list' }
+									]}
 								>
 									{suggestion.sourceLabel}
 								</span>
@@ -1114,8 +1113,10 @@
 								role="option"
 								aria-selected={activeSuggestionIndex === quickAddSuggestions.length}
 								tabindex="-1"
-								class="shopping-suggestion-option shopping-suggestion-fallback"
-								class:active={activeSuggestionIndex === quickAddSuggestions.length}
+								class={[
+									'shopping-suggestion-option shopping-suggestion-fallback',
+									{ active: activeSuggestionIndex === quickAddSuggestions.length }
+								]}
 								onpointerdown={(event) => event.preventDefault()}
 								onclick={() => {
 									closeQuickAddSuggestions();
@@ -1149,7 +1150,7 @@
 				class="icon-button"
 				aria-label="Dictate shopping items"
 				aria-disabled={scanBusy || voiceBusy || undefined}
-				use:busyAction={scanBusy || voiceBusy}
+				{@attach fromAction(busyAction, () => scanBusy || voiceBusy)}
 				onclick={() => {
 					if (!scanBusy && !voiceBusy) {
 						closeQuickAddSuggestions();
@@ -1170,8 +1171,7 @@
 				editingShoppingNoteId === item.id && editingShoppingNoteDraft?.id === item.id
 			)}
 			<div
-				class:checked={item.checked}
-				class="shopping-row"
+				class={['shopping-row', { checked: item.checked }]}
 				role="group"
 				aria-label={labels?.group}
 				animate:flip={{ duration: motionDuration(200) }}
@@ -1182,16 +1182,15 @@
 					type="button"
 					role="checkbox"
 					aria-checked={item.checked}
-					class="check-box"
-					class:checked={item.checked}
+					class={['check-box', { checked: item.checked }]}
 					data-shopping-check={item.id}
 					aria-label={labels?.check}
-					use:focusHandoff={{
+					{@attach fromAction(focusHandoff, () => ({
 						row: '.shopping-row',
 						target: '.check-box',
 						fallback:
 							'[data-shopping-reset-search], [data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
-					}}
+					}))}
 					onclick={() => void toggleShoppingItemChecked(item)}
 				>
 					{#if item.checked}<Check size={16} />{/if}
@@ -1409,10 +1408,10 @@
 								class="text-button"
 								data-shopping-edit={item.id}
 								aria-label={labels?.edit}
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									within: '.shopping-row',
 									target: 'input.shopping-name'
-								}}
+								}))}
 								onclick={() => void startEditingShoppingItem(item)}
 							>
 								Edit
@@ -1423,10 +1422,10 @@
 								class="text-button shopping-note-toggle"
 								data-shopping-note-toggle={item.id}
 								aria-label={noteLabels?.noteToggle}
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									within: '.shopping-row',
 									target: 'input.shopping-note-input'
-								}}
+								}))}
 								onclick={() => void startEditingShoppingNote(item)}
 							>
 								{item.note ? 'Edit note' : 'Add note'}
@@ -1435,10 +1434,10 @@
 								class="text-button"
 								data-shopping-edit={item.id}
 								aria-label={labels?.edit}
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									within: '.shopping-row',
 									target: 'input.shopping-name'
-								}}
+								}))}
 								onclick={() => void startEditingShoppingItem(item)}
 							>
 								Edit
@@ -1449,12 +1448,12 @@
 						class="icon-button"
 						data-shopping-remove={item.id}
 						aria-label={labels?.remove}
-						use:focusHandoff={{
+						{@attach fromAction(focusHandoff, () => ({
 							row: '.shopping-row',
 							target: '[data-shopping-edit], :scope > .icon-button',
 							fallback:
 								'[data-shopping-reset-search], [data-shopping-complete-transfer], [data-shopping-browse], [data-shopping-quick-add]'
-						}}
+						}))}
 						onclick={() => void removeShoppingItem(item)}
 					>
 						<X size={15} />
@@ -1494,10 +1493,10 @@
 							type="button"
 							class="secondary"
 							data-shopping-reset-search
-							use:focusHandoff={{
+							{@attach fromAction(focusHandoff, () => ({
 								target: '.shopping-search input, .shopping-filters button.active',
 								fallback: '#kitchen-content'
-							}}
+							}))}
 							onclick={() => {
 								resetShoppingFilters();
 								onAnnounceFilter?.();
@@ -1508,10 +1507,10 @@
 								type="button"
 								class="text-button"
 								data-shopping-clear-search
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									target: '.shopping-search input, .shopping-filters button.active',
 									fallback: '#kitchen-content'
-								}}
+								}))}
 								onclick={() => {
 									shoppingQuery = '';
 									if (recentlyAddedShoppingIds.length > 0) recentlyAddedShoppingIds = [];

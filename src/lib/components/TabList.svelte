@@ -61,7 +61,7 @@
 			aria-selected={selected}
 			aria-controls={tab.controls}
 			tabindex={index === activeIndex ? 0 : -1}
-			class:active={selected}
+			class={{ active: selected }}
 			onclick={() => onSelect(tab.value)}
 			onkeydown={(event) => handleKeydown(event, index)}
 		>

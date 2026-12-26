@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import { RefreshCw, Settings } from '@lucide/svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import { revealMotion } from '#lib/motion.ts';
@@ -76,7 +77,7 @@
 	<div
 		class="voice-session"
 		bind:this={sessionEl}
-		use:trackStickyTopClearance={voiceClearanceOptions}
+		{@attach fromAction(trackStickyTopClearance, () => voiceClearanceOptions)}
 		in:revealMotion
 	>
 		<p role="status" aria-live="polite">
@@ -92,11 +93,11 @@
 					bind:this={stopButton}
 					type="button"
 					class="primary"
-					use:focusHandoff={{
+					{@attach fromAction(focusHandoff, () => ({
 						within: '.voice-session',
 						target: 'button',
 						fallback: '.dialog-close, #kitchen-content'
-					}}
+					}))}
 					onclick={onstop}
 				>
 					Stop recording
@@ -106,7 +107,7 @@
 				bind:this={cancelButton}
 				type="button"
 				class="secondary"
-				use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
+				{@attach fromAction(focusHandoff, () => ({ fallback: '.dialog-close, #kitchen-content' }))}
 				onclick={oncancel}
 			>
 				Cancel voice
@@ -117,7 +118,7 @@
 	<div
 		class="voice-session voice-recovery"
 		bind:this={sessionEl}
-		use:trackStickyTopClearance={voiceClearanceOptions}
+		{@attach fromAction(trackStickyTopClearance, () => voiceClearanceOptions)}
 		in:revealMotion
 	>
 		{#if error}<p class="voice-error-copy" role="alert">{error}</p>{:else}<p
@@ -136,11 +137,11 @@
 				bind:this={retryButton}
 				class="primary"
 				type="button"
-				use:busyAction={busy || retryDisabled}
-				use:focusHandoff={{
+				{@attach fromAction(busyAction, () => busy || retryDisabled)}
+				{@attach fromAction(focusHandoff, () => ({
 					target: '.voice-session button',
 					fallback: '.dialog-close, #kitchen-content'
-				}}
+				}))}
 				onclick={() => {
 					if (!busy && !retryDisabled) onretry();
 				}}
@@ -156,7 +157,7 @@
 			<button
 				class="text-button"
 				type="button"
-				use:focusHandoff={{ fallback: '.dialog-close, #kitchen-content' }}
+				{@attach fromAction(focusHandoff, () => ({ fallback: '.dialog-close, #kitchen-content' }))}
 				onclick={ondiscard}
 			>
 				Discard recording

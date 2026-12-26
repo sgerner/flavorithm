@@ -34,6 +34,7 @@
 </script>
 
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import {
 		MAX_AI_PHOTO_INPUT_BYTES,
 		isCoverUploadAbortError,
@@ -14877,7 +14878,7 @@
 		<button
 			class="secondary"
 			type="button"
-			use:focusHandoff={{ target, fallback }}
+			{@attach fromAction(focusHandoff, () => ({ target, fallback }))}
 			onclick={() => cancelScan()}
 		>
 			Cancel
@@ -14910,7 +14911,9 @@
 			{#if onclose}<button class="secondary" onclick={onclose}>Close</button>{/if}
 			<button
 				class="primary"
-				use:focusHandoff={{ fallback: '.dialog-close, .butler-fallback-header button' }}
+				{@attach fromAction(focusHandoff, () => ({
+					fallback: '.dialog-close, .butler-fallback-header button'
+				}))}
 				onclick={() => void loadModal(key)}
 			>
 				<RefreshCw size={15} /> Try again
@@ -15021,8 +15024,7 @@
 		{:else}
 			<button
 				type="button"
-				class="butler-launcher"
-				class:waiting={sendingSync}
+				class={['butler-launcher', { waiting: sendingSync }]}
 				bind:this={butlerFallbackLauncher}
 				onpointerenter={() => warmModal('butlerChat')}
 				onfocusin={() => warmModal('butlerChat')}
@@ -15043,7 +15045,7 @@
 				<div
 					class="butler-fallback-panel"
 					id="butler-panel"
-					use:focusTrap={{ returnFocus: () => butlerFallbackLauncher }}
+					{@attach fromAction(focusTrap, () => ({ returnFocus: () => butlerFallbackLauncher }))}
 					role="dialog"
 					aria-modal="true"
 					tabindex="-1"
@@ -15150,7 +15152,7 @@
 			</a>
 			<nav>
 				{#each nav as item}<button
-						class:current={page === item.id}
+						class={{ current: page === item.id }}
 						aria-current={page === item.id ? 'page' : undefined}
 						onclick={() => navigate(item.id)}
 					>
@@ -15183,8 +15185,7 @@
 							size={18}
 							aria-hidden="true"
 						/>{/if}Dark mode<span
-						class="mode-toggle"
-						class:on={kitchen.preferences.dark}
+						class={['mode-toggle', { on: kitchen.preferences.dark }]}
 						aria-hidden="true"
 					></span>
 				</ToggleButton>
@@ -15212,10 +15213,10 @@
 		<main id="kitchen-content" tabindex="-1" inert={mobileDrawerOpen}>
 			<header
 				class="topbar"
-				use:trackStickyTopClearance={{
+				{@attach fromAction(trackStickyTopClearance, () => ({
 					property: '--topbar-clearance',
 					heightProperty: '--topbar-height'
-				}}
+				}))}
 			>
 				<button
 					class="icon-button mobile-menu"
@@ -15305,7 +15306,7 @@
 									'Dismiss',
 									`active cooking session for ${normalizeLabelPart(activeCookingBarSession.recipe.title) || 'recipe'}`
 								)}
-								use:focusHandoff={{ fallback: '#kitchen-content' }}
+								{@attach fromAction(focusHandoff, () => ({ fallback: '#kitchen-content' }))}
 								onclick={() => dismissCookingSession(activeCookingBarSession!)}
 							>
 								Dismiss
@@ -15351,13 +15352,13 @@
 					/>{/if}
 				{#if showStarter && hasSampleRecords}<div class="starter-note">
 						<span><Sparkles size={14} /> Sample kitchen</span><button
-							use:focusHandoff={{ fallback: '#kitchen-content' }}
+							{@attach fromAction(focusHandoff, () => ({ fallback: '#kitchen-content' }))}
 							onclick={freshKitchen}
 						>
 							Clear sample data
 						</button><button
 							aria-label="Dismiss sample kitchen notice"
-							use:focusHandoff={{ fallback: '#kitchen-content' }}
+							{@attach fromAction(focusHandoff, () => ({ fallback: '#kitchen-content' }))}
 							onclick={() => {
 								showStarter = false;
 								localStorage.setItem('flavorithm-started', 'yes');
@@ -15383,10 +15384,10 @@
 								class="text-button"
 								type="button"
 								aria-label={prefixSafeLabel('Dismiss', 'scanned ingredients notice')}
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									target: `button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
 									fallback: '#kitchen-content'
-								}}
+								}))}
 								onclick={dismissScanReview}
 							>
 								Dismiss
@@ -15406,10 +15407,10 @@
 								class="text-button"
 								type="button"
 								aria-label={prefixSafeLabel('Dismiss', 'staged photo notice')}
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									target: `button[aria-label="${ACTION_LABELS.scanIngredients}"], .pantry-summary div button`,
 									fallback: '#kitchen-content'
-								}}
+								}))}
 								onclick={dismissStagedScan}
 							>
 								Dismiss
@@ -15435,7 +15436,7 @@
 									type="button"
 									class="text-button"
 									aria-label={prefixSafeLabel('Dismiss', 'recipe preferences prompt')}
-									use:focusHandoff={{ fallback: '#kitchen-content' }}
+									{@attach fromAction(focusHandoff, () => ({ fallback: '#kitchen-content' }))}
 									onclick={dismissPreferencePrompt}
 								>
 									Dismiss
@@ -15467,7 +15468,7 @@
 								type="button"
 								aria-label={scanIngredientsLabel(scanBusy)}
 								aria-busy={scanBusy}
-								use:busyAction={scanBusy || busy || voiceBlocking}
+								{@attach fromAction(busyAction, () => scanBusy || busy || voiceBlocking)}
 								onclick={openPantryPhotoScan}
 							>
 								<Camera size={19} aria-hidden="true" />
@@ -15476,7 +15477,7 @@
 								class="secondary"
 								type="button"
 								aria-label={ACTION_LABELS.dictateIngredients}
-								use:busyAction={scanBusy || busy || voiceBusy}
+								{@attach fromAction(busyAction, () => scanBusy || busy || voiceBusy)}
 								onpointerenter={() => warmModal('voiceCapture')}
 								onfocusin={() => warmModal('voiceCapture')}
 								onclick={dictate}
@@ -15501,7 +15502,7 @@
 										type="button"
 										aria-label={scanIngredientsLabel(scanBusy)}
 										aria-busy={scanBusy}
-										use:busyAction={scanBusy || busy || voiceBlocking}
+										{@attach fromAction(busyAction, () => scanBusy || busy || voiceBlocking)}
 										onclick={openPantryPhotoScan}
 									>
 										<Camera size={20} aria-hidden="true" />
@@ -15509,7 +15510,7 @@
 										class="banner-icon"
 										type="button"
 										aria-label={ACTION_LABELS.dictateIngredients}
-										use:busyAction={scanBusy || busy || voiceBusy}
+										{@attach fromAction(busyAction, () => scanBusy || busy || voiceBusy)}
 										onpointerenter={() => warmModal('voiceCapture')}
 										onfocusin={() => warmModal('voiceCapture')}
 										onclick={dictate}
@@ -15518,7 +15519,10 @@
 									</button>
 								</div>
 							</div>
-							<div class="banner-visual" use:recipeCover={'/recipe-covers/garden.svg'}>
+							<div
+								class="banner-visual"
+								{@attach fromAction(recipeCover, () => '/recipe-covers/garden.svg')}
+							>
 								<img
 									src="https://images.unsplash.com/photo-1540420773420-3366772f4999?auto=format&fit=crop&w=800&q=85"
 									alt="A colorful bowl of fresh vegetables and greens"
@@ -15540,8 +15544,7 @@
 							<div class="recipe-actions">
 								{#if page === 'saved' && hasSavedCollectionRecipes}<button
 										bind:this={selectRecipesButton}
-										class="secondary select-recipes-button"
-										class:active={selectingRecipes}
+										class={['secondary select-recipes-button', { active: selectingRecipes }]}
 										type="button"
 										aria-pressed={selectingRecipes}
 										onclick={toggleSelectingRecipes}
@@ -15581,9 +15584,13 @@
 						</div>
 						<div class="recipe-toolbar">
 							<div
-								class="filter-tabs-scroll"
-								class:can-scroll-left={filterOverflow.left}
-								class:can-scroll-right={filterOverflow.right}
+								class={[
+									'filter-tabs-scroll',
+									{
+										'can-scroll-left': filterOverflow.left,
+										'can-scroll-right': filterOverflow.right
+									}
+								]}
 							>
 								<div
 									class="filter-tabs"
@@ -15718,7 +15725,7 @@
 							</div>
 							<div class="recipe-toolbar-controls">
 								<div class="recipe-toolbar-search-row">
-									<div class="search-box" class:has-clear={query.length > 0}>
+									<div class={['search-box', { 'has-clear': query.length > 0 }]}>
 										<Search size={17} aria-hidden="true" /><input
 											type="search"
 											aria-label="Search recipes"
@@ -15729,7 +15736,10 @@
 												type="button"
 												class="search-clear"
 												aria-label="Clear search"
-												use:focusHandoff={{ within: '.search-box', target: 'input' }}
+												{@attach fromAction(focusHandoff, () => ({
+													within: '.search-box',
+													target: 'input'
+												}))}
 												onclick={() => {
 													query = '';
 													announceRecipeFilter(false);
@@ -15764,8 +15774,7 @@
 								</div>
 								<div
 									id="recipe-filters-panel"
-									class="recipe-toolbar-secondary"
-									class:open={mobileFiltersOpen}
+									class={['recipe-toolbar-secondary', { open: mobileFiltersOpen }]}
 								>
 									<div class="recipe-facet-picker">
 										<SearchPicker
@@ -15875,12 +15884,12 @@
 										class="active-filter-chip"
 										data-facet-chip="pantry"
 										aria-label={`${PANTRY_FILTER}, remove filter`}
-										use:focusHandoff={{
+										{@attach fromAction(focusHandoff, () => ({
 											row: '.active-filter-chip',
 											target: '.active-filter-chip',
 											fallback:
 												'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-										}}
+										}))}
 										onclick={clearPantryFilter}
 									>
 										<span>{PANTRY_FILTER}</span><X size={14} aria-hidden="true" />
@@ -15891,12 +15900,12 @@
 										class="active-filter-chip"
 										data-facet-chip={`pantry-readiness:${pantryReadiness}`}
 										aria-label={`${readinessLabel}, remove filter`}
-										use:focusHandoff={{
+										{@attach fromAction(focusHandoff, () => ({
 											row: '.active-filter-chip',
 											target: '.active-filter-chip',
 											fallback:
 												'.pantry-readiness-group button, .recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-										}}
+										}))}
 										onclick={clearPantryReadinessFilter}
 									>
 										<span>{readinessLabel}</span><X size={14} aria-hidden="true" />
@@ -15908,12 +15917,12 @@
 										class="active-filter-chip"
 										data-facet-chip={`max-time:${maxTime}`}
 										aria-label={`Time: ${timeLabel}, remove filter`}
-										use:focusHandoff={{
+										{@attach fromAction(focusHandoff, () => ({
 											row: '.active-filter-chip',
 											target: '.active-filter-chip',
 											fallback:
 												'#recipe-max-time-select, .recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-										}}
+										}))}
 										onclick={clearMaxTimeFilter}
 									>
 										<span>Time: {timeLabel}</span><X size={14} aria-hidden="true" />
@@ -15925,12 +15934,12 @@
 										class="active-filter-chip"
 										data-facet-chip={`rating:${ratingFilter}`}
 										aria-label={`Rating: ${ratingLabel}, remove filter`}
-										use:focusHandoff={{
+										{@attach fromAction(focusHandoff, () => ({
 											row: '.active-filter-chip',
 											target: '.active-filter-chip',
 											fallback:
 												'#recipe-rating-select, .recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-										}}
+										}))}
 										onclick={clearRatingFilter}
 									>
 										<span>Rating: {ratingLabel}</span><X size={14} aria-hidden="true" />
@@ -15940,12 +15949,12 @@
 										class="active-filter-chip"
 										data-facet-chip={`preset:${normalizeRecipeFacetKey(preset)}`}
 										aria-label={`${preset}, remove filter`}
-										use:focusHandoff={{
+										{@attach fromAction(focusHandoff, () => ({
 											row: '.active-filter-chip',
 											target: '.active-filter-chip',
 											fallback:
 												'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-										}}
+										}))}
 										onclick={() => removePresetFilter(preset)}
 									>
 										<span>{preset}</span><X size={14} aria-hidden="true" />
@@ -15955,12 +15964,12 @@
 										class="active-filter-chip"
 										data-facet-chip={`cook-status:${cookStatus}`}
 										aria-label={`${cookStatus === 'cooked' ? 'Cooked' : 'Never cooked'}, remove filter`}
-										use:focusHandoff={{
+										{@attach fromAction(focusHandoff, () => ({
 											row: '.active-filter-chip',
 											target: '.active-filter-chip',
 											fallback:
 												'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-										}}
+										}))}
 										onclick={() => {
 											cookStatus = 'all';
 											announceRecipeFilter(false);
@@ -15976,12 +15985,12 @@
 										class="active-filter-chip"
 										data-facet-chip={`cuisine:${normalizeRecipeFacetKey(selectedCuisine)}`}
 										aria-label={`Cuisine: ${selectedCuisine}, remove filter`}
-										use:focusHandoff={{
+										{@attach fromAction(focusHandoff, () => ({
 											row: '.active-filter-chip',
 											target: '.active-filter-chip',
 											fallback:
 												'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-										}}
+										}))}
 										onclick={clearCuisineFilter}
 									>
 										<span>Cuisine: {selectedCuisine}</span><X size={14} aria-hidden="true" />
@@ -15995,19 +16004,18 @@
 											class="active-filter-chip"
 											data-facet-chip={`tag:${normalizeRecipeFacetKey(activeTag)}`}
 											aria-label={`Tag: ${activeTag}, remove filter`}
-											use:focusHandoff={{
+											{@attach fromAction(focusHandoff, () => ({
 												row: '.active-filter-chip',
 												target: '.active-filter-chip',
 												fallback:
 													'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-											}}
+											}))}
 											onclick={() => removeTagFilter(activeTag)}
 										>
 											<span>Tag: {activeTag}</span><X size={14} aria-hidden="true" />
 										</button>{#if page === 'saved'}<button
 												type="button"
-												class="pin-filter-tag"
-												class:pinned
+												class={['pin-filter-tag', { pinned }]}
 												aria-pressed={pinned}
 												aria-label={prefixSafeLabel(pinned ? 'Pinned' : 'Pin', `tag ${activeTag}`)}
 												onclick={() => handleTogglePinnedTag(activeTag)}
@@ -16082,11 +16090,11 @@
 									type="button"
 									class="text-button clear-facet-filters"
 									aria-label={prefixSafeLabel('Reset filters', 'in filter bar')}
-									use:focusHandoff={{
+									{@attach fromAction(focusHandoff, () => ({
 										within: '.recipe-section',
 										target:
 											'.recipe-facet-picker input, .filter-tabs button.active, .search-box input'
-									}}
+									}))}
 									onclick={resetRecipeFilters}
 								>
 									Reset filters
@@ -16102,8 +16110,10 @@
 									>
 										{#each PANTRY_READINESS_OPTIONS as option (option.value)}<button
 												type="button"
-												class="pantry-readiness-button"
-												class:active={pantryReadiness === option.value}
+												class={[
+													'pantry-readiness-button',
+													{ active: pantryReadiness === option.value }
+												]}
 												aria-pressed={pantryReadiness === option.value}
 												onclick={() => setPantryReadiness(option.value)}
 											>
@@ -16121,7 +16131,10 @@
 								<div class="discover-pantry-actions">
 									{#if activePriorityPantry.length}<button
 											class="text-button"
-											use:focusHandoff={{ within: '.discover-pantry-actions', target: 'button' }}
+											{@attach fromAction(focusHandoff, () => ({
+												within: '.discover-pantry-actions',
+												target: 'button'
+											}))}
 											onclick={() => {
 												priorityPantryIds = [];
 												announceRecipeFilter(false);
@@ -16165,11 +16178,11 @@
 										<button
 											type="button"
 											class="text-button batch-drop-hidden"
-											use:focusHandoff={{
+											{@attach fromAction(focusHandoff, () => ({
 												within: '.batch-recipe-bar',
 												target: '.batch-edit-tags-button',
 												fallback: '.batch-cancel-selection'
-											}}
+											}))}
 											onclick={dropHiddenBatchRecipes}
 										>
 											Drop hidden
@@ -16179,11 +16192,11 @@
 									{#if recipes.length > 0 && recipes.some((item) => item.saved && !selectedBatchRecipeIds[item.id])}<button
 											type="button"
 											class="text-button batch-select-visible"
-											use:focusHandoff={{
+											{@attach fromAction(focusHandoff, () => ({
 												within: '.batch-recipe-actions',
 												target: '.batch-edit-tags-button',
 												fallback: '.batch-cancel-selection'
-											}}
+											}))}
 											onclick={selectAllVisibleSavedRecipes}
 										>
 											Select visible ({recipes.filter((item) => item.saved).length})
@@ -16192,8 +16205,7 @@
 										<button
 											bind:this={batchEditTagsButton}
 											type="button"
-											class="secondary batch-edit-tags-button"
-											class:active={batchTagMenuOpen}
+											class={['secondary batch-edit-tags-button', { active: batchTagMenuOpen }]}
 											disabled={selectedBatchCount === 0}
 											aria-expanded={batchTagMenuOpen}
 											aria-controls={batchTagMenuOpen ? 'batch-tag-popover' : undefined}
@@ -16252,9 +16264,13 @@
 													>
 														{#each batchTagDisplayRows as row (row.key)}<button
 																type="button"
-																class="batch-tag-chip"
-																class:all={row.effectiveState === 'all'}
-																class:some={row.effectiveState === 'some'}
+																class={[
+																	'batch-tag-chip',
+																	{
+																		all: row.effectiveState === 'all',
+																		some: row.effectiveState === 'some'
+																	}
+																]}
 																aria-pressed={row.effectiveState === 'all'
 																	? 'true'
 																	: row.effectiveState === 'some'
@@ -16284,11 +16300,11 @@
 														<button
 															type="button"
 															class="text-button batch-clear-changes"
-															use:focusHandoff={{
+															{@attach fromAction(focusHandoff, () => ({
 																within: '#batch-tag-popover',
 																target: '#batch-tag-search',
 																fallback: '.batch-tag-chip'
-															}}
+															}))}
 															onclick={clearBatchTagDraftChanges}
 														>
 															Clear changes
@@ -16384,10 +16400,15 @@
 									})
 								)}{const tagListId = $derived(`recipe-tags-${i}`)}
 								<article
-									class="recipe-card"
-									class:batch-selected={page === 'saved' &&
-										selectingRecipes &&
-										Boolean(selectedBatchRecipeIds[recipe.id])}
+									class={[
+										'recipe-card',
+										{
+											'batch-selected':
+												page === 'saved' &&
+												selectingRecipes &&
+												Boolean(selectedBatchRecipeIds[recipe.id])
+										}
+									]}
 									onpointerenter={() => warmModal('recipeDetail')}
 									onfocusin={() => warmModal('recipeDetail')}
 									animate:flip={{ duration: motionDuration(250) }}
@@ -16396,7 +16417,7 @@
 									<div class="recipe-image">
 										<button
 											class="image-open"
-											use:recipeCover={recipe}
+											{@attach fromAction(recipeCover, () => recipe)}
 											onclick={() => openRecipeDetail(recipe.id)}
 											aria-label={cardLabels?.open ?? prefixSafeLabel('Open', recipe.title)}
 										>
@@ -16417,8 +16438,7 @@
 													{#if selectedBatchRecipeIds[recipe.id]}<Check size={14} />{/if}
 												</span>
 											</label>{/if}{#if !(page === 'saved' && selectingRecipes)}<button
-												class:saved={recipe.saved}
-												class="save-recipe"
+												class={['save-recipe', { saved: recipe.saved }]}
 												onclick={() => saveRecipe(recipe)}
 												aria-label={cardLabels?.save ??
 													prefixSafeLabel(bookmarkLabel(recipe.saved), recipe.title)}
@@ -16430,8 +16450,7 @@
 										<div class="recipe-kicker">
 											{#if recipe.cuisine.trim()}<button
 													type="button"
-													class="cuisine-badge"
-													class:active={isCuisineActive(recipe.cuisine)}
+													class={['cuisine-badge', { active: isCuisineActive(recipe.cuisine) }]}
 													aria-pressed={isCuisineActive(recipe.cuisine)}
 													aria-label={cardLabels?.cuisine ??
 														prefixSafeLabel(recipe.cuisine, 'cuisine filter', recipe.title)}
@@ -16465,8 +16484,7 @@
 												{#each tagDisplay.visible as entry (entry.index)}<li>
 														<button
 															type="button"
-															class="recipe-badge"
-															class:active={entry.active}
+															class={['recipe-badge', { active: entry.active }]}
 															aria-pressed={entry.active}
 															aria-label={cardLabels?.tags[entry.index] ||
 																prefixSafeLabel(entry.tag, 'tag filter', recipe.title)}
@@ -16509,9 +16527,13 @@
 													currentCalendarNow()
 												)}
 											</span>{#if pantryMatch && pantryMatch.totalRequired > 0}<span
-													class="pantry-match"
-													class:ready={pantryMatch.missingCount === 0}
-													class:partial={pantryMatch.missingCount > 0}
+													class={[
+														'pantry-match',
+														{
+															ready: pantryMatch.missingCount === 0,
+															partial: pantryMatch.missingCount > 0
+														}
+													]}
 												>
 													<Leaf
 														size={13}
@@ -16589,10 +16611,10 @@
 										<button
 											type="button"
 											class="secondary"
-											use:focusHandoff={{
+											{@attach fromAction(focusHandoff, () => ({
 												within: '.recipe-section',
 												target: '.filter-tabs button.active, .search-box input'
-											}}
+											}))}
 											onclick={resetRecipeFilters}
 										>
 											Reset filters
@@ -16697,8 +16719,7 @@
 							<button class="icon-button" onclick={() => stepWeek(1)} aria-label="Next week">
 								<ChevronRight size={20} />
 							</button><button
-								class="text-button"
-								class:active={weekOffset === 0}
+								class={['text-button', { active: weekOffset === 0 }]}
 								aria-current={weekOffset === 0 ? 'date' : undefined}
 								onclick={showCurrentWeek}
 							>
@@ -16722,8 +16743,7 @@
 						<span class="calendar-shop-actions">
 							<button
 								type="button"
-								class="secondary"
-								class:active={weekServingsOpen}
+								class={['secondary', { active: weekServingsOpen }]}
 								aria-expanded={weekServingsOpen}
 								aria-controls={weekServingsOpen ? 'planner-week-servings' : undefined}
 								bind:this={weekServingsToggleEl}
@@ -16742,8 +16762,7 @@
 							</button>
 							<button
 								type="button"
-								class="secondary"
-								class:active={shoppingRangeOpen}
+								class={['secondary', { active: shoppingRangeOpen }]}
 								aria-expanded={shoppingRangeOpen}
 								aria-controls="planner-shopping-range"
 								bind:this={shoppingRangeToggleEl}
@@ -16782,8 +16801,7 @@
 							</button>
 							<button
 								type="button"
-								class="secondary"
-								class:active={menusPanelOpen}
+								class={['secondary', { active: menusPanelOpen }]}
 								aria-expanded={menusPanelOpen}
 								aria-controls={menusPanelOpen ? 'planner-menus-panel' : undefined}
 								bind:this={menusToggleEl}
@@ -16904,10 +16922,10 @@
 											<button
 												type="button"
 												class="text-button"
-												use:focusHandoff={{
+												{@attach fromAction(focusHandoff, () => ({
 													within: '.menus-start-date-row',
 													target: '#menu-apply-start-date'
-												}}
+												}))}
 												onclick={() => {
 													menuStartDateDraft = defaultMenuStart;
 													menuStartDateTouched = false;
@@ -16950,24 +16968,24 @@
 															<button
 																type="submit"
 																class="primary"
-																use:focusHandoff={{
+																{@attach fromAction(focusHandoff, () => ({
 																	within: '.menus-saved-row',
 																	target: '.menus-rename-btn',
 																	fallback:
 																		'#planner-menus-panel .menus-apply-btn, #menu-name-input'
-																}}
+																}))}
 															>
 																Save
 															</button>
 															<button
 																type="button"
 																class="text-button"
-																use:focusHandoff={{
+																{@attach fromAction(focusHandoff, () => ({
 																	within: '.menus-saved-row',
 																	target: '.menus-rename-btn',
 																	fallback:
 																		'#planner-menus-panel .menus-apply-btn, #menu-name-input'
-																}}
+																}))}
 																onclick={() => void cancelRenameMenu(true)}
 															>
 																Cancel
@@ -17003,10 +17021,10 @@
 																data-menu-rename={menu.id}
 																aria-label={rowLabels?.rename ??
 																	prefixSafeLabel('Rename', menu.name)}
-																use:focusHandoff={{
+																{@attach fromAction(focusHandoff, () => ({
 																	within: '.menus-saved-row',
 																	target: '.menus-rename-form input'
-																}}
+																}))}
 																onclick={() => void startRenameMenu(menu)}
 															>
 																<Pencil size={15} aria-hidden="true" />
@@ -17016,11 +17034,11 @@
 																class="icon-button menus-icon-btn menus-delete-btn"
 																aria-label={rowLabels?.delete ??
 																	prefixSafeLabel('Delete', menu.name)}
-																use:focusHandoff={{
+																{@attach fromAction(focusHandoff, () => ({
 																	row: '.menus-saved-row',
 																	target: '.menus-delete-btn',
 																	fallback: '#menu-name-input'
-																}}
+																}))}
 																onclick={() => deleteSavedMenu(menu)}
 															>
 																<Trash size={15} aria-hidden="true" />
@@ -17059,7 +17077,7 @@
 								{#each QUICK_WEEK_SERVING_PRESETS as preset}
 									<button
 										type="button"
-										class:active={!weekServingsError && weekServingsDraft === preset}
+										class={{ active: !weekServingsError && weekServingsDraft === preset }}
 										aria-pressed={!weekServingsError && weekServingsDraft === preset}
 										onclick={() => applyWeekServingsPreset(preset)}
 									>
@@ -17168,7 +17186,7 @@
 							<div class="shopping-range-presets" role="group" aria-label="Quick date ranges">
 								<button
 									type="button"
-									class:active={isShoppingPresetActive('upcoming', todayKey)}
+									class={{ active: isShoppingPresetActive('upcoming', todayKey) }}
 									aria-pressed={isShoppingPresetActive('upcoming', todayKey)}
 									onclick={() => applyShoppingRangePreset('upcoming')}
 								>
@@ -17176,7 +17194,7 @@
 								</button>
 								<button
 									type="button"
-									class:active={isShoppingPresetActive('next7', todayKey)}
+									class={{ active: isShoppingPresetActive('next7', todayKey) }}
 									aria-pressed={isShoppingPresetActive('next7', todayKey)}
 									onclick={() => applyShoppingRangePreset('next7')}
 								>
@@ -17185,7 +17203,7 @@
 								<button
 									type="button"
 									aria-label={prefixSafeLabel('Next week', undefined, 'date range')}
-									class:active={isShoppingPresetActive('nextWeek', todayKey)}
+									class={{ active: isShoppingPresetActive('nextWeek', todayKey) }}
 									aria-pressed={isShoppingPresetActive('nextWeek', todayKey)}
 									onclick={() => applyShoppingRangePreset('nextWeek')}
 								>
@@ -17193,7 +17211,7 @@
 								</button>
 								<button
 									type="button"
-									class:active={isShoppingPresetActive('visibleWeek', todayKey)}
+									class={{ active: isShoppingPresetActive('visibleWeek', todayKey) }}
 									aria-pressed={isShoppingPresetActive('visibleWeek', todayKey)}
 									onclick={() => applyShoppingRangePreset('visibleWeek')}
 								>
@@ -17273,7 +17291,7 @@
 							in:revealMotion|global={{ y: 8, duration: 220 }}
 						>
 							{#each week as day, dayIndex}{const dayKey = $derived(weekDayKeys[dayIndex]!)}
-								<div data-date={dayKey} class:today={dayKey === todayKey} class="calendar-day">
+								<div data-date={dayKey} class={['calendar-day', { today: dayKey === todayKey }]}>
 									<div class="day-heading">
 										<div class="day-heading-date">
 											<span>{weekdayFormatter.format(day)}</span><b>{day.getDate()}</b>
@@ -17282,11 +17300,11 @@
 												type="button"
 												class="day-clear-button"
 												aria-label={prefixSafeLabel('Clear', day.toDateString())}
-												use:focusHandoff={{
+												{@attach fromAction(focusHandoff, () => ({
 													within: '.calendar-day',
 													target: '.add-meal',
 													fallback: '.calendar-toolbar button'
-												}}
+												}))}
 												onclick={() => clearPlannerDay(dayKey)}
 											>
 												Clear
@@ -17301,7 +17319,7 @@
 													)}{#if recipe}<div class="calendar-meal">
 														<button
 															class="meal-open"
-															use:recipeCover={recipe}
+															{@attach fromAction(recipeCover, () => recipe)}
 															onpointerenter={() => warmModal('recipeDetail')}
 															onfocusin={() => warmModal('recipeDetail')}
 															onclick={() =>
@@ -17331,11 +17349,11 @@
 																		type="button"
 																		class="text-button calendar-reopen"
 																		aria-label={calendarLabels.reopen}
-																		use:focusHandoff={{
+																		{@attach fromAction(focusHandoff, () => ({
 																			within: '.calendar-meal-actions',
 																			target: 'button',
 																			fallback: '.meal-open'
-																		}}
+																		}))}
 																		onclick={() => reopenCookedMeal(meal)}
 																	>
 																		Reopen
@@ -17356,12 +17374,12 @@
 																	? (calendarMealLabels.get(meal.id)?.removeCooked ??
 																		'Remove cooked meal')
 																	: 'Remove planned meal'}
-																use:focusHandoff={{
+																{@attach fromAction(focusHandoff, () => ({
 																	row: '.calendar-meal',
 																	target: '.remove-meal',
 																	within: '.meal-slot',
 																	fallback: '.add-meal'
-																}}
+																}))}
 																onclick={() => removePlannedMeal(meal)}
 															>
 																<X size={13} />
@@ -17383,12 +17401,12 @@
 																type="button"
 																class="remove-meal"
 																aria-label={noteLabels?.removeNote ?? 'Remove planned note'}
-																use:focusHandoff={{
+																{@attach fromAction(focusHandoff, () => ({
 																	row: '.calendar-meal',
 																	target: '.remove-meal',
 																	within: '.meal-slot',
 																	fallback: '.add-meal'
-																}}
+																}))}
 																onclick={() => removePlannedMeal(meal)}
 															>
 																<X size={13} />
@@ -17417,7 +17435,10 @@
 										meal.recipeId ? recipesById.get(meal.recipeId) : undefined
 									)}{const historyLabels = $derived(
 										cookedHistoryLabels.get(meal.id)
-									)}{#if recipe}<article class="cooked-history-row" use:recipeCover={recipe}>
+									)}{#if recipe}<article
+											class="cooked-history-row"
+											{@attach fromAction(recipeCover, () => recipe)}
+										>
 											<img
 												src={recipe.image || recipePlaceholder(recipe)}
 												alt=""
@@ -17447,20 +17468,20 @@
 												{#if meal.leftoverServings}<button
 														class="text-button"
 														aria-label={historyLabels?.useLeftover}
-														use:focusHandoff={{
+														{@attach fromAction(focusHandoff, () => ({
 															within: '.cooked-history-actions',
 															target: 'button'
-														}}
+														}))}
 														onclick={() => consumeLeftoverServing(meal)}
 													>
 														Use 1 leftover
 													</button><button
 														class="text-button"
 														aria-label={historyLabels?.clearLeftovers}
-														use:focusHandoff={{
+														{@attach fromAction(focusHandoff, () => ({
 															within: '.cooked-history-actions',
 															target: 'button'
-														}}
+														}))}
 														onclick={() => clearMealLeftovers(meal)}
 													>
 														Clear leftovers <Check size={15} />
@@ -17468,12 +17489,12 @@
 														type="button"
 														class="text-button history-reopen"
 														aria-label={historyLabels.reopen}
-														use:focusHandoff={{
+														{@attach fromAction(focusHandoff, () => ({
 															row: '.cooked-history-row',
 															target: '.history-reopen, .history-remove, button',
 															within: '.cooked-history',
 															fallback: '#kitchen-content'
-														}}
+														}))}
 														onclick={() => reopenCookedMeal(meal)}
 													>
 														Reopen
@@ -17491,12 +17512,12 @@
 													type="button"
 													class="text-button history-remove"
 													aria-label={historyLabels?.remove}
-													use:focusHandoff={{
+													{@attach fromAction(focusHandoff, () => ({
 														row: '.cooked-history-row',
 														target: '.history-remove, button',
 														within: '.cooked-history',
 														fallback: '#kitchen-content'
-													}}
+													}))}
 													onclick={() => removePlannedMeal(meal)}
 												>
 													Remove
@@ -17507,7 +17528,10 @@
 							{#if renderableCompletedMeals.length > cookedHistoryLimit}<button
 									type="button"
 									class="secondary history-more"
-									use:focusHandoff={{ within: '.cooked-history', fallback: '#kitchen-content' }}
+									{@attach fromAction(focusHandoff, () => ({
+										within: '.cooked-history',
+										fallback: '#kitchen-content'
+									}))}
 									onclick={() => (cookedHistoryLimit += COOKED_HISTORY_PAGE_SIZE)}
 								>
 									Show more
@@ -18083,11 +18107,11 @@
 								class="secondary"
 								type="button"
 								aria-busy={scanBusy}
-								use:busyAction={scanBusy || busy || voiceBlocking}
-								use:focusHandoff={{
+								{@attach fromAction(busyAction, () => scanBusy || busy || voiceBlocking)}
+								{@attach fromAction(focusHandoff, () => ({
 									target: '#pantry-ingredients',
 									fallback: '.dialog-actions button'
-								}}
+								}))}
 								onclick={() => {
 									if (!scanBusy && !busy && !voiceBlocking && stagedScanFile) {
 										voiceController.stopForInteraction();
@@ -18099,11 +18123,11 @@
 							</button><button
 								class="text-button"
 								type="button"
-								use:busyAction={scanBusy || busy || voiceBlocking}
-								use:focusHandoff={{
+								{@attach fromAction(busyAction, () => scanBusy || busy || voiceBlocking)}
+								{@attach fromAction(focusHandoff, () => ({
 									target: '#pantry-ingredients',
 									fallback: '.dialog-actions button'
-								}}
+								}))}
 								onclick={() => {
 									if (!scanBusy && !busy && !voiceBlocking) {
 										voiceController.stopForInteraction();
@@ -18122,7 +18146,7 @@
 						bind:this={pantryVoiceButton}
 						type="button"
 						class="secondary"
-						use:busyAction={scanBusy || voiceBusy || busy}
+						{@attach fromAction(busyAction, () => scanBusy || voiceBusy || busy)}
 						onpointerenter={() => warmModal('voiceCapture')}
 						onfocusin={() => warmModal('voiceCapture')}
 						onclick={dictate}
@@ -18133,7 +18157,7 @@
 						type="button"
 						class="secondary"
 						aria-busy={stagedScanFile ? undefined : scanBusy}
-						use:busyAction={scanBusy || busy || voiceBlocking}
+						{@attach fromAction(busyAction, () => scanBusy || busy || voiceBlocking)}
 						onclick={openPantryPhotoScan}
 					>
 						<Camera size={17} aria-hidden="true" />
@@ -18145,7 +18169,7 @@
 							!pantryInput.trim() &&
 							!stagedScanFile &&
 							!stagedScanItems.length}
-						use:busyAction={scanBusy || voiceBlocking || busy}
+						{@attach fromAction(busyAction, () => scanBusy || voiceBlocking || busy)}
 					>
 						{ACTION_LABELS.addIngredients}
 						<ArrowRight size={17} aria-hidden="true" />
@@ -18312,7 +18336,7 @@
 						<button
 							type="submit"
 							class="primary full"
-							use:busyAction={generateBusy}
+							{@attach fromAction(busyAction, () => generateBusy)}
 							aria-busy={generateBusy}
 						>
 							<Sparkles size={18} aria-hidden="true" />{generateRecipesLabel(generateBusy)}
@@ -18320,10 +18344,10 @@
 						{#if generateBusy}<button
 								type="button"
 								class="secondary cancel-workflow-button"
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									within: '.dialog-submit-actions',
 									target: 'button[type="submit"]'
-								}}
+								}))}
 								onclick={() => cancelGenerate(false)}
 							>
 								Cancel
@@ -18332,7 +18356,10 @@
 					{#if generatedBatch.candidates.length > 0 && !generateBusy}<button
 							type="button"
 							class="text-button generate-return"
-							use:focusHandoff={{ target: '#generate-review-heading', fallback: '.dialog-close' }}
+							{@attach fromAction(focusHandoff, () => ({
+								target: '#generate-review-heading',
+								fallback: '.dialog-close'
+							}))}
 							onclick={() => {
 								error = '';
 								generatedBatch.reviewing = true;
@@ -18360,7 +18387,10 @@
 						<button
 							type="button"
 							class="secondary generate-discard"
-							use:focusHandoff={{ target: '#generate-prompt', fallback: '.dialog-close' }}
+							{@attach fromAction(focusHandoff, () => ({
+								target: '#generate-prompt',
+								fallback: '.dialog-close'
+							}))}
 							onclick={discardGeneratedBatch}
 						>
 							Discard
@@ -18376,7 +18406,7 @@
 									generatedBatch.preferences ?? kitchen.preferences
 								)
 							)}{const zeroNutrition = $derived(hasZeroNutrition(candidate.nutrition))}
-							<article class="generated-candidate" class:unselected={!checked}>
+							<article class={['generated-candidate', { unselected: !checked }]}>
 								<div class="generated-candidate-top">
 									<div>
 										{#if candidate.cuisine || candidate.difficulty}<div class="eyebrow">
@@ -18427,8 +18457,7 @@
 									</span>
 								</div>
 								<div
-									class="generated-nutrition-bar"
-									class:is-zero={zeroNutrition}
+									class={['generated-nutrition-bar', { 'is-zero': zeroNutrition }]}
 									aria-label="Per-serving nutrition estimate"
 								>
 									{#if zeroNutrition}
@@ -18458,7 +18487,7 @@
 												{#each group.items as item, itemIdx}{const idx = $derived(
 														group.startIndex + itemIdx
 													)}{const reasons = $derived(conflict.ingredientReasons[idx])}
-													<li class:conflict-ingredient={Boolean(reasons)}>
+													<li class={{ 'conflict-ingredient': Boolean(reasons) }}>
 														<span class="generated-ingredient-qty">
 															{formatRecipeQuantity(item.quantity)}
 															{item.unit}
@@ -18499,7 +18528,10 @@
 						<button
 							type="button"
 							class="secondary"
-							use:focusHandoff={{ target: '#generate-prompt', fallback: '.dialog-close' }}
+							{@attach fromAction(focusHandoff, () => ({
+								target: '#generate-prompt',
+								fallback: '.dialog-close'
+							}))}
 							onclick={() => {
 								error = '';
 								generatedBatch.reviewing = false;
@@ -18581,8 +18613,8 @@
 									? 'settings-email-delivery-help'
 									: undefined}
 								disabled={!capabilities.emailDelivery}
-								use:busyAction={verificationBusy}
-								use:focusHandoff={{ fallback: '.dialog-close' }}
+								{@attach fromAction(busyAction, () => verificationBusy)}
+								{@attach fromAction(focusHandoff, () => ({ fallback: '.dialog-close' }))}
 								onclick={sendEmailVerification}
 							>
 								{verificationBusy ? 'Sending…' : 'Send / resend verification email'}
@@ -18671,7 +18703,7 @@
 								type="submit"
 								class="secondary"
 								disabled={!profileDirty}
-								use:busyAction={profileBusy}
+								{@attach fromAction(busyAction, () => profileBusy)}
 							>
 								{profileBusy ? 'Saving profile…' : 'Save profile'}
 							</button>
@@ -18755,7 +18787,11 @@
 							{#if passwordError}<p class="error" id="password-form-error" role="alert">
 									{passwordError}
 								</p>{/if}
-							<button type="submit" class="secondary" use:busyAction={passwordBusy}>
+							<button
+								type="submit"
+								class="secondary"
+								{@attach fromAction(busyAction, () => passwordBusy)}
+							>
 								{passwordBusy ? 'Updating password…' : 'Update password'}
 							</button>
 						</form>
@@ -18832,7 +18868,7 @@
 					<div class="dialog-actions">
 						<button
 							class="secondary"
-							use:focusHandoff={{ fallback: '.dialog-close' }}
+							{@attach fromAction(focusHandoff, () => ({ fallback: '.dialog-close' }))}
 							onclick={freshKitchen}
 						>
 							Clear sample data
@@ -19671,7 +19707,7 @@
 									recipeConflictReports.get(recipe.id)
 								)}<button
 									type="button"
-									use:recipeCover={recipe}
+									{@attach fromAction(recipeCover, () => recipe)}
 									onclick={() => choosePickedRecipe(recipe)}
 								>
 									<img
@@ -19767,17 +19803,17 @@
 					{#if searchBusy}<button
 							class="secondary cancel-workflow-button"
 							type="button"
-							use:focusHandoff={{
+							{@attach fromAction(focusHandoff, () => ({
 								within: '.dialog-submit-actions',
 								target: 'button[type="submit"]'
-							}}
+							}))}
 							onclick={cancelSearch}
 						>
 							Cancel
 						</button>{:else if searchQuery || searchResults.length > 0}<button
 							class="secondary"
 							type="button"
-							use:focusHandoff={{ target: '#search-query' }}
+							{@attach fromAction(focusHandoff, () => ({ target: '#search-query' }))}
 							onclick={clearSearchDialog}
 						>
 							Clear
@@ -19787,7 +19823,7 @@
 						class="primary full"
 						disabled={!capabilities.recipeSearch}
 						aria-busy={searchBusy}
-						use:busyAction={searchBusy}
+						{@attach fromAction(busyAction, () => searchBusy)}
 					>
 						<Search size={17} aria-hidden="true" />{searchBusy
 							? 'Looking for something good…'
@@ -19815,7 +19851,7 @@
 								type="button"
 								class="secondary"
 								aria-label={searchResultLabels[i]}
-								use:busyAction={searchBusy}
+								{@attach fromAction(busyAction, () => searchBusy)}
 								onpointerenter={() => warmModal('recipeDetail')}
 								onfocusin={() => warmModal('recipeDetail')}
 								onclick={() => {
@@ -19827,7 +19863,7 @@
 								type="button"
 								class="secondary"
 								aria-label={searchResultLabels[i]}
-								use:busyAction={searchBusy}
+								{@attach fromAction(busyAction, () => searchBusy)}
 								onpointerenter={() => warmModal('recipeImport')}
 								onfocusin={() => warmModal('recipeImport')}
 								onclick={() => {

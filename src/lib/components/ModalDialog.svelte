@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import type { Snippet } from 'svelte';
 	import { CLOSE_DIALOG_LABEL } from '#lib/action-labels.ts';
 	import DialogCloseButton from '#lib/components/DialogCloseButton.svelte';
@@ -135,13 +136,17 @@
 	}
 </script>
 
-<div class="modal-backdrop" use:dialogOutroLifecycle transition:backdropMotion|global>
+<div
+	class="modal-backdrop"
+	{@attach fromAction(dialogOutroLifecycle)}
+	transition:backdropMotion|global
+>
 	<div
 		class={dialogClass}
 		data-modal-dialog
-		use:dialogOutroLifecycle
-		use:dialogScrollLifecycle={initialScrollTop}
-		use:focusTrap={{ key: viewKey, returnFocus, fallbackFocus }}
+		{@attach fromAction(dialogOutroLifecycle)}
+		{@attach fromAction(dialogScrollLifecycle, () => initialScrollTop)}
+		{@attach fromAction(focusTrap, () => ({ key: viewKey, returnFocus, fallbackFocus }))}
 		role="dialog"
 		aria-modal="true"
 		aria-labelledby={labelledBy}

@@ -22,7 +22,7 @@
 {#if host}
 	<div class="host-default-banner">
 		<div class="plan-status" role="status" aria-live="polite" aria-atomic="true">
-			<span class="connection-status" class:connected={usingHost}>
+			<span class={['connection-status', { connected: usingHost }]}>
 				{#if usingHost}<Check size={16} aria-hidden="true" /> Host ChatGPT connection active by default{:else}Personal
 					AI override active{/if}
 			</span>

@@ -627,7 +627,7 @@ function findUnreachableCssTokensAndClasses(
 			}
 			const strippedStrings = maskQuotedLiterals(exprContent);
 			for (const keyMatch of strippedStrings.matchAll(
-				/(?:[{,])\s*([a-zA-Z_-][a-zA-Z0-9_-]*)\s*:/g
+				/(?:[{,])\s*([a-zA-Z_-][a-zA-Z0-9_-]*)\s*(?=[:,}])/g
 			)) {
 				usedClasses.add(keyMatch[1]);
 			}

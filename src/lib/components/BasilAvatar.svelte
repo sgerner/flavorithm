@@ -12,8 +12,7 @@
 
 <!-- Integer-grid vector pixels stay crisp at every display density. -->
 <span
-	class="basil-avatar"
-	class:active
+	class={['basil-avatar', { active }]}
 	data-mood={mood}
 	style:width={`${size}px`}
 	style:height={`${size}px`}

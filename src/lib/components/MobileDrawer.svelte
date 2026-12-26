@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import type { Snippet } from 'svelte';
 	import { X } from '@lucide/svelte';
 	import { focusTrap } from '#lib/focus.ts';
@@ -47,14 +48,13 @@
 	></button>{/if}
 <aside
 	{id}
-	class:mobile-open={open}
-	class="sidebar"
+	class={['sidebar', { 'mobile-open': open }]}
 	role={modal ? 'dialog' : undefined}
 	aria-modal={modal ? 'true' : undefined}
 	aria-label={label}
 	tabindex="-1"
 	inert={hidden}
-	use:focusTrap={{ enabled: modal, returnFocus: () => trigger }}
+	{@attach fromAction(focusTrap, () => ({ enabled: modal, returnFocus: () => trigger }))}
 	onkeydown={handleKeydown}
 >
 	<button type="button" class="icon-button sidebar-close" aria-label={closeLabel} onclick={onclose}>

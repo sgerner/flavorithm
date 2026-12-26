@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import { onDestroy, tick, untrack } from 'svelte';
 	import { X } from '@lucide/svelte';
 	import { focusHandoff } from '#lib/focus.ts';
@@ -214,7 +215,7 @@
 </script>
 
 <div
-	use:observeModalHost
+	{@attach fromAction(observeModalHost)}
 	class="visually-hidden"
 	role="status"
 	aria-live="polite"
@@ -236,10 +237,9 @@
 {#if activeToast}
 	{#key visibleToast.id}
 		<div
-			class="toast"
-			class:modal-toast={modal}
-			use:trackToastNode={visibleToast.id}
-			use:trackToastClearance={visibleToast.message}
+			class={['toast', { 'modal-toast': modal }]}
+			{@attach fromAction(trackToastNode, () => visibleToast.id)}
+			{@attach fromAction(trackToastClearance, () => visibleToast.message)}
 			in:revealMotion={{ y: 25, duration: 250 }}
 			onfocusin={() => setToastFocused(true)}
 			onfocusout={(event) => {
@@ -251,7 +251,9 @@
 				<button
 					type="button"
 					class="toast-undo"
-					use:focusHandoff={{ fallback: modal ? '.dialog-close' : '#kitchen-content' }}
+					{@attach fromAction(focusHandoff, () => ({
+						fallback: modal ? '.dialog-close' : '#kitchen-content'
+					}))}
 					onclick={() => runToastUndo(effectiveOwner)}
 				>
 					{visibleToast.actionLabel || 'Undo'}
@@ -259,7 +261,9 @@
 			{/if}
 			<button
 				type="button"
-				use:focusHandoff={{ fallback: modal ? '.dialog-close' : '#kitchen-content' }}
+				{@attach fromAction(focusHandoff, () => ({
+					fallback: modal ? '.dialog-close' : '#kitchen-content'
+				}))}
 				onclick={() => dismissToast()}
 				aria-label="Dismiss notification"
 			>

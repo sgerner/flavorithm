@@ -520,24 +520,24 @@ test('html scroll-padding-bottom and .main-content padding-bottom clear fixed .t
 	);
 	assert.match(
 		statusRegionSvelte,
-		/<div[\s\S]*?class="toast"[\s\S]*?use:trackToastClearance=\{visibleToast\.message\}/,
-		'Expected div.toast in StatusRegion.svelte to attach use:trackToastClearance for wrapped multi-line toasts'
+		/<div[\s\S]*?class=\{\['toast',[\s\S]*?\{@attach fromAction\(\s*trackToastClearance,\s*\(\) => visibleToast\.message\s*\)\}/,
+		'Expected div.toast in StatusRegion.svelte to attach trackToastClearance for wrapped multi-line toasts'
 	);
 	assert.match(
 		pageSvelte,
-		/<header[\s\S]*?class="topbar"[\s\S]*?use:trackStickyTopClearance=\{\{[\s\S]*?property:\s*'--topbar-clearance'[\s\S]*?heightProperty:\s*'--topbar-height'/,
-		'Expected header.topbar in +page.svelte to attach use:trackStickyTopClearance for --topbar-clearance and --topbar-height'
+		/<header[\s\S]*?class="topbar"[\s\S]*?\{@attach fromAction\(\s*trackStickyTopClearance,\s*\(\) => \(\{[\s\S]*?property:\s*'--topbar-clearance'[\s\S]*?heightProperty:\s*'--topbar-height'/,
+		'Expected header.topbar in +page.svelte to attach trackStickyTopClearance for --topbar-clearance and --topbar-height'
 	);
 	const voiceBannerSvelte = readFileSync('src/lib/components/VoiceSessionBanner.svelte', 'utf8');
 	assert.match(
 		voiceBannerSvelte,
-		/class="voice-session"[\s\S]*?use:trackStickyTopClearance=\{voiceClearanceOptions\}/,
-		'Expected recording .voice-session in VoiceSessionBanner.svelte to attach use:trackStickyTopClearance'
+		/class="voice-session"[\s\S]*?\{@attach fromAction\(\s*trackStickyTopClearance,\s*\(\) => voiceClearanceOptions\s*\)\}/,
+		'Expected recording .voice-session in VoiceSessionBanner.svelte to attach trackStickyTopClearance'
 	);
 	assert.match(
 		voiceBannerSvelte,
-		/class="voice-session voice-recovery"[\s\S]*?use:trackStickyTopClearance=\{voiceClearanceOptions\}/,
-		'Expected recovery .voice-session in VoiceSessionBanner.svelte to attach use:trackStickyTopClearance'
+		/class="voice-session voice-recovery"[\s\S]*?\{@attach fromAction\(\s*trackStickyTopClearance,\s*\(\) => voiceClearanceOptions\s*\)\}/,
+		'Expected recovery .voice-session in VoiceSessionBanner.svelte to attach trackStickyTopClearance'
 	);
 	assert.match(
 		voiceBannerSvelte,

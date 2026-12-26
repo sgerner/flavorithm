@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import { recipePlaceholder } from '#lib/recipe-cover.ts';
 	import {
 		MAX_DRAFT_TAG_LENGTH,
@@ -420,8 +421,7 @@
 		{#if recipe.cuisine || recipe.difficulty}<div class="eyebrow">
 				{#if recipe.cuisine.trim()}{#if filterByCuisine}<button
 							type="button"
-							class="cuisine-badge"
-							class:active={isCuisineActive(recipe.cuisine)}
+							class={['cuisine-badge', { active: isCuisineActive(recipe.cuisine) }]}
 							aria-pressed={isCuisineActive(recipe.cuisine)}
 							onclick={() => filterByCuisine(recipe.cuisine)}
 						>
@@ -463,8 +463,7 @@
 						{#each recipe.tags as tag}<li>
 								{#if filterByTag}<button
 										type="button"
-										class="recipe-badge"
-										class:active={isTagActive(tag)}
+										class={['recipe-badge', { active: isTagActive(tag) }]}
 										aria-pressed={isTagActive(tag)}
 										onclick={() => filterByTag(tag)}
 									>
@@ -557,11 +556,11 @@
 						type="button"
 						class="secondary detail-reopen-button"
 						aria-label={scheduledMeal.reopenLabel}
-						use:focusHandoff={{
+						{@attach fromAction(focusHandoff, () => ({
 							within: '.recipe-dialog',
 							target: '.detail-actions button.primary',
 							fallback: '.close-detail'
-						}}
+						}))}
 						onclick={() => onreopen()}
 					>
 						Reopen
@@ -633,8 +632,7 @@
 			>
 				<MessageSquare size={17} aria-hidden="true" /> Ask Basil
 			</button><button
-				class:active={recipe.saved}
-				class="icon-button"
+				class={['icon-button', { active: recipe.saved }]}
 				onclick={save}
 				aria-pressed={Boolean(recipe.saved)}
 				aria-label={bookmarkLabel(recipe.saved)}
@@ -679,7 +677,7 @@
 				aria-selected={tab === 'recipe'}
 				aria-controls="recipe-panel-recipe"
 				tabindex={tab === 'recipe' ? 0 : -1}
-				class:active={tab === 'recipe'}
+				class={{ active: tab === 'recipe' }}
 				onclick={() => (tab = 'recipe')}
 				onkeydown={handleTabKeydown}
 			>
@@ -692,7 +690,7 @@
 				aria-selected={tab === 'nutrition'}
 				aria-controls="recipe-panel-nutrition"
 				tabindex={tab === 'nutrition' ? 0 : -1}
-				class:active={tab === 'nutrition'}
+				class={{ active: tab === 'nutrition' }}
 				onclick={() => (tab = 'nutrition')}
 				onkeydown={handleTabKeydown}
 			>
@@ -738,8 +736,7 @@
 										activeMultiplier === multiplier
 									)}<button
 										type="button"
-										class="servings-multiplier-button"
-										class:active
+										class={['servings-multiplier-button', { active }]}
 										aria-pressed={active}
 										aria-label={`Scale recipe by ${multiplier}×`}
 										onclick={() => applyMultiplier(multiplier)}
@@ -755,7 +752,7 @@
 							{#each group.items as item, itemIdx}{const idx = $derived(
 									group.startIndex + itemIdx
 								)}{const reasons = $derived(conflict?.ingredientReasons[idx])}
-								<li class:conflict-ingredient={Boolean(reasons)}>
+								<li class={{ 'conflict-ingredient': Boolean(reasons) }}>
 									<span>
 										{formatScaledIngredientQuantity(item.quantity, recipe.servings, activeServings)}
 										{item.unit}
@@ -805,7 +802,7 @@
 												{stepNumber}
 											</span>{/if}
 									</ToggleButton>
-									<p class:muted={isDone}>{entry.text}</p>
+									<p class={{ muted: isDone }}>{entry.text}</p>
 								</li>{/each}
 						</ol>
 					{/each}
@@ -864,20 +861,20 @@
 							<button
 								type="button"
 								class="primary"
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									within: '.nutrition-panel',
 									target: '.nutrition-refresh-button'
-								}}
+								}))}
 								onclick={applyNutrition}
 							>
 								Apply estimate
 							</button><button
 								type="button"
 								class="secondary"
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									within: '.nutrition-panel',
 									target: '.nutrition-refresh-button'
-								}}
+								}))}
 								onclick={discardNutrition}
 							>
 								Discard
@@ -941,7 +938,7 @@
 						type="button"
 						class="text-button full nutrition-refresh-button"
 						aria-busy={busy}
-						use:busyAction={busy}
+						{@attach fromAction(busyAction, () => busy)}
 						onclick={() => {
 							if (!busy) nutrition();
 						}}
@@ -951,10 +948,10 @@
 					{#if busy && cancelHandler}<button
 							type="button"
 							class="secondary nutrition-cancel-button"
-							use:focusHandoff={{
+							{@attach fromAction(focusHandoff, () => ({
 								within: '.nutrition-actions',
 								target: '.nutrition-refresh-button'
-							}}
+							}))}
 							onclick={cancelHandler}
 						>
 							Cancel

@@ -12748,7 +12748,7 @@ test('shopping scope bar aligns #shopping-scope-range validation, Escape priorit
 	assert.match(pageSrc, /bind:scopeRangeFormEl=\{shoppingRangeFormEl\}/);
 	assert.match(
 		shoppingViewSrc,
-		/data-shopping-scope-expand[\s\S]*?use:focusHandoff=\{\{[\s\S]*?target:\s*'\.shopping-scope-picker-toggle'[\s\S]*?fallback:\s*'#kitchen-content'/
+		/data-shopping-scope-expand[\s\S]*?\{@attach fromAction\(\s*focusHandoff,\s*\(\) => \(\{[\s\S]*?target:\s*'\.shopping-scope-picker-toggle'[\s\S]*?fallback:\s*'#kitchen-content'/
 	);
 });
 
@@ -13960,10 +13960,10 @@ test('scheduled meal notes render in RecipeDetail and Mark meal cooked, hide whe
 			/\.cook-scheduled-note\s*\{[\s\S]*?min-width:\s*0;[\s\S]*?overflow-wrap:\s*anywhere;/
 		);
 
-		// 6. RecipeDetail wires use:focusHandoff on .detail-reopen-button and hands focus cleanly inside .recipe-dialog
+		// 6. RecipeDetail attaches focusHandoff to .detail-reopen-button and hands focus cleanly inside .recipe-dialog
 		assert.match(
 			recipeDetailSrc,
-			/class="secondary detail-reopen-button"[\s\S]*?use:focusHandoff=\{\{[\s\S]*?within:\s*'\.recipe-dialog'[\s\S]*?target:\s*'\.detail-actions button\.primary'[\s\S]*?fallback:\s*'\.close-detail'/
+			/class="secondary detail-reopen-button"[\s\S]*?\{@attach fromAction\(\s*focusHandoff,\s*\(\) => \(\{[\s\S]*?within:\s*'\.recipe-dialog'[\s\S]*?target:\s*'\.detail-actions button\.primary'[\s\S]*?fallback:\s*'\.close-detail'/
 		);
 
 		type MockNode = {

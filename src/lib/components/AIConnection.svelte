@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import { ArrowUpRight, RefreshCw, Check, Copy } from '@lucide/svelte';
 	import FormField from './FormField.svelte';
 	import HostAIDefault from './HostAIDefault.svelte';
@@ -367,12 +368,12 @@
 						<button
 							type="button"
 							class="secondary"
-							use:busyAction={busy || hostBusy}
-							use:focusHandoff={{
+							{@attach fromAction(busyAction, () => busy || hostBusy)}
+							{@attach fromAction(focusHandoff, () => ({
 								within: '.device-login',
 								target: 'button',
 								fallback: '#ai-connection-heading'
-							}}
+							}))}
 							onkeydown={(event) => {
 								if (event.key === 'Escape' && !busy && !hostBusy) {
 									event.preventDefault();
@@ -389,12 +390,12 @@
 							type="button"
 							class="primary danger-button"
 							aria-busy={hostBusy}
-							use:busyAction={busy || hostBusy}
-							use:focusHandoff={{
+							{@attach fromAction(busyAction, () => busy || hostBusy)}
+							{@attach fromAction(focusHandoff, () => ({
 								within: '.device-login',
 								target: 'button',
 								fallback: '#ai-connection-heading'
-							}}
+							}))}
 							onkeydown={(event) => {
 								if (event.key === 'Escape' && !busy && !hostBusy) {
 									event.preventDefault();
@@ -414,12 +415,12 @@
 				<button
 					type="button"
 					class="secondary"
-					use:busyAction={busy || hostBusy}
-					use:focusHandoff={{
+					{@attach fromAction(busyAction, () => busy || hostBusy)}
+					{@attach fromAction(focusHandoff, () => ({
 						within: '.device-login',
 						target: '.unsynced-exit-actions .secondary',
 						fallback: '#ai-connection-heading'
-					}}
+					}))}
 					onclick={() => {
 						if (!busy && !hostBusy) {
 							hostError = '';
@@ -436,8 +437,8 @@
 			<button
 				class="secondary"
 				disabled={!subscription || !selectedHostAccount || !preferences.model.trim()}
-				use:busyAction={busy || hostBusy}
-				use:focusHandoff={{ within: '.device-login', target: 'button' }}
+				{@attach fromAction(busyAction, () => busy || hostBusy)}
+				{@attach fromAction(focusHandoff, () => ({ within: '.device-login', target: 'button' }))}
 				onclick={() => setHost(true)}
 			>
 				Use selected connection for this host
@@ -481,7 +482,7 @@
 	{#if catalogError}<p class="error" role="alert">{catalogError}</p>
 		<button
 			class="text-button"
-			use:busyAction={loading}
+			{@attach fromAction(busyAction, () => loading)}
 			onclick={() => {
 				if (!loading) onrefresh();
 			}}
@@ -491,8 +492,7 @@
 {/if}
 <p
 	id="ai-catalog-loading-help"
-	class="field-help"
-	class:visually-hidden={usingHost || !loading}
+	class={['field-help', { 'visually-hidden': usingHost || !loading }]}
 	role="status"
 	aria-live="polite"
 	aria-atomic="true"
@@ -507,17 +507,21 @@
 </p>
 
 <div
-	class="plan-status"
-	class:visually-hidden={usingHost || !subscription}
+	class={['plan-status', { 'visually-hidden': usingHost || !subscription }]}
 	role="status"
 	aria-live="polite"
 	aria-atomic="true"
 >
 	<span
-		class="connection-status"
-		class:connected={!usingHost &&
-			subscription &&
-			Boolean(activeAccount?.connected && activeAccount?.planEnabled && models.length > 0)}
+		class={[
+			'connection-status',
+			{
+				connected:
+					!usingHost &&
+					subscription &&
+					Boolean(activeAccount?.connected && activeAccount?.planEnabled && models.length > 0)
+			}
+		]}
 	>
 		{#if !usingHost}
 			{#if subscription}
@@ -574,7 +578,7 @@
 							class="primary"
 							disabled={!signedIn || !chatGPT.configured}
 							aria-busy={busy}
-							use:busyAction={busy}
+							{@attach fromAction(busyAction, () => busy)}
 							onclick={() => {
 								if (!busy) onconnect(activeAccount?.id);
 							}}
@@ -588,10 +592,10 @@
 						{#if busy && !device}<button
 								type="button"
 								class="secondary cancel-action"
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									within: '.connection-setup',
 									target: '.connection-actions button'
-								}}
+								}))}
 								onclick={oncancel}
 							>
 								Cancel
@@ -600,7 +604,7 @@
 								type="button"
 								class="secondary"
 								disabled={!signedIn || !chatGPT.configured}
-								use:busyAction={busy}
+								{@attach fromAction(busyAction, () => busy)}
 								onclick={() => {
 									if (!busy) onconnect();
 								}}
@@ -611,7 +615,7 @@
 								type="button"
 								class="secondary"
 								disabled={!chatGPT.configured}
-								use:busyAction={busy}
+								{@attach fromAction(busyAction, () => busy)}
 								onclick={() => {
 									if (!busy) onconnect(activeAccount?.id, true);
 								}}
@@ -643,10 +647,10 @@
 							</a><button
 								type="button"
 								class="secondary cancel-action"
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									within: '.connection-setup',
 									target: '.connection-actions button'
-								}}
+								}))}
 								onclick={oncancel}
 							>
 								Cancel
@@ -688,12 +692,12 @@
 							<button
 								type="button"
 								class="text-button danger"
-								use:busyAction={busy}
-								use:focusHandoff={{
+								{@attach fromAction(busyAction, () => busy)}
+								{@attach fromAction(focusHandoff, () => ({
 									within: '.connection-setup',
 									target: '.unsynced-exit-actions .secondary',
 									fallback: '.connection-actions button'
-								}}
+								}))}
 								onclick={() => {
 									if (!busy) confirmingDisconnect = true;
 								}}
@@ -712,12 +716,12 @@
 								<button
 									type="button"
 									class="secondary"
-									use:busyAction={busy}
-									use:focusHandoff={{
+									{@attach fromAction(busyAction, () => busy)}
+									{@attach fromAction(focusHandoff, () => ({
 										within: '.connection-setup',
 										target: '.connection-actions button.danger',
 										fallback: '.connection-actions button'
-									}}
+									}))}
 									onkeydown={(event) => {
 										if (event.key === 'Escape' && !busy) {
 											event.preventDefault();
@@ -734,12 +738,12 @@
 									type="button"
 									class="primary danger-button"
 									aria-busy={busy}
-									use:busyAction={busy}
-									use:focusHandoff={{
+									{@attach fromAction(busyAction, () => busy)}
+									{@attach fromAction(focusHandoff, () => ({
 										within: '.connection-setup',
 										target: '.connection-actions button',
 										fallback: '#ai-connection-heading'
-									}}
+									}))}
 									onkeydown={(event) => {
 										if (event.key === 'Escape' && !busy) {
 											event.preventDefault();
@@ -842,7 +846,7 @@
 	{#if subscription}<button
 			class="text-button"
 			aria-busy={loading}
-			use:busyAction={loading || busy}
+			{@attach fromAction(busyAction, () => loading || busy)}
 			onclick={() => {
 				if (!loading && !busy) onrefresh();
 			}}
@@ -921,8 +925,8 @@
 {:else if !usingHost && subscription && activeAccount?.connected && activeAccount.planEnabled && !catalogError}
 	<button
 		class="text-button"
-		use:busyAction={loading || busy}
-		use:focusHandoff={{ fallback: '#ai-connection-heading' }}
+		{@attach fromAction(busyAction, () => loading || busy)}
+		{@attach fromAction(focusHandoff, () => ({ fallback: '#ai-connection-heading' }))}
 		onclick={() => {
 			if (!loading && !busy) onrefresh();
 		}}

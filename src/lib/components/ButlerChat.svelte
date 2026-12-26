@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import { onDestroy, tick, untrack } from 'svelte';
 	import {
 		Send,
@@ -333,9 +334,7 @@
 
 <button
 	type="button"
-	class="butler-launcher"
-	class:waiting={busy || syncing}
-	class:motion-paused={paused}
+	class={['butler-launcher', { waiting: busy || syncing, 'motion-paused': paused }]}
 	bind:this={launcher}
 	onclick={toggle}
 	aria-expanded={open}
@@ -353,11 +352,10 @@
 
 {#if open}
 	<div
-		class="butler-panel"
-		class:motion-paused={paused}
+		class={['butler-panel', { 'motion-paused': paused }]}
 		style={viewportStyle}
 		id="butler-panel"
-		use:focusTrap={{ returnFocus: () => launcher }}
+		{@attach fromAction(focusTrap, () => ({ returnFocus: () => launcher }))}
 		role="dialog"
 		aria-modal="true"
 		tabindex="-1"
@@ -390,7 +388,7 @@
 				class="icon-button"
 				onclick={clear}
 				disabled={messages.length === 0}
-				use:busyAction={working}
+				{@attach fromAction(busyAction, () => working)}
 				aria-label="Clear conversation"
 				title="Clear conversation"
 			>
@@ -422,7 +420,7 @@
 					<button
 						type="button"
 						class="butler-context-clear"
-						use:focusHandoff={{ target: '#butler-message' }}
+						{@attach fromAction(focusHandoff, () => ({ target: '#butler-message' }))}
 						onclick={() => onclearcontext?.()}
 					>
 						Clear context
@@ -449,15 +447,15 @@
 					{#each starters as starter}<button
 							onclick={() => send(starter.prompt)}
 							disabled={!owner}
-							use:busyAction={working}
-							use:focusHandoff={{ target: '#butler-message' }}
+							{@attach fromAction(busyAction, () => working)}
+							{@attach fromAction(focusHandoff, () => ({ target: '#butler-message' }))}
 						>
 							{starter.label}<ArrowRight size={14} />
 						</button>{/each}
 				</div>
 			{/if}
 			{#each messages as message (message.id)}
-				<article class:user-message={message.role === 'user'} class="butler-message">
+				<article class={['butler-message', { 'user-message': message.role === 'user' }]}>
 					<span class="speaker">{message.role === 'user' ? 'You' : 'Basil'}</span>
 					{#if message.role === 'assistant'}<ChatMarkdown content={message.content} />{:else}<p
 							class="user-content"
@@ -470,9 +468,13 @@
 									actionLabels.get(`${message.id}:${action.id}`)
 								)}
 								<section
-									class="action-card"
-									class:action-applied={action.status === 'applied'}
-									class:action-dismissed={action.status === 'dismissed'}
+									class={[
+										'action-card',
+										{
+											'action-applied': action.status === 'applied',
+											'action-dismissed': action.status === 'dismissed'
+										}
+									]}
 									aria-label={labels?.card ?? action.title}
 								>
 									<div class="action-info">
@@ -494,12 +496,14 @@
 									{#if action.status === 'pending'}
 										<div class="action-controls">
 											<button
-												class="butler-primary action-button"
-												class:destructive={action.destructive}
+												class={[
+													'butler-primary action-button',
+													{ destructive: action.destructive }
+												]}
 												onclick={() => applyAction(message, action)}
 												disabled={!matchesButlerSnapshot(message.snapshot, kitchen)}
-												use:busyAction={working}
-												use:focusHandoff={{ target: '#butler-message' }}
+												{@attach fromAction(busyAction, () => working)}
+												{@attach fromAction(focusHandoff, () => ({ target: '#butler-message' }))}
 											>
 												{#if applying === `${message.id}:${action.id}`}<LoaderCircle
 														size={15}
@@ -526,8 +530,8 @@
 													);
 													recipeDrafts = recipeDrafts.filter((recipe) => !ids.includes(recipe.id));
 												}}
-												use:busyAction={working}
-												use:focusHandoff={{ target: '#butler-message' }}
+												{@attach fromAction(busyAction, () => working)}
+												{@attach fromAction(focusHandoff, () => ({ target: '#butler-message' }))}
 												aria-label={`Dismiss ${action.title}`}
 											>
 												Dismiss
@@ -567,7 +571,7 @@
 				</article>
 			{/each}
 		</div>
-		<div class="butler-working" class:sr-only={!busy} role="status" aria-live="polite">
+		<div class={['butler-working', { 'sr-only': !busy }]} role="status" aria-live="polite">
 			{#if busy}<span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>
 					Basil is considering…
 				</span>{/if}
@@ -576,8 +580,8 @@
 				<p>{error}</p>
 				{#if failedPrompt}<button
 						onclick={() => chat.retry()}
-						use:busyAction={working}
-						use:focusHandoff={{ target: '#butler-message' }}
+						{@attach fromAction(busyAction, () => working)}
+						{@attach fromAction(focusHandoff, () => ({ target: '#butler-message' }))}
 					>
 						Try again
 					</button>{/if}
@@ -607,7 +611,7 @@
 					class="butler-primary butler-send"
 					type="button"
 					onclick={stop}
-					use:focusHandoff={{ target: '#butler-message' }}
+					{@attach fromAction(focusHandoff, () => ({ target: '#butler-message' }))}
 					aria-label="Stop reply"
 					title="Stop reply"
 				>
@@ -617,8 +621,8 @@
 					class="butler-primary butler-send"
 					type="submit"
 					disabled={!draft.trim() || !owner}
-					use:busyAction={working}
-					use:focusHandoff={{ target: '#butler-message' }}
+					{@attach fromAction(busyAction, () => working)}
+					{@attach fromAction(focusHandoff, () => ({ target: '#butler-message' }))}
 					aria-label="Send message"
 				>
 					<Send size={18} />

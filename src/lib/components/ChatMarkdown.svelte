@@ -23,7 +23,7 @@
 				href={node.href}
 				target="_blank"
 				rel="noopener noreferrer"
-				class:stacked-link={node.stacked}
+				class={{ 'stacked-link': node.stacked }}
 			>
 				<span>{@render renderInline(node.children)}</span>
 			</a>
@@ -32,8 +32,7 @@
 					href={node.href}
 					target="_blank"
 					rel="noopener noreferrer"
-					class="image-link"
-					class:stacked-link={node.stacked}
+					class={['image-link', { 'stacked-link': node.stacked }]}
 				>
 					{node.alt || imageLinkLabel(node.href)}
 				</a>
@@ -46,7 +45,7 @@
 	{#if item.checked !== undefined}
 		<li class="task-item">
 			<div class="task-row">
-				<span class="task-check" class:checked={item.checked} aria-hidden="true">
+				<span class={['task-check', { checked: item.checked }]} aria-hidden="true">
 					{item.checked ? '✓' : ''}
 				</span><span class="visually-hidden">{item.checked ? 'Completed: ' : 'Incomplete: '}</span>
 				<div class="task-body">{@render renderBlocks(item.children)}</div>

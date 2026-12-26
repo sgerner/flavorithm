@@ -91,8 +91,7 @@
 		: showLocalMissing
 			? 'voice-local-help'
 			: 'voice-status-help'}
-	class="field-help"
-	class:visually-hidden={provider !== 'auto' && !showLocalMissing}
+	class={['field-help', { 'visually-hidden': provider !== 'auto' && !showLocalMissing }]}
 	role="status"
 	aria-live="polite"
 	aria-atomic="true"

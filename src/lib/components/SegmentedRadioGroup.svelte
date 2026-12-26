@@ -62,7 +62,7 @@
 			role="radio"
 			aria-checked={selected}
 			tabindex={index === activeIndex ? 0 : -1}
-			class:active={selected}
+			class={{ active: selected }}
 			onclick={() => onChange(option.value)}
 			onkeydown={(event) => handleKeydown(event, index)}
 		>

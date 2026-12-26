@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import { onDestroy, tick, untrack } from 'svelte';
 	import {
 		ArrowDown,
@@ -1526,7 +1527,7 @@
 	}
 </script>
 
-<div class:draft-heading={isReviewingImportDraft(session)}>
+<div class={{ 'draft-heading': isReviewingImportDraft(session) }}>
 	<h2 id="recipe-import-title" bind:this={heading} tabindex="-1">
 		{!isReviewingImportDraft(session) ? 'Import a recipe' : 'Review your recipe'}
 	</h2>
@@ -1548,8 +1549,7 @@
 		}}
 	>
 		<div
-			class="recipe-dropzone"
-			class:dragging
+			class={['recipe-dropzone', { dragging }]}
 			role="region"
 			aria-label="Recipe input"
 			ondragover={(e) => {
@@ -1606,7 +1606,10 @@
 						<button
 							class="secondary"
 							type="button"
-							use:busyAction={busy || reading || voiceBlocking || uploadingCover}
+							{@attach fromAction(
+								busyAction,
+								() => busy || reading || voiceBlocking || uploadingCover
+							)}
 							onclick={() => void requestOpenSavedRecipe(captureDuplicateMatch.recipe.id)}
 						>
 							Open saved recipe
@@ -1675,7 +1678,7 @@
 					class="secondary"
 					type="button"
 					onclick={openPhotoPicker}
-					use:busyAction={busy || reading || voiceBlocking}
+					{@attach fromAction(busyAction, () => busy || reading || voiceBlocking)}
 				>
 					<Camera size={18} />{reading ? 'Reading photo…' : 'Add photo'}
 				</button>
@@ -1685,15 +1688,18 @@
 					onclick={() => {
 						if (!busy && !reading && !voiceBusy && !scanBusy) dictate();
 					}}
-					use:busyAction={busy || reading || voiceBusy || scanBusy}
+					{@attach fromAction(busyAction, () => busy || reading || voiceBusy || scanBusy)}
 				>
 					<Mic size={18} />Use voice
 				</button>
 				{#if session.url || session.text || session.adjustments || session.photo}<button
 						type="button"
 						class="text-button"
-						use:busyAction={busy || reading || voiceBlocking}
-						use:focusHandoff={{ within: '.recipe-dropzone', target: 'textarea' }}
+						{@attach fromAction(busyAction, () => busy || reading || voiceBlocking)}
+						{@attach fromAction(focusHandoff, () => ({
+							within: '.recipe-dropzone',
+							target: 'textarea'
+						}))}
 						onclick={clearSource}
 					>
 						Clear
@@ -1704,8 +1710,11 @@
 						type="button"
 						class="icon-button"
 						aria-label="Remove recipe photo"
-						use:busyAction={busy || reading || voiceBlocking}
-						use:focusHandoff={{ within: '.recipe-dropzone', target: '.capture-tools button' }}
+						{@attach fromAction(busyAction, () => busy || reading || voiceBlocking)}
+						{@attach fromAction(focusHandoff, () => ({
+							within: '.recipe-dropzone',
+							target: '.capture-tools button'
+						}))}
 						onclick={() => {
 							if (busy || reading || voiceBlocking) return;
 							stopVoice?.();
@@ -1740,11 +1749,11 @@
 			{#if busy || reading}<button
 					class="secondary"
 					type="button"
-					use:focusHandoff={{
+					{@attach fromAction(focusHandoff, () => ({
 						within: '.capture-actions',
 						target: 'button[type="submit"]',
 						fallback: '.capture-tools button, #import-recipe-url'
-					}}
+					}))}
 					onclick={cancelPrepare}
 				>
 					Cancel
@@ -1768,7 +1777,7 @@
 						!(session.adjustments ?? '').trim() &&
 						!session.photo)}
 				bind:this={captureSubmitButton}
-				use:busyAction={busy || reading || voiceBlocking}
+				{@attach fromAction(busyAction, () => busy || reading || voiceBlocking)}
 				aria-busy={busy}
 			>
 				{busy
@@ -1784,8 +1793,8 @@
 				class="text-button"
 				type="button"
 				disabled={voiceRetained}
-				use:busyAction={busy || reading || voiceBlocking}
-				use:focusHandoff={{ target: '#recipe-import-title' }}
+				{@attach fromAction(busyAction, () => busy || reading || voiceBlocking)}
+				{@attach fromAction(focusHandoff, () => ({ target: '#recipe-import-title' }))}
 				onclick={() => {
 					if (busy || reading || voiceBlocking || voiceRetained) return;
 					stopVoice?.();
@@ -1867,7 +1876,10 @@
 					<button
 						class="primary danger-button"
 						type="button"
-						use:busyAction={busy || reading || voiceBlocking || uploadingCover}
+						{@attach fromAction(
+							busyAction,
+							() => busy || reading || voiceBlocking || uploadingCover
+						)}
 						onclick={confirmOpenSavedRecipe}
 					>
 						Open saved recipe
@@ -1922,7 +1934,10 @@
 					<button
 						class="secondary"
 						type="button"
-						use:busyAction={busy || reading || voiceBlocking || uploadingCover}
+						{@attach fromAction(
+							busyAction,
+							() => busy || reading || voiceBlocking || uploadingCover
+						)}
 						onclick={() => void requestOpenSavedRecipe(draftDuplicateMatch.recipe.id)}
 					>
 						Open saved recipe
@@ -2000,11 +2015,11 @@
 								class="icon-button"
 								type="button"
 								aria-label={`Dismiss estimate ${i + 1}`}
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									row: 'li',
 									target: 'button',
 									fallback: '.draft-title input'
-								}}
+								}))}
 								onclick={() =>
 									(session.assumptions = session.assumptions.filter((_, index) => index !== i))}
 							>
@@ -2353,12 +2368,12 @@
 								type="button"
 								class="draft-tag-chip applied"
 								aria-label={formatRemoveDraftTagLabel(tag)}
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									row: '.draft-tag-chip',
 									target: '.draft-tag-chip',
 									within: '.draft-tag-assist',
 									fallback: '#import-tags'
-								}}
+								}))}
 								onclick={() => toggleImportTag(tag)}
 							>
 								<span>{tag}</span><X size={13} aria-hidden="true" />
@@ -2374,12 +2389,12 @@
 								class="draft-tag-chip suggestion"
 								disabled={parsedImportTags.length >= MAX_DRAFT_UI_TAGS}
 								aria-label={formatAddDraftTagLabel(tag)}
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									row: '.draft-tag-chip',
 									target: '.draft-tag-chip',
 									within: '.draft-tag-assist',
 									fallback: '#import-tags'
-								}}
+								}))}
 								onclick={() => toggleImportTag(tag)}
 							>
 								<Plus size={13} aria-hidden="true" /><span>{tag}</span>
@@ -2405,12 +2420,12 @@
 			</FormField>
 			<div
 				class="cover-picker"
-				use:recipeCover={{
+				{@attach fromAction(recipeCover, () => ({
 					id: draft.id,
 					title: draft.title,
 					tags: draft.tags,
 					image: draft.image
-				}}
+				}))}
 			>
 				<img
 					src={(showingSessionPhotoCover ? session.photo : draft.image) || recipePlaceholder(draft)}
@@ -2429,7 +2444,7 @@
 						class="secondary"
 						aria-describedby="import-cover-help"
 						aria-busy={uploadingCover}
-						use:busyAction={uploadingCover}
+						{@attach fromAction(busyAction, () => uploadingCover)}
 						onclick={() => {
 							if (!uploadingCover) coverInput?.click();
 						}}
@@ -2439,12 +2454,12 @@
 				{#if draft.image || showingSessionPhotoCover}<button
 						type="button"
 						class="text-button"
-						use:busyAction={uploadingCover}
-						use:focusHandoff={{
+						{@attach fromAction(busyAction, () => uploadingCover)}
+						{@attach fromAction(focusHandoff, () => ({
 							within: '.cover-picker',
 							target: 'button',
 							fallback: '#import-image, #recipe-import-title'
-						}}
+						}))}
 						onclick={removeCover}
 					>
 						Remove cover
@@ -2536,7 +2551,7 @@
 				class="text-button"
 				type="button"
 				bind:this={discardTriggerButton}
-				use:busyAction={voiceBlocking}
+				{@attach fromAction(busyAction, () => voiceBlocking)}
 				onclick={() => void requestDiscard()}
 			>
 				Discard draft
@@ -2560,7 +2575,7 @@
 			>
 				{error || pasteIngredientsError || pasteStepsError || draftValidation.summary}
 			</p>{/if}
-		<div class="draft-footer" class:confirming-discard={confirmingAction !== null}>
+		<div class={['draft-footer', { 'confirming-discard': confirmingAction !== null }]}>
 			{#if confirmingAction === 'offline-cover'}
 				<p class="discard-prompt" role="alert">
 					You’re offline — cover upload needs connectivity. Save without cover?
@@ -2592,7 +2607,7 @@
 					<button
 						class="primary danger-button"
 						type="button"
-						use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
+						{@attach fromAction(focusHandoff, () => ({ target: '.recipe-dropzone textarea' }))}
 						onclick={discardDraft}
 					>
 						Discard draft
@@ -2633,7 +2648,10 @@
 					<button
 						class="primary danger-button"
 						type="button"
-						use:busyAction={busy || reading || voiceBlocking || uploadingCover}
+						{@attach fromAction(
+							busyAction,
+							() => busy || reading || voiceBlocking || uploadingCover
+						)}
 						onclick={confirmOpenSavedRecipe}
 					>
 						Open saved recipe
@@ -2644,11 +2662,11 @@
 					<button
 						class="secondary"
 						type="button"
-						use:focusHandoff={{
+						{@attach fromAction(focusHandoff, () => ({
 							within: '.draft-footer',
 							target: 'button[type="submit"]',
 							fallback: '#recipe-import-title'
-						}}
+						}))}
 						onclick={cancelCoverUpload}
 					>
 						Cancel upload
@@ -2657,7 +2675,7 @@
 					<button
 						class="secondary"
 						type="button"
-						use:focusHandoff={{ target: '.recipe-dropzone textarea' }}
+						{@attach fromAction(focusHandoff, () => ({ target: '.recipe-dropzone textarea' }))}
 						onclick={() => {
 							confirmingAction = null;
 							session.reviewingDraft = false;
@@ -2675,7 +2693,7 @@
 					type="submit"
 					bind:this={saveSubmitButton}
 					aria-busy={uploadingCover}
-					use:busyAction={voiceBlocking || uploadingCover}
+					{@attach fromAction(busyAction, () => voiceBlocking || uploadingCover)}
 				>
 					<Check size={18} />{uploadingCover
 						? 'Uploading cover…'

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import { ArrowRight, Copy, Download, Plus } from '@lucide/svelte';
 	import {
 		createLabelDisambiguator,
@@ -224,7 +225,7 @@
 				class="secondary full"
 				disabled={Boolean(resolvedHouseholdName) &&
 					householdNameDraft.trim() === resolvedHouseholdName}
-				use:busyAction={householdBusy}
+				{@attach fromAction(busyAction, () => householdBusy)}
 				onclick={(e) => onRenameHousehold(e)}
 			>
 				Save household name
@@ -238,14 +239,14 @@
 				<div class="member-copy">
 					<b>{member.name}{member.id === user?.id ? ' · You' : ''}</b><span>{member.email}</span>
 				</div>
-				<span class="member-role" class:owner-role={member.role === 'owner'}>
+				<span class={['member-role', { 'owner-role': member.role === 'owner' }]}>
 					{member.role === 'owner' ? 'Owner' : 'Member'}
 				</span>
 				{#if canManageHousehold && member.role !== 'owner' && member.id !== user?.id}
 					<button
 						class="text-button danger member-remove"
 						aria-label={householdMemberLabels.get(member.id)}
-						use:busyAction={householdBusy}
+						{@attach fromAction(busyAction, () => householdBusy)}
 						onclick={() => {
 							if (!householdBusy) onAskRemoveMember(member);
 						}}
@@ -264,7 +265,7 @@
 					{#each householdInvites as invite (invite.inviteId)}
 						{const inviteLabel = $derived(householdInviteLabels.get(invite.inviteId))}
 						{const confirmingRevoke = $derived(confirmingInviteId === invite.inviteId)}
-						<div class="invite-row" class:confirming={confirmingRevoke}>
+						<div class={['invite-row', { confirming: confirmingRevoke }]}>
 							<span>
 								Expires {inviteLabel?.expiryText ?? inviteExpiryFormatter.format(invite.expiresAt)}
 							</span>{#if confirmingRevoke}
@@ -277,12 +278,12 @@
 										<button
 											type="button"
 											class="secondary"
-											use:busyAction={householdBusy}
-											use:focusHandoff={{
+											{@attach fromAction(busyAction, () => householdBusy)}
+											{@attach fromAction(focusHandoff, () => ({
 												within: '.invite-row',
 												target: 'button',
 												fallback: 'button.primary'
-											}}
+											}))}
 											onkeydown={(event) => {
 												if (event.key === 'Escape' && !householdBusy) {
 													event.preventDefault();
@@ -300,13 +301,13 @@
 											class="primary danger-action"
 											aria-label={inviteLabel?.revoke}
 											aria-busy={householdBusy}
-											use:busyAction={householdBusy}
-											use:focusHandoff={{
+											{@attach fromAction(busyAction, () => householdBusy)}
+											{@attach fromAction(focusHandoff, () => ({
 												row: '.invite-row',
 												target: 'button',
 												within: '.household-invites',
 												fallback: 'button.primary'
-											}}
+											}))}
 											onkeydown={(event) => {
 												if (event.key === 'Escape' && !householdBusy) {
 													event.preventDefault();
@@ -326,12 +327,12 @@
 									type="button"
 									class="text-button danger"
 									aria-label={inviteLabel?.revoke}
-									use:busyAction={householdBusy}
-									use:focusHandoff={{
+									{@attach fromAction(busyAction, () => householdBusy)}
+									{@attach fromAction(focusHandoff, () => ({
 										within: '.invite-row',
 										target: '.unsynced-exit-actions .secondary',
 										fallback: 'button.primary'
-									}}
+									}))}
 									onclick={() => {
 										if (!householdBusy) {
 											onClearError();
@@ -347,7 +348,11 @@
 			{:else}
 				<p class="muted">No active invitations.</p>
 			{/if}
-			<button class="primary full" use:busyAction={householdBusy} onclick={onCreateInvite}>
+			<button
+				class="primary full"
+				{@attach fromAction(busyAction, () => householdBusy)}
+				onclick={onCreateInvite}
+			>
 				<Plus size={17} /> Create invitation
 			</button>
 			{#if inviteCode}
@@ -384,10 +389,10 @@
 							</button><button
 								type="button"
 								class="secondary"
-								use:focusHandoff={{
+								{@attach fromAction(focusHandoff, () => ({
 									target: '.invite-code .icon-button',
 									fallback: '.dialog-close'
-								}}
+								}))}
 								onclick={onKeepInviteOpen}
 							>
 								Keep open
@@ -428,7 +433,11 @@
 				/>
 			{/snippet}
 		</FormField>
-		<button type="submit" class="secondary full" use:busyAction={householdBusy}>
+		<button
+			type="submit"
+			class="secondary full"
+			{@attach fromAction(busyAction, () => householdBusy)}
+		>
 			Join household <ArrowRight size={17} />
 		</button>
 	</form>
@@ -443,11 +452,11 @@
 				<button
 					type="button"
 					class="secondary"
-					use:busyAction={householdBusy}
-					use:focusHandoff={{
+					{@attach fromAction(busyAction, () => householdBusy)}
+					{@attach fromAction(focusHandoff, () => ({
 						target: 'form button[type="submit"]',
 						fallback: '#household-join-code, .dialog-close'
-					}}
+					}))}
 					onclick={() => {
 						if (!householdBusy) onExportKitchen();
 					}}
@@ -456,11 +465,11 @@
 				</button><button
 					type="button"
 					class="primary danger-action"
-					use:busyAction={householdBusy}
-					use:focusHandoff={{
+					{@attach fromAction(busyAction, () => householdBusy)}
+					{@attach fromAction(focusHandoff, () => ({
 						target: 'form button[type="submit"]',
 						fallback: '#household-join-code, .dialog-close'
-					}}
+					}))}
 					onclick={() => {
 						if (!householdBusy) onDiscardAndJoin();
 					}}
@@ -469,8 +478,11 @@
 				</button><button
 					type="button"
 					class="text-button"
-					use:busyAction={householdBusy}
-					use:focusHandoff={{ target: '#household-join-code', fallback: '.dialog-close' }}
+					{@attach fromAction(busyAction, () => householdBusy)}
+					{@attach fromAction(focusHandoff, () => ({
+						target: '#household-join-code',
+						fallback: '.dialog-close'
+					}))}
 					onclick={() => {
 						if (!householdBusy) onCancelUnsyncedExit();
 					}}
@@ -483,7 +495,7 @@
 	{#if members.length > 1}
 		<button
 			class="text-button danger full"
-			use:busyAction={householdBusy}
+			{@attach fromAction(busyAction, () => householdBusy)}
 			onclick={() => {
 				if (!householdBusy) onOpenLeave();
 			}}
@@ -515,7 +527,7 @@
 	</p>
 	<button
 		class="secondary full"
-		use:busyAction={householdBusy}
+		{@attach fromAction(busyAction, () => householdBusy)}
 		onclick={() => {
 			if (!householdBusy) onExportKitchen();
 		}}
@@ -533,8 +545,11 @@
 				<button
 					type="button"
 					class="primary danger-action"
-					use:busyAction={householdBusy}
-					use:focusHandoff={{ target: '.dialog-actions .danger-action', fallback: '.dialog-close' }}
+					{@attach fromAction(busyAction, () => householdBusy)}
+					{@attach fromAction(focusHandoff, () => ({
+						target: '.dialog-actions .danger-action',
+						fallback: '.dialog-close'
+					}))}
 					onclick={() => {
 						if (!householdBusy) onDiscardAndConfirmJoin();
 					}}
@@ -543,8 +558,11 @@
 				</button><button
 					type="button"
 					class="text-button"
-					use:busyAction={householdBusy}
-					use:focusHandoff={{ target: '.dialog-actions .secondary', fallback: '.dialog-close' }}
+					{@attach fromAction(busyAction, () => householdBusy)}
+					{@attach fromAction(focusHandoff, () => ({
+						target: '.dialog-actions .secondary',
+						fallback: '.dialog-close'
+					}))}
 					onclick={() => {
 						if (!householdBusy) onCancelUnsyncedExit();
 					}}
@@ -557,7 +575,7 @@
 	<div class="dialog-actions">
 		<button
 			class="secondary"
-			use:busyAction={householdBusy}
+			{@attach fromAction(busyAction, () => householdBusy)}
 			onclick={() => {
 				if (!householdBusy) onCancelSubdialog();
 			}}
@@ -565,7 +583,7 @@
 			Cancel
 		</button><button
 			class="primary danger-action"
-			use:busyAction={householdBusy}
+			{@attach fromAction(busyAction, () => householdBusy)}
 			onclick={onConfirmJoin}
 		>
 			{householdBusy ? 'Joining…' : 'Replace kitchen'}
@@ -580,7 +598,7 @@
 	<div class="dialog-actions">
 		<button
 			class="secondary"
-			use:busyAction={householdBusy}
+			{@attach fromAction(busyAction, () => householdBusy)}
 			onclick={() => {
 				if (!householdBusy) onCancelRemoveMember();
 			}}
@@ -588,7 +606,7 @@
 			Keep member
 		</button><button
 			class="primary danger-action"
-			use:busyAction={householdBusy}
+			{@attach fromAction(busyAction, () => householdBusy)}
 			onclick={onConfirmRemoveMember}
 		>
 			{householdBusy ? 'Removing…' : 'Remove member'}
@@ -619,11 +637,11 @@
 				<button
 					type="button"
 					class="secondary"
-					use:busyAction={busy || householdBusy}
-					use:focusHandoff={{
+					{@attach fromAction(busyAction, () => busy || householdBusy)}
+					{@attach fromAction(focusHandoff, () => ({
 						target: '.dialog-actions .danger-action',
 						fallback: '.dialog-close'
-					}}
+					}))}
 					onclick={() => {
 						if (!busy && !householdBusy) onExportKitchen();
 					}}
@@ -632,8 +650,11 @@
 				</button><button
 					type="button"
 					class="primary danger-action"
-					use:busyAction={busy || householdBusy}
-					use:focusHandoff={{ target: '.dialog-actions .danger-action', fallback: '.dialog-close' }}
+					{@attach fromAction(busyAction, () => busy || householdBusy)}
+					{@attach fromAction(focusHandoff, () => ({
+						target: '.dialog-actions .danger-action',
+						fallback: '.dialog-close'
+					}))}
 					onclick={() => {
 						if (!busy && !householdBusy) onDiscardAndLeave();
 					}}
@@ -642,8 +663,11 @@
 				</button><button
 					type="button"
 					class="text-button"
-					use:busyAction={busy || householdBusy}
-					use:focusHandoff={{ target: '.dialog-actions .secondary', fallback: '.dialog-close' }}
+					{@attach fromAction(busyAction, () => busy || householdBusy)}
+					{@attach fromAction(focusHandoff, () => ({
+						target: '.dialog-actions .secondary',
+						fallback: '.dialog-close'
+					}))}
 					onclick={() => {
 						if (!busy && !householdBusy) onCancelUnsyncedExit();
 					}}
@@ -656,7 +680,7 @@
 	<div class="dialog-actions">
 		<button
 			class="secondary"
-			use:busyAction={busy || householdBusy}
+			{@attach fromAction(busyAction, () => busy || householdBusy)}
 			onclick={() => {
 				if (!busy && !householdBusy) onCancelSubdialog();
 			}}
@@ -665,7 +689,7 @@
 		</button><button
 			class="primary danger-action"
 			aria-describedby={nextHouseholdOwner ? 'leave-owner-help' : undefined}
-			use:busyAction={busy || householdBusy}
+			{@attach fromAction(busyAction, () => busy || householdBusy)}
 			onclick={onLeaveHousehold}
 		>
 			{busy || householdBusy ? 'Leaving…' : 'Leave household'}

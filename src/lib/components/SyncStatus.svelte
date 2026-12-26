@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { fromAction } from 'svelte/attachments';
 	import { CloudOff, RefreshCw, Download } from '@lucide/svelte';
 	import { busyAction, focusHandoff } from '#lib/focus.ts';
 	import { revealMotion } from '#lib/motion.ts';
@@ -277,16 +278,14 @@
 </script>
 
 <section
-	class:sync-bar={saved}
-	class:sync-notice={!saved}
+	class={{ 'sync-bar': saved, 'sync-notice': !saved }}
 	role={saved ? undefined : 'region'}
 	aria-label={saved ? undefined : 'Kitchen synchronization'}
 	in:revealMotion|global
 >
 	<div class="sync-status-group">
 		<div
-			class="sync-status-line"
-			class:muted={saved}
+			class={['sync-status-line', { muted: saved }]}
 			role="status"
 			aria-live="polite"
 			aria-atomic="true"
@@ -355,7 +354,7 @@
 			class="secondary sync-now-button"
 			type="button"
 			disabled={!online || busySyncing}
-			use:busyAction={busySyncing}
+			{@attach fromAction(busyAction, () => busySyncing)}
 			onclick={() => {
 				if (online && !busySyncing) (syncNow ?? retry)();
 			}}
@@ -385,8 +384,8 @@
 				class="secondary"
 				type="button"
 				disabled={!online || busySyncing}
-				use:busyAction={busySyncing}
-				use:focusHandoff={{ fallback: '#kitchen-content' }}
+				{@attach fromAction(busyAction, () => busySyncing)}
+				{@attach fromAction(focusHandoff, () => ({ fallback: '#kitchen-content' }))}
 				onclick={() => {
 					if (online && !busySyncing) retry();
 				}}
@@ -487,7 +486,7 @@
 							class="primary"
 							type="button"
 							disabled={!online || coverSyncActive || !hasRetryableCoverIssues}
-							use:busyAction={coverSyncActive}
+							{@attach fromAction(busyAction, () => coverSyncActive)}
 							onclick={() => {
 								if (online && !coverSyncActive && hasRetryableCoverIssues) retryCovers();
 							}}
@@ -583,8 +582,8 @@
 						class="secondary"
 						type="button"
 						disabled={!online}
-						use:busyAction={busySyncing}
-						use:focusHandoff={{ fallback: '#kitchen-content' }}
+						{@attach fromAction(busyAction, () => busySyncing)}
+						{@attach fromAction(focusHandoff, () => ({ fallback: '#kitchen-content' }))}
 						onclick={() => {
 							if (!busySyncing && online) resolve('remote');
 						}}
@@ -595,8 +594,8 @@
 						class="primary"
 						type="button"
 						disabled={!online}
-						use:busyAction={busySyncing}
-						use:focusHandoff={{ fallback: '#kitchen-content' }}
+						{@attach fromAction(busyAction, () => busySyncing)}
+						{@attach fromAction(focusHandoff, () => ({ fallback: '#kitchen-content' }))}
 						onclick={() => {
 							if (!busySyncing && online) resolve('local');
 						}}

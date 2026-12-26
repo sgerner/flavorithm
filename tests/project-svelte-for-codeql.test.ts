@@ -337,7 +337,7 @@ test('real repository components preserve module and instance scripts, store bin
 			recipeImportTs,
 			/export \{ emptyImportSession, type ImportSession \} from '#lib\/import-session\.ts';/
 		);
-		assert.match(recipeImportTs, /const draft = session\.draft!;/);
+		assert.match(recipeImportTs, /const draft = \$derived\(session\.draft!\);/);
 		assert.match(recipeImportTs, /return \{[^}]*\bhasUnappliedInput\b[^}]*\};/);
 		assert.match(recipeImportTs, /export default __svelteComponent;/);
 

@@ -387,22 +387,25 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 		return pageSource.slice(attr.start, attr.end);
 	}
 
-	function rawDirective(
+	function rawAttachment(
 		source: string,
 		el: AST.RegularElement,
-		type: 'UseDirective',
-		name: string
+		action: string
 	): string | undefined {
-		const directive = el.attributes.find((item) => item.type === type && item.name === name);
-		if (!directive) return undefined;
-		return source.slice(directive.start, directive.end);
+		const prefix = `{@attach fromAction(${action},`;
+		return el.attributes
+			.filter((item) => item.type === 'AttachTag')
+			.map((item) => source.slice(item.start, item.end))
+			.find((text) => text.startsWith(prefix));
 	}
 
 	function findCoverInContainer(
 		className: string
 	): ElementRecord & { container: AST.RegularElement } {
 		const container = elements.find(({ node }) =>
-			(staticAttr(node, 'class') ?? '').split(/\s+/).includes(className)
+			(staticAttr(node, 'class') ?? rawAttr(node, 'class') ?? '')
+				.split(/[^\w-]+/)
+				.includes(className)
 		);
 		assert.ok(container, `expected .${className} container in +page.svelte`);
 		const img = elements.find(
@@ -430,9 +433,9 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 			cover.container
 		];
 		const actionDirective = candidates
-			.map((candidate) => rawDirective(pageSource, candidate, 'UseDirective', 'recipeCover'))
+			.map((candidate) => rawAttachment(pageSource, candidate, 'recipeCover'))
 			.find(Boolean);
-		assert.equal(actionDirective, 'use:recipeCover={recipe}');
+		assert.equal(actionDirective, '{@attach fromAction(recipeCover, () => recipe)}');
 	}
 
 	// No element in +page.svelte or RecipeEditor.svelte binds inline onerror, and SSR emits no this.__e=event handlers.
@@ -441,8 +444,8 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 	}
 	const bannerImg = findCoverInContainer('banner-visual');
 	assert.equal(
-		rawDirective(pageSource, bannerImg.container, 'UseDirective', 'recipeCover'),
-		"use:recipeCover={'/recipe-covers/garden.svg'}"
+		rawAttachment(pageSource, bannerImg.container, 'recipeCover'),
+		"{@attach fromAction(recipeCover, () => '/recipe-covers/garden.svg')}"
 	);
 	assert.equal(rawAttr(bannerImg.node, 'onerror'), undefined);
 
@@ -475,11 +478,10 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 		(staticAttr(el, 'class') ?? '').split(/\s+/).includes('cover-picker')
 	);
 	assert.ok(coverPicker, 'expected .cover-picker in RecipeEditor.svelte');
-	const editorDirective =
-		rawDirective(editorSource, coverPicker, 'UseDirective', 'recipeCover') ?? '';
+	const editorDirective = rawAttachment(editorSource, coverPicker, 'recipeCover') ?? '';
 	assert.match(
 		editorDirective,
-		/use:recipeCover=\{\{\s*id:\s*draft\.id,\s*title:\s*draft\.title,\s*tags:\s*draft\.tags,\s*image:\s*draft\.image\s*\}\}/s
+		/\{@attach fromAction\(recipeCover,\s*\(\) => \(\{\s*id:\s*draft\.id,\s*title:\s*draft\.title,\s*tags:\s*draft\.tags,\s*image:\s*draft\.image\s*\}\)\)\}/s
 	);
 	const importSource = readFileSync('src/lib/components/RecipeImport.svelte', 'utf8');
 	const importAst = parse(importSource, { modern: true });
@@ -510,11 +512,10 @@ test('offscreen and mobile recipe covers lazy load, decode asynchronously, decla
 		(staticAttr(el, 'class') ?? '').split(/\s+/).includes('cover-picker')
 	);
 	assert.ok(importCoverPicker, 'expected .cover-picker in RecipeImport.svelte');
-	const importDirective =
-		rawDirective(importSource, importCoverPicker, 'UseDirective', 'recipeCover') ?? '';
+	const importDirective = rawAttachment(importSource, importCoverPicker, 'recipeCover') ?? '';
 	assert.match(
 		importDirective,
-		/use:recipeCover=\{\{\s*id:\s*draft\.id,\s*title:\s*draft\.title,\s*tags:\s*draft\.tags,\s*image:\s*draft\.image\s*\}\}/s
+		/\{@attach fromAction\(recipeCover,\s*\(\) => \(\{\s*id:\s*draft\.id,\s*title:\s*draft\.title,\s*tags:\s*draft\.tags,\s*image:\s*draft\.image\s*\}\)\)\}/s
 	);
 	const pageServerJs = compile(pageSource, {
 		filename: 'src/routes/+page.svelte',

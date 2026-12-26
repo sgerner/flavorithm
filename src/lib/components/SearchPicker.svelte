@@ -143,9 +143,9 @@
 	}
 </script>
 
-<div class="search-picker" class:compact>
-	<label id={aria.labelId} for={aria.id} class:visually-hidden={compact}>{label}</label>
-	<div class="search-control" class:open class:invalid={aria.invalid}>
+<div class={['search-picker', { compact }]}>
+	<label id={aria.labelId} for={aria.id} class={{ 'visually-hidden': compact }}>{label}</label>
+	<div class={['search-control', { open, invalid: aria.invalid }]}>
 		{#if icon === 'book'}<BookOpen size={16} aria-hidden="true" />{:else}<Search
 				size={18}
 				aria-hidden="true"
@@ -212,7 +212,7 @@
 				{#each visible as option, index (option.id)}
 					{const isSelected = $derived(option.selected ?? value === option.id)}
 					{#if hasRemoveHandler && option.removable}
-						<div class="picker-option-row" class:highlighted={active === index}>
+						<div class={['picker-option-row', { highlighted: active === index }]}>
 							<button
 								type="button"
 								id={`${id}-option-${index}`}
@@ -220,9 +220,10 @@
 								aria-selected={isSelected}
 								aria-disabled={option.disabled || undefined}
 								tabindex="-1"
-								class="picker-option-select"
-								class:highlighted={active === index}
-								class:unavailable={option.disabled}
+								class={[
+									'picker-option-select',
+									{ highlighted: active === index, unavailable: option.disabled }
+								]}
 								onpointerdown={(event) => event.preventDefault()}
 								onclick={() => choose(option)}
 							>
@@ -250,8 +251,7 @@
 							aria-selected={isSelected}
 							aria-disabled={option.disabled || undefined}
 							tabindex="-1"
-							class:highlighted={active === index}
-							class:unavailable={option.disabled}
+							class={{ highlighted: active === index, unavailable: option.disabled }}
 							onpointerdown={(event) => event.preventDefault()}
 							onclick={() => choose(option)}
 						>
