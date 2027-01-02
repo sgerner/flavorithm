@@ -812,7 +812,7 @@ test('RecipeDetail inline Edit tags resolves canonical variants and dismisses on
 	assert.match(editorHtml, /aria-label="weeknight add tag"/);
 });
 
-test('RecipeDetail renders per-recipe cook count, last-cooked date, and recent cook dates inside .detail-meta', () => {
+test('RecipeDetail renders per-recipe cook count, last-cooked date, and recent cook dates inside .detail-meta', (t) => {
 	const componentAllowlist = {
 		...createPageModulePreset({}, { mode: 'server' }),
 		'#lib/components/ModalDialog.svelte': componentModule(
@@ -860,8 +860,9 @@ test('RecipeDetail renders per-recipe cook count, last-cooked date, and recent c
 	assert.match(neverCookedHtml, /class="detail-cook-history"[\s\S]*?Never cooked/);
 	assert.doesNotMatch(neverCookedHtml, /class="detail-recent-cooks"/);
 
+	t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 15, 12) });
 	const dec4 = new Date(2026, 11, 4, 12, 0, 0).toISOString();
-	const nov20 = new Date(2026, 10, 20, 12, 0, 0).toISOString();
+	const nov20 = new Date(2025, 10, 20, 12, 0, 0).toISOString();
 	const cookedHtml = render(RecipeDetailServer, {
 		props: {
 			...baseProps,
@@ -882,7 +883,7 @@ test('RecipeDetail renders per-recipe cook count, last-cooked date, and recent c
 						mealId: 'm-2',
 						completedAt: nov20,
 						completedTime: Date.parse(nov20),
-						date: '2026-11-20',
+						date: '2025-11-20',
 						slot: 'Dinner'
 					}
 				]
@@ -890,7 +891,7 @@ test('RecipeDetail renders per-recipe cook count, last-cooked date, and recent c
 		}
 	}).body;
 	assert.match(cookedHtml, /class="detail-cook-history"[\s\S]*?Cooked 3 times · Last cooked/);
-	assert.match(cookedHtml, /class="detail-recent-cooks"[\s\S]*?Recent: Dec 4, Nov 20/);
+	assert.match(cookedHtml, /class="detail-recent-cooks"[\s\S]*?Recent: Dec 4, Nov 20, 2025/);
 });
 
 test('RecipeDetail renders decimal servings input, multiplier presets, and keeps actions enabled for fractional servings', () => {
